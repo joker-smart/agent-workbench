@@ -1,0 +1,698 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { Request, Response, Router } from 'express';
+import multer from 'multer';
+import { WorkbenchConfig } from '../config.js';
+import { WorkbenchDatabase } from '../db/database.js';
+import { BackupService } from '../db/backup.js';
+import { BoardService } from '../services/board-service.js';
+import { CardService, VersionConflictError } from '../services/card-service.js';
+import { CodexAppServerProvider } from '../services/codex-provider.js';
+import { SessionService } from '../services/session-service.js';
+import { SlackService } from '../services/slack-service.js';
+import { WebhookService } from '../services/webhook-service.js';
+import { WorktreeService } from '../services/worktree-service.js';
+import { nowUtcIso } from '../../shared/time.js';
+import type { CoreStatus, Priority } from '../../shared/types.js';
+
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const ALLOWED_DOC_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.csv', '.txt', '.md', '.json', '.png', '.jpg', '.jpeg', '.webp', '.gif']);
+
+export interface WorkbenchServices {
+  config: WorkbenchConfig;
+  wbDb: WorkbenchDatabase;
+  backupService: BackupService;
+  boardService: BoardService;
+  cardService: CardService;
+  worktreeService: WorktreeService;
+  codexProvider: CodexAppServerProvider;
+  sessionService: SessionService;
+  slackService: SlackService;
+  webhookService: WebhookService;
+}
+
+export function createApiRouter(svc: WorkbenchServices): Router {
+  const router = express.Router();
+
+  // LAN access key guard if LAN mode is explicitly enabled (Sec 11)
+  router.use((req, res, next) => {
+    if (svc.config.allowLan && svc.config.lanAccessKey) {
+      const provided = req.header('x-workbench-key');
+      if (provided !== svc.config.lanAccessKey) {
+        res.status(401).json({ error: '局域网访问需要有效的访问密钥' });
+        return;
+      }
+    }
+    next();
+  });
+
+  // --- SSE Realtime Event Stream ---
+  const sseClients = new Set<Response>();
+  const broadcast = (event: string, data: unknown) => {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of sseClients) {
+      client.write(payload);
+    }
+  };
+
+  svc.sessionService.on('session_event', (evt) => broadcast('session_event', evt));
+  svc.sessionService.on('session_updated', (sess) => broadcast('session_updated', sess));
+  svc.sessionService.on('session_stream', (chunk) => broadcast('session_stream', chunk));
+
+  router.get('/events/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.write(`event: connected\ndata: ${JSON.stringify({ ts: nowUtcIso() })}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => {
+      sseClients.delete(res);
+    });
+  });
+
+  // --- Projects ---
+  router.get('/projects', (req, res) => {
+    res.json({ projects: svc.boardService.listProjects(req.query.includeArchived === 'true') });
+  });
+
+  router.post('/projects', (req, res) => {
+    try {
+      const project = svc.boardService.createProject(req.body);
+      res.status(201).json({ project });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.patch('/projects/:id', (req, res) => {
+    try {
+      const project = svc.boardService.updateProject(req.params.id, req.body);
+      res.json({ project });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.delete('/projects/:id', (req, res) => {
+    try {
+      const reason = String(req.body?.reason ?? '用户手动软删除');
+      svc.boardService.softDeleteProject(req.params.id, reason);
+      res.json({ ok: true });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Boards & Board Settings ---
+  router.get('/boards', (req, res) => {
+    const projectId = req.query.projectId ? String(req.query.projectId) : undefined;
+    res.json({ boards: svc.boardService.listBoards(projectId) });
+  });
+
+  router.post('/boards', (req, res) => {
+    try {
+      const board = svc.boardService.createBoard(req.body);
+      res.status(201).json({ board });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.patch('/boards/:id/settings', (req, res) => {
+    try {
+      const board = svc.boardService.updateBoardSettings(req.params.id, req.body);
+      broadcast('board_updated', board);
+      res.json({ board });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Cards ---
+  router.get('/cards', (req, res) => {
+    const statusParam = req.query.status ? String(req.query.status) : undefined;
+    const cards = svc.cardService.listCards({
+      boardId: req.query.boardId ? String(req.query.boardId) : undefined,
+      projectId: req.query.projectId ? String(req.query.projectId) : undefined,
+      status: statusParam ? (statusParam.split(',') as CoreStatus[]) : undefined,
+      priority: req.query.priority ? (String(req.query.priority) as Priority) : undefined,
+      archiveScope: (req.query.archiveScope as 'active' | 'archived' | 'all') ?? 'active',
+      search: req.query.search ? String(req.query.search) : undefined,
+      label: req.query.label ? String(req.query.label) : undefined,
+      sourceSystem: req.query.sourceSystem ? String(req.query.sourceSystem) : undefined,
+      repository: req.query.repository ? String(req.query.repository) : undefined,
+      agentStatus: req.query.agentStatus ? String(req.query.agentStatus) : undefined,
+      sortMode: (req.query.sortMode as 'default' | 'updated_desc' | 'resumed_desc') ?? 'default',
+    });
+    res.json({ cards });
+  });
+
+  router.post('/cards', (req, res) => {
+    try {
+      const result = svc.cardService.createCard({
+        ...req.body,
+        idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
+      });
+      broadcast('card_updated', result.card);
+      res.status(result.deduplicated ? 200 : 201).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/cards/:id', (req, res) => {
+    const card = svc.cardService.getCard(req.params.id);
+    if (!card) {
+      res.status(404).json({ error: '卡片不存在' });
+      return;
+    }
+    const events = svc.cardService.getEvents(card.id);
+    const sessions = svc.sessionService.listSessions({ cardId: card.id });
+    const authorizations = svc.sessionService.listAuthorizations(card.id);
+    const attachments = svc.wbDb.db
+      .prepare('SELECT * FROM attachments WHERE card_id = ? ORDER BY created_at DESC')
+      .all(card.id);
+
+    res.json({ card, events, sessions, authorizations, attachments });
+  });
+
+  router.patch('/cards/:id', (req, res) => {
+    try {
+      const card = svc.cardService.updateCard(req.params.id, {
+        ...req.body,
+        idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
+      });
+      broadcast('card_updated', card);
+      res.json({ card });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/transition', (req, res) => {
+    try {
+      const result = svc.cardService.transitionStatus(req.params.id, req.body.target_status, {
+        ...req.body,
+        idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
+      });
+      broadcast('card_updated', result.card);
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/comments', (req, res) => {
+    try {
+      const result = svc.cardService.addComment(req.params.id, String(req.body.body ?? ''), {
+        actor_type: req.body.actor_type ?? 'user',
+        actor_name: req.body.actor_name ?? '我',
+        source: req.body.source ?? 'web_ui',
+        idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
+      });
+      broadcast('card_updated', result.card);
+      res.status(201).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/sources', (req, res) => {
+    try {
+      const card = svc.cardService.addSourceRef(req.params.id, req.body);
+      broadcast('card_updated', card);
+      res.status(201).json({ card });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/archive', (req, res) => {
+    try {
+      const card = svc.cardService.archiveCard(req.params.id, req.body.archive !== false);
+      broadcast('card_updated', card);
+      res.json({ card });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.delete('/cards/:id', (req, res) => {
+    try {
+      svc.cardService.softDeleteCard(req.params.id, String(req.body?.reason ?? '用户手动软删除'));
+      res.json({ ok: true });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/cards/:id/events', (req, res) => {
+    const events = svc.cardService.getEvents(
+      req.params.id,
+      req.query.eventType ? (String(req.query.eventType) as never) : undefined
+    );
+    res.json({ events });
+  });
+
+  // --- Attachments (Sec 23: 50MB/file, 200MB/turn) ---
+  fs.mkdirSync(svc.config.attachmentsDir, { recursive: true });
+  const upload = multer({
+    dest: svc.config.attachmentsDir,
+    limits: { fileSize: svc.config.maxAttachmentBytes },
+  });
+
+  router.post('/cards/:id/attachments', upload.single('file'), (req, res) => {
+    try {
+      const card = svc.cardService.getCard(String(req.params.id));
+      if (!card) {
+        if (req.file) fs.unlinkSync(req.file.path);
+        res.status(404).json({ error: '卡片不存在' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: '未上传文件' });
+        return;
+      }
+
+      const ext = path.extname(req.file.originalname).toLowerCase();
+      if (!ALLOWED_DOC_EXTS.has(ext) && !ALLOWED_IMAGE_MIMES.has(req.file.mimetype)) {
+        fs.unlinkSync(req.file.path);
+        res.status(400).json({ error: `不支持的附件类型：${req.file.originalname}` });
+        return;
+      }
+
+      const id = `att-${crypto.randomBytes(5).toString('hex')}`;
+      const isImage = ALLOWED_IMAGE_MIMES.has(req.file.mimetype);
+      const now = nowUtcIso();
+
+      svc.wbDb.transaction(() => {
+        svc.wbDb.db
+          .prepare(
+            `INSERT INTO attachments (id, card_id, session_id, turn_id, file_name, mime_type, size_bytes, is_image, storage_path, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            card.id,
+            req.body?.session_id ?? null,
+            req.body?.turn_id ?? null,
+            req.file!.originalname,
+            req.file!.mimetype,
+            req.file!.size,
+            isImage ? 1 : 0,
+            req.file!.path,
+            now
+          );
+        svc.wbDb.db
+          .prepare('UPDATE cards SET attachment_count = attachment_count + 1, updated_at = ? WHERE id = ?')
+          .run(now, card.id);
+      });
+
+      res.status(201).json({
+        attachment: {
+          id,
+          card_id: card.id,
+          file_name: req.file.originalname,
+          mime_type: req.file.mimetype,
+          size_bytes: req.file.size,
+          is_image: isImage,
+          storage_path: req.file.path,
+          created_at: now,
+        },
+      });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.delete('/attachments/:id', (req, res) => {
+    const row = svc.wbDb.db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as
+      | { id: string; card_id: string; storage_path: string }
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: '附件不存在' });
+      return;
+    }
+    try {
+      if (fs.existsSync(row.storage_path)) fs.unlinkSync(row.storage_path);
+    } catch {
+      // ignore missing file
+    }
+    svc.wbDb.transaction(() => {
+      svc.wbDb.db.prepare('DELETE FROM attachments WHERE id = ?').run(row.id);
+      svc.wbDb.db
+        .prepare('UPDATE cards SET attachment_count = MAX(0, attachment_count - 1) WHERE id = ?')
+        .run(row.card_id);
+    });
+    res.json({ ok: true });
+  });
+
+  // --- Agent Sessions & Codex App Server ---
+  router.get('/codex/capabilities', async (req, res) => {
+    if (req.query.refresh === 'true') {
+      await svc.codexProvider.connectAndProbe();
+    }
+    res.json({
+      capabilities: svc.codexProvider.getCapabilities(),
+      resources: svc.sessionService.getSystemResources(),
+    });
+  });
+
+  router.get('/sessions', (req, res) => {
+    const sessions = svc.sessionService.listSessions({
+      cardId: req.query.cardId ? String(req.query.cardId) : undefined,
+      activeOnly: req.query.activeOnly === 'true',
+    });
+    res.json({ sessions, resources: svc.sessionService.getSystemResources() });
+  });
+
+  router.post('/cards/:id/sessions/start', async (req, res) => {
+    try {
+      const result = await svc.sessionService.startWorkSession({
+        cardId: req.params.id,
+        repoPath: req.body.repo_path,
+        repoPaths: req.body.repo_paths,
+        baseBranch: req.body.base_branch,
+        permissionMode: req.body.permission_mode,
+        approvalMode: req.body.approval_mode,
+        modelId: req.body.model_id,
+        reasoningEffort: req.body.reasoning_effort,
+        confirmedScope: req.body.confirmed_scope,
+        prohibitions: req.body.prohibitions,
+        leaseOwner: req.body.lease_owner,
+        skipWorktree: req.body.skip_worktree,
+        idempotencyKey: req.header('idempotency-key') ?? req.body?.idempotency_key,
+      });
+      res.status(result.reused ? 200 : 201).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/sessions/question', async (req, res) => {
+    try {
+      const session = await svc.sessionService.createQuestionSession({
+        cardId: req.params.id,
+        sessionKind: req.body.session_kind ?? 'question',
+        parentSessionId: req.body.parent_session_id,
+        modelId: req.body.model_id,
+        reasoningEffort: req.body.reasoning_effort,
+      });
+      res.status(201).json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/events', (req, res) => {
+    const afterSeq = Number(req.query.afterSequence ?? 0);
+    const events = svc.sessionService.getSessionEvents(req.params.id, afterSeq);
+    res.json({ events });
+  });
+
+  router.get('/sessions/:id/live-stream', (req, res) => {
+    res.json({ stream: svc.sessionService.getLiveStream(req.params.id) });
+  });
+
+  router.post('/sessions/:id/interrupt', async (req, res) => {
+    try {
+      const session = await svc.sessionService.interruptSession(req.params.id);
+      res.json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/approval', (req, res) => {
+    try {
+      const decision = req.body.decision === 'accept' ? 'accept' : 'decline';
+      const session = svc.sessionService.respondToApproval(req.params.id, req.body.request_id, decision);
+      res.json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/messages', async (req, res) => {
+    try {
+      const result = await svc.sessionService.sendMessage(req.params.id, {
+        text: String(req.body.text ?? ''),
+        modelId: req.body.model_id,
+        reasoningEffort: req.body.reasoning_effort,
+        approvalMode: req.body.approval_mode,
+        skills: req.body.skills,
+        images: req.body.images,
+        attachments: req.body.attachments,
+        leaseOwner: req.body.lease_owner,
+        confirmIntent: Boolean(req.body.confirm_intent),
+      });
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/report-complete', (req, res) => {
+    try {
+      const result = svc.sessionService.reportAgentCompletion(req.params.id, req.body);
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/recover', async (req, res) => {
+    try {
+      const session = await svc.sessionService.probeAndRecoverSession(req.params.id, req.body?.lease_owner);
+      res.json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/control', (req, res) => {
+    try {
+      const session = svc.sessionService.updateSessionControl(req.params.id, req.body.action, {
+        reason: req.body.reason,
+        leaseOwner: req.body.lease_owner,
+      });
+      res.json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/authorizations', (req, res) => {
+    try {
+      const auth = svc.sessionService.grantAuthorization({
+        cardId: req.params.id,
+        sessionId: req.body.session_id,
+        worktreePath: req.body.worktree_path,
+        targetPaths: req.body.target_paths ?? [],
+        actionCategory: req.body.action_category,
+        commandPreview: req.body.command_preview,
+        expectedSideEffects: req.body.expected_side_effects,
+        networkAccess: Boolean(req.body.network_access),
+        expiresInMinutes: req.body.expires_in_minutes,
+      });
+      res.status(201).json({ authorization: auth });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Worktrees ---
+  router.get('/worktrees', (req, res) => {
+    try {
+      const repoPath = String(req.query.repoPath ?? process.cwd());
+      const worktrees = svc.worktreeService.listWorktrees(repoPath);
+      res.json({ worktrees });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/worktrees/remove', (req, res) => {
+    try {
+      const result = svc.worktreeService.removeWorktree(
+        String(req.body.repo_path),
+        String(req.body.worktree_path),
+        Boolean(req.body.force)
+      );
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Model Profiles (Separated Slack vs Codex) ---
+  router.get('/model-profiles', (_req, res) => {
+    res.json({ profiles: svc.boardService.listModelProfiles() });
+  });
+
+  // --- Repository Keyword Index ---
+  router.get('/repo-index', (_req, res) => {
+    res.json({ repos: svc.boardService.getRepoIndex() });
+  });
+
+  router.put('/repo-index', (req, res) => {
+    try {
+      const repos = svc.boardService.saveRepoIndex(req.body.repos ?? []);
+      res.json({ repos });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/repo-index/match', (req, res) => {
+    let text = String(req.body.text ?? '');
+    if (req.body.card_id) {
+      const card = svc.cardService.getCard(String(req.body.card_id));
+      if (card) {
+        text = [
+          card.title,
+          card.summary,
+          card.description,
+          card.labels.join(' '),
+          card.source_refs.map((s) => `${s.label} ${s.url ?? ''}`).join(' '),
+        ].join('\n');
+      }
+    }
+    const matches = svc.boardService.matchReposByText(text);
+    res.json({ matches });
+  });
+
+  router.get('/worktree-policy', (_req, res) => {
+    res.json(svc.boardService.getWorktreePolicy());
+  });
+
+  router.patch('/worktree-policy', (req, res) => {
+    const policy = svc.boardService.updateWorktreePolicy({
+      require_worktree_on_edit: Boolean(req.body.require_worktree_on_edit),
+    });
+    res.json(policy);
+  });
+
+  router.patch('/model-profiles/:id', (req, res) => {
+    try {
+      const profile = svc.boardService.updateModelProfile(req.params.id, req.body);
+      res.json({ profile });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Slack Collector Plugin & Rules ---
+  router.get('/slack/status', (_req, res) => {
+    res.json(svc.slackService.getScanStatus());
+  });
+
+  router.patch('/slack/config', (req, res) => {
+    const config = svc.slackService.updateScanConfig(req.body);
+    res.json({ config });
+  });
+
+  router.get('/slack/rules', (_req, res) => {
+    res.json({ rules: svc.slackService.listRemoteRules() });
+  });
+
+  router.post('/slack/rules', (req, res) => {
+    try {
+      const rule = svc.slackService.upsertRemoteRule(req.body);
+      res.status(201).json({ rule });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/slack/scan', async (req, res) => {
+    try {
+      const result = await svc.slackService.ingestCollectorBatch({
+        trigger_type: req.body.trigger_type ?? 'manual',
+        messages: req.body.messages ?? [],
+        board_id: req.body.board_id,
+        project_id: req.body.project_id,
+      });
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Export & Backup/Restore ---
+  router.get('/export', (req, res) => {
+    const data = svc.cardService.exportData({
+      cardId: req.query.cardId ? String(req.query.cardId) : undefined,
+      projectId: req.query.projectId ? String(req.query.projectId) : undefined,
+    });
+    res.json(data);
+  });
+
+  router.get('/backups', (_req, res) => {
+    res.json({ backups: svc.backupService.listBackups() });
+  });
+
+  router.post('/backups', (_req, res) => {
+    try {
+      const backup = svc.backupService.createBackup();
+      res.status(201).json(backup);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/backups/restore', (req, res) => {
+    try {
+      const result = svc.backupService.restoreBackup(String(req.body.backup_dir));
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Signed Webhooks (Sec 10.2 & 19.4) ---
+  router.post('/webhooks/:source', async (req, res) => {
+    const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
+    const check = svc.webhookService.verifyAndRecord({
+      source: req.params.source,
+      rawBody,
+      signature: req.header('x-workbench-signature'),
+      timestampHeader: req.header('x-workbench-timestamp'),
+      replayId: req.header('x-workbench-replay-id'),
+    });
+
+    if (!check.ok) {
+      res.status(check.statusCode).json({ error: check.reason });
+      return;
+    }
+
+    if (req.params.source === 'slack') {
+      const result = await svc.slackService.ingestCollectorBatch({
+        trigger_type: 'plugin_webhook',
+        messages: req.body?.messages ?? [],
+      });
+      res.json({ ok: true, result });
+      return;
+    }
+
+    res.json({ ok: true, source: req.params.source });
+  });
+
+  return router;
+}
+
+function handleError(res: Response, err: unknown): void {
+  if (err instanceof VersionConflictError) {
+    res.status(409).json({
+      error: err.message,
+      code: 'VERSION_CONFLICT',
+      expected_version: err.expectedVersion,
+      actual_version: err.actualVersion,
+    });
+    return;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  const status = message.includes('不存在') ? 404 : message.includes('越权') ? 403 : 400;
+  res.status(status).json({ error: message });
+}

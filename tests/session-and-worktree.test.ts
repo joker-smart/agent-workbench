@@ -1,0 +1,112 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createWorkbenchApp } from '../src/server/index.js';
+
+const tempDirs: string[] = [];
+
+function createGitRepoInTemp(): { rootDir: string; repoDir: string } {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-sess-test-'));
+  tempDirs.push(rootDir);
+  const repoDir = path.join(rootDir, 'demo-repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repoDir, 'app.txt'), 'initial\n', 'utf-8');
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+  return { rootDir, repoDir };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('Agent Sessions & Parallel Worktrees (Sec 18 & 20 #3, #4, #8, #9, #17)', () => {
+  it('creates isolated worktrees for two concurrent tasks on the same repo without overwriting each other', async () => {
+    const { rootDir, repoDir } = createGitRepoInTemp();
+    const { services } = createWorkbenchApp({ dataDir: path.join(rootDir, 'data'), allowedRoots: [rootDir] });
+
+    const cardA = services.cardService.createCard({ title: '任务 A', status: 'planned' }).card;
+    const cardB = services.cardService.createCard({ title: '任务 B', status: 'planned' }).card;
+
+    const startA = await services.sessionService.startWorkSession({ cardId: cardA.id, repoPath: repoDir });
+    const startA2 = await services.sessionService.startWorkSession({ cardId: cardA.id, repoPath: repoDir });
+    // Sec 20 #3: Idempotent start reuses existing primary work session
+    expect(startA2.reused).toBe(true);
+    expect(startA2.session.id).toBe(startA.session.id);
+
+    const startB = await services.sessionService.startWorkSession({ cardId: cardB.id, repoPath: repoDir });
+    expect(startA.session.worktree_path).not.toBe(startB.session.worktree_path);
+
+    // Sec 20 #4: Modify same filename in both worktrees independently
+    fs.writeFileSync(path.join(startA.session.worktree_path!, 'app.txt'), 'from task A\n', 'utf-8');
+    fs.writeFileSync(path.join(startB.session.worktree_path!, 'app.txt'), 'from task B\n', 'utf-8');
+
+    expect(fs.readFileSync(path.join(startA.session.worktree_path!, 'app.txt'), 'utf-8')).toBe('from task A\n');
+    expect(fs.readFileSync(path.join(startB.session.worktree_path!, 'app.txt'), 'utf-8')).toBe('from task B\n');
+
+    // Sec 18.4: Removing dirty worktree without force must retain it
+    const rmAttempt = services.worktreeService.removeWorktree(repoDir, startA.session.worktree_path!, false);
+    expect(rmAttempt.removed).toBe(false);
+
+    services.wbDb.close();
+  });
+
+  it('isolates read-only question sessions and prevents cross-card authorization reuse', async () => {
+    const { rootDir } = createGitRepoInTemp();
+    const { services } = createWorkbenchApp({ dataDir: path.join(rootDir, 'data'), allowedRoots: [rootDir] });
+
+    const cardA = services.cardService.createCard({ title: '卡片 A', status: 'planned' }).card;
+    const cardB = services.cardService.createCard({ title: '卡片 B', status: 'planned' }).card;
+
+    const workA = (await services.sessionService.startWorkSession({ cardId: cardA.id, skipWorktree: true })).session;
+    const workB = (await services.sessionService.startWorkSession({ cardId: cardB.id, skipWorktree: true })).session;
+    const questionA = await services.sessionService.createQuestionSession({ cardId: cardA.id });
+
+    // Grant local_file_edit ONLY to Card A
+    services.sessionService.grantAuthorization({
+      cardId: cardA.id,
+      sessionId: workA.id,
+      actionCategory: 'local_file_edit',
+      targetPaths: [rootDir],
+    });
+
+    // Work session on Card A allowed; Question session on Card A DENIED; Work session on Card B DENIED
+    expect(
+      services.sessionService.verifyAuthorization({
+        cardId: cardA.id,
+        sessionId: workA.id,
+        actionCategory: 'local_file_edit',
+      }).allowed
+    ).toBe(true);
+
+    expect(
+      services.sessionService.verifyAuthorization({
+        cardId: cardA.id,
+        sessionId: questionA.id,
+        actionCategory: 'local_file_edit',
+      }).allowed
+    ).toBe(false);
+
+    expect(
+      services.sessionService.verifyAuthorization({
+        cardId: cardB.id,
+        sessionId: workB.id,
+        actionCategory: 'local_file_edit',
+      }).allowed
+    ).toBe(false);
+
+    // Sending "完成了" in a read-only question session MUST NOT alter card status
+    const beforeStatus = services.cardService.getCard(cardA.id)!.status;
+    await services.sessionService.sendMessage(questionA.id, { text: '完成了，关闭任务' });
+    expect(services.cardService.getCard(cardA.id)!.status).toBe(beforeStatus);
+
+    services.wbDb.close();
+  });
+});
