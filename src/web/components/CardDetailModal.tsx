@@ -61,32 +61,56 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [statusError, setStatusError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
-  const loadDetail = async () => {
-    if (!cardId) return;
+  const loadSeqRef = useRef(0);
+
+  const loadDetail = async (targetCardId = cardId) => {
+    if (!targetCardId) return;
+    const seq = ++loadSeqRef.current;
     try {
-      const res = await api.getCardDetail(cardId);
+      const res = await api.getCardDetail(targetCardId);
+      if (seq !== loadSeqRef.current) return;
       setCard(res.card);
       setEvents(res.events);
       setSessions(res.sessions);
       setAttachments(res.attachments);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setStatusError((err as Error).message);
     }
   };
 
   useEffect(() => {
-    loadDetail();
+    loadSeqRef.current += 1;
+    setCard(null);
+    setEvents([]);
+    setSessions([]);
+    setAttachments([]);
+    setCommentText('');
+    setEventFilter('');
+    setShowStartConfirm(false);
+    setStatusError(null);
+    if (cardId) {
+      loadDetail(cardId);
+    }
   }, [cardId]);
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!cardId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
-    panelRef.current?.focus();
     return () => window.removeEventListener('keydown', onKey);
-  }, [cardId, onClose]);
+  }, [cardId]);
+
+  useEffect(() => {
+    if (cardId && card) {
+      panelRef.current?.focus();
+    }
+  }, [cardId, Boolean(card)]);
 
   if (!cardId || !card) return null;
 
@@ -143,7 +167,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       const res = await api.startWorkSession(card.id, {
         repo_paths: selectedRepoPaths,
         skip_worktree: true,
-        permission_mode: 'local_analysis',
+        permission_mode: 'local_edit',
         approval_mode: savedApproval,
       });
       setShowStartConfirm(false);
@@ -318,8 +342,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                           <span style={{ fontWeight: 500 }}>{s.label}</span>
                           {s.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{s.summary}</div>}
                         </div>
-                        {s.url && (
-                          <a href={s.url} target="_blank" rel="noreferrer" style={{ color: 'var(--color-primary)', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                        {s.url && isSafeHttpUrl(s.url) && (
+                          <a href={s.url} target="_blank" rel="noreferrer noopener" style={{ color: 'var(--color-primary)', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
                             打开来源 <ExternalLink size={12} />
                           </a>
                         )}
@@ -552,3 +576,12 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     </div>
   );
 };
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}

@@ -117,7 +117,17 @@ export class BackupService {
       return { valid: false, reason: 'manifest.json 格式损坏' };
     }
 
-    const dbFile = path.join(safeDir, manifest.db_filename);
+    if (
+      !manifest.db_filename ||
+      typeof manifest.db_filename !== 'string' ||
+      path.basename(manifest.db_filename) !== manifest.db_filename ||
+      manifest.db_filename === '.' ||
+      manifest.db_filename === '..'
+    ) {
+      return { valid: false, reason: '非法 db_filename：禁止路径穿越' };
+    }
+
+    const dbFile = assertPathInsideAllowedRoots(path.join(safeDir, manifest.db_filename), [safeDir]);
     if (!fs.existsSync(dbFile)) {
       return { valid: false, reason: '缺少备份数据库文件' };
     }
@@ -160,7 +170,11 @@ export class BackupService {
 
     try {
       const stagedDb = path.join(stagedDir, 'workbench.sqlite3');
-      fs.copyFileSync(path.join(safeDir, verification.manifest.db_filename), stagedDb);
+      const verifiedDbFile = assertPathInsideAllowedRoots(
+        path.join(safeDir, verification.manifest.db_filename),
+        [safeDir]
+      );
+      fs.copyFileSync(verifiedDbFile, stagedDb);
 
       // Re-verify staged copy
       if (sha256File(stagedDb) !== verification.manifest.db_sha256) {
@@ -171,29 +185,62 @@ export class BackupService {
       const preSnap = this.createBackup();
 
       // Copy restored DB to target path via SQLite backup/replace
-      // Since live DB is open, copy staged content into a new file after checkpointing
       this.wbDb.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       const sourceDb = new DatabaseSync(stagedDb, { readOnly: true });
       try {
-        // Restore tables inside a transaction by detaching/copying or file replace
-        // Safest in-process method: copy rows or replace file if caller reopens,
-        // here we use SQLite ATTACH + table replace or atomic file swap on reopen.
-        // For live safety, we perform atomic SQLite table restore inside transaction:
-        const tables = sourceDb
-          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-          .all() as Array<{ name: string }>;
+        const mainTables = (
+          this.wbDb.db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            .all() as Array<{ name: string }>
+        ).map((t) => t.name);
+        const mainTableSet = new Set(mainTables);
 
+        const srcTables = (
+          sourceDb
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            .all() as Array<{ name: string }>
+        )
+          .map((t) => t.name)
+          .filter((name) => mainTableSet.has(name));
+
+        const escapeIdent = (ident: string) => `"${ident.replace(/"/g, '""')}"`;
+
+        let attached = false;
         this.wbDb.db.exec('PRAGMA foreign_keys = OFF;');
-        this.wbDb.db.exec(`ATTACH DATABASE '${stagedDb.replace(/'/g, "''")}' AS restore_src;`);
         try {
+          this.wbDb.db.exec(`ATTACH DATABASE '${stagedDb.replace(/'/g, "''")}' AS restore_src;`);
+          attached = true;
           this.wbDb.transaction(() => {
-            for (const { name } of tables) {
-              this.wbDb.db.exec(`DELETE FROM main."${name}";`);
-              this.wbDb.db.exec(`INSERT INTO main."${name}" SELECT * FROM restore_src."${name}";`);
+            // Clear all main tables first so stale rows don't survive
+            for (const tableName of mainTables) {
+              this.wbDb.db.exec(`DELETE FROM main.${escapeIdent(tableName)};`);
+            }
+            for (const tableName of srcTables) {
+              const mainCols = new Set(
+                (this.wbDb.db.prepare(`PRAGMA main.table_info(${escapeIdent(tableName)})`).all() as Array<{ name: string }>).map(
+                  (c) => c.name
+                )
+              );
+              const srcCols = (
+                sourceDb.prepare(`PRAGMA table_info(${escapeIdent(tableName)})`).all() as Array<{ name: string }>
+              )
+                .map((c) => c.name)
+                .filter((col) => mainCols.has(col));
+              if (srcCols.length === 0) continue;
+              const colList = srcCols.map(escapeIdent).join(', ');
+              this.wbDb.db.exec(
+                `INSERT INTO main.${escapeIdent(tableName)} (${colList}) SELECT ${colList} FROM restore_src.${escapeIdent(tableName)};`
+              );
             }
           });
         } finally {
-          this.wbDb.db.exec('DETACH DATABASE restore_src;');
+          if (attached) {
+            try {
+              this.wbDb.db.exec('DETACH DATABASE restore_src;');
+            } catch {
+              // ignore detach error
+            }
+          }
           this.wbDb.db.exec('PRAGMA foreign_keys = ON;');
         }
       } finally {

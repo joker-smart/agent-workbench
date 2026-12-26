@@ -12,5 +12,11 @@ export default defineConfig({
     include: ['tests/**/*.test.ts'],
     testTimeout: 15000,
     pool: 'forks',
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'json-summary'],
+      include: ['src/shared/**/*.ts', 'src/server/**/*.ts'],
+      exclude: ['src/server/index.ts', 'src/shared/types.ts'],
+    },
   },
 });

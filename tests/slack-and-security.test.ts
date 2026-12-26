@@ -6,15 +6,28 @@ import { createWorkbenchApp } from '../src/server/index.js';
 import { assertPathInsideAllowedRoots, PathSecurityError } from '../src/server/config.js';
 
 const tempDirs: string[] = [];
+const openDbs: Array<{ close: () => void }> = [];
 
-function createTestEnv() {
+function createTestEnv(overrides?: { webhookSecret?: string }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-sec-test-'));
   tempDirs.push(dir);
-  const { services } = createWorkbenchApp({ dataDir: dir, allowedRoots: [dir] });
-  return { dir, services };
+  const { app, services } = createWorkbenchApp({
+    dataDir: dir,
+    allowedRoots: [dir],
+    webhookSecret: overrides?.webhookSecret ?? 'test-webhook-secret-xyz',
+  });
+  openDbs.push(services.wbDb);
+  return { dir, app, services };
 }
 
 afterEach(() => {
+  while (openDbs.length > 0) {
+    try {
+      openDbs.pop()!.close();
+    } catch {
+      // already closed
+    }
+  }
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -164,10 +177,13 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     expect(receivedPrompts[0]).toContain('[REDACTED_API_KEY]');
     expect(receivedPrompts[0]).toContain('[REDACTED_EMAIL]');
 
-    // Sec 20 #16: API key and raw secret MUST NOT appear in SQLite
+    // Sec 20 #16: API key and raw secret MUST NOT appear in SQLite (checkpoint WAL first!)
+    services.wbDb.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     const rawDbText = fs.readFileSync(services.config.dbPath).toString('latin1');
-    expect(rawDbText).not.toContain('sk-fake-slack-key-000000');
-    expect(rawDbText).not.toContain('mySecretPass123');
+    const walPath = `${services.config.dbPath}-wal`;
+    const rawWalText = fs.existsSync(walPath) ? fs.readFileSync(walPath).toString('latin1') : '';
+    expect(rawDbText + rawWalText).not.toContain('sk-fake-slack-key-000000');
+    expect(rawDbText + rawWalText).not.toContain('mySecretPass123');
     services.wbDb.close();
   });
 
@@ -178,7 +194,7 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     const body = JSON.stringify({ messages: [] });
     const nowSec = Math.floor(Date.now() / 1000);
     const replayId = 'r-1';
-    const sig = services.webhookService.signPayload(body, nowSec, replayId);
+    const sig = services.webhookService.signPayload(body, nowSec, replayId, 'slack');
 
     // Unsigned rejected
     expect(
@@ -188,6 +204,30 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
         signature: undefined,
         timestampHeader: String(nowSec),
         replayId,
+      }).ok
+    ).toBe(false);
+
+    // Expired timestamp rejected
+    const expiredTs = nowSec - 600;
+    const expiredSig = services.webhookService.signPayload(body, expiredTs, 'r-expired', 'slack');
+    expect(
+      services.webhookService.verifyAndRecord({
+        source: 'slack',
+        rawBody: body,
+        signature: expiredSig,
+        timestampHeader: String(expiredTs),
+        replayId: 'r-expired',
+      }).ok
+    ).toBe(false);
+
+    // Cross-source signature rejected
+    expect(
+      services.webhookService.verifyAndRecord({
+        source: 'github',
+        rawBody: body,
+        signature: sig,
+        timestampHeader: String(nowSec),
+        replayId: 'r-cross-source',
       }).ok
     ).toBe(false);
 
@@ -222,6 +262,11 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     const escapeLink = path.join(dir, 'escape-link');
     fs.symlinkSync('/etc', escapeLink);
     expect(() => assertPathInsideAllowedRoots(path.join(escapeLink, 'hosts'), [dir])).toThrow(PathSecurityError);
+
+    // Broken symlink escape rejected
+    const brokenLink = path.join(dir, 'broken-escape-link');
+    fs.symlinkSync('/etc/nonexistent-workbench-target', brokenLink);
+    expect(() => assertPathInsideAllowedRoots(brokenLink, [dir])).toThrow(PathSecurityError);
 
     services.wbDb.close();
   });

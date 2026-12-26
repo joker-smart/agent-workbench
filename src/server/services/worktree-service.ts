@@ -20,6 +20,19 @@ export interface WorktreeInfo {
 export class WorktreeService {
   constructor(private readonly config: WorkbenchConfig) {}
 
+  public getAllowedRoots(): string[] {
+    return this.config.allowedRoots;
+  }
+
+  private assertSafeGitRef(refName: string, label: string, allowCommitish = false): string {
+    const trimmed = refName.trim();
+    const forbidden = allowCommitish ? /[\s?*[\]\\\0]/ : /[\s~^:?*[\]\\@{}\0]/;
+    if (!trimmed || trimmed.startsWith('-') || forbidden.test(trimmed) || trimmed.includes('..')) {
+      throw new Error(`非法的 Git ${label}：${refName}`);
+    }
+    return trimmed;
+  }
+
   public inspectRepo(repoPath: string): { isGitRepo: boolean; defaultBranch: string; headSha: string; error?: string } {
     let safeRepo: string;
     try {
@@ -74,9 +87,29 @@ export class WorktreeService {
       throw new Error(inspection.error ?? `无法创建工作树：${safeRepo} 不是有效的 Git 仓库`);
     }
 
-    const baseBranch = input.baseBranch || inspection.defaultBranch;
+    const baseBranch = this.assertSafeGitRef(input.baseBranch || inspection.defaultBranch, '基准分支名', true);
     const slug = input.cardId.toLowerCase().replace(/[^a-z0-9-_]/g, '-');
-    const branchName = input.branchName || `task/${slug}`;
+    const branchName = this.assertSafeGitRef(input.branchName || `task/${slug}`, '分支名');
+
+    // Verify branchName is valid per git check-ref-format and resolve baseBranch commit SHA
+    try {
+      execFileSync('git', ['-C', safeRepo, 'check-ref-format', '--branch', branchName], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      throw new Error(`非法的 Git 分支名：${branchName}`);
+    }
+
+    let baseCommitSha = inspection.headSha;
+    try {
+      baseCommitSha = execFileSync('git', ['-C', safeRepo, 'rev-parse', '--verify', '--end-of-options', `${baseBranch}^{commit}`], {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch {
+      throw new Error(`无效的基准分支或提交：${baseBranch}`);
+    }
+
     const repoName = path.basename(safeRepo).replace(/[^a-zA-Z0-9-_]/g, '-');
     const targetDir = path.join(this.config.worktreesRoot, `${repoName}-${slug}`);
 
@@ -91,7 +124,7 @@ export class WorktreeService {
       return {
         repoPath: safeRepo,
         baseBranch,
-        baseCommitSha: inspection.headSha,
+        baseCommitSha,
         branchName,
         worktreePath: safeWorktree,
         hasUncommittedChanges: false,
@@ -111,8 +144,8 @@ export class WorktreeService {
 
     try {
       const args = branchExists
-        ? ['-C', safeRepo, 'worktree', 'add', safeWorktree, branchName]
-        : ['-C', safeRepo, 'worktree', 'add', '-b', branchName, safeWorktree, baseBranch];
+        ? ['-C', safeRepo, 'worktree', 'add', '--', safeWorktree, branchName]
+        : ['-C', safeRepo, 'worktree', 'add', '-b', branchName, '--', safeWorktree, baseBranch];
 
       execFileSync('git', args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (err) {
@@ -122,7 +155,7 @@ export class WorktreeService {
     return {
       repoPath: safeRepo,
       baseBranch,
-      baseCommitSha: inspection.headSha,
+      baseCommitSha,
       branchName,
       worktreePath: safeWorktree,
       hasUncommittedChanges: false,
@@ -130,16 +163,17 @@ export class WorktreeService {
   }
 
   public hasUncommittedChanges(worktreePath: string): boolean {
+    const safePath = assertPathInsideAllowedRoots(worktreePath, this.config.allowedRoots);
+    if (!fs.existsSync(safePath)) return false;
     try {
-      const safePath = assertPathInsideAllowedRoots(worktreePath, this.config.allowedRoots);
-      if (!fs.existsSync(safePath)) return false;
       const status = execFileSync('git', ['-C', safePath, 'status', '--porcelain'], {
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
       return status.length > 0;
     } catch {
-      return false;
+      // Fail closed: if git status fails on an existing directory, treat as dirty so we don't blindly reuse or delete it
+      return true;
     }
   }
 
@@ -151,6 +185,11 @@ export class WorktreeService {
     const safeWorktree = assertPathInsideAllowedRoots(worktreePath, this.config.allowedRoots);
 
     if (!fs.existsSync(safeWorktree)) {
+      try {
+        execFileSync('git', ['-C', safeRepo, 'worktree', 'prune'], { stdio: 'ignore' });
+      } catch {
+        // ignore prune errors
+      }
       return { removed: true };
     }
 
@@ -163,7 +202,7 @@ export class WorktreeService {
 
     const args = ['-C', safeRepo, 'worktree', 'remove'];
     if (force) args.push('--force');
-    args.push(safeWorktree);
+    args.push('--', safeWorktree);
 
     execFileSync('git', args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
     return { removed: true };
@@ -177,6 +216,13 @@ export class WorktreeService {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const safeDirtyCheck = (wtPath: string): boolean => {
+      try {
+        return this.hasUncommittedChanges(wtPath);
+      } catch {
+        return false;
+      }
+    };
     const entries: Array<{ path: string; branch: string; head: string; dirty: boolean }> = [];
     let current: { path?: string; branch?: string; head?: string } = {};
     for (const line of out.split('\n')) {
@@ -186,7 +232,7 @@ export class WorktreeService {
             path: current.path,
             branch: current.branch ?? '',
             head: current.head ?? '',
-            dirty: this.hasUncommittedChanges(current.path),
+            dirty: safeDirtyCheck(current.path),
           });
         }
         current = { path: line.slice('worktree '.length).trim() };
@@ -201,7 +247,7 @@ export class WorktreeService {
         path: current.path,
         branch: current.branch ?? '',
         head: current.head ?? '',
-        dirty: this.hasUncommittedChanges(current.path),
+        dirty: safeDirtyCheck(current.path),
       });
     }
     return entries;

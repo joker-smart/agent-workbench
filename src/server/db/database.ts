@@ -15,6 +15,7 @@ export class WorkbenchDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
   public readonly backupsDir: string;
+  private txDepth = 0;
 
   constructor(dbPath: string, backupsDir: string) {
     this.dbPath = dbPath;
@@ -56,6 +57,7 @@ export class WorkbenchDatabase {
     }
 
     if (existedBefore) {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       const snapName = `pre-migration-v${currentVersion}-to-v${CURRENT_SCHEMA_VERSION}-${Date.now()}.sqlite3`;
       const snapPath = path.join(this.backupsDir, snapName);
       fs.copyFileSync(this.dbPath, snapPath);
@@ -257,12 +259,36 @@ export class WorkbenchDatabase {
   }
 
   public transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      const sp = `sp_${this.txDepth}`;
+      this.db.exec(`SAVEPOINT ${sp};`);
+      this.txDepth += 1;
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp};`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp};`);
+        } catch {
+          // ignore
+        }
+        throw err;
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+
     this.db.exec('BEGIN IMMEDIATE;');
+    this.txDepth = 1;
     try {
       const result = fn();
+      this.txDepth = 0;
       this.db.exec('COMMIT;');
       return result;
     } catch (err) {
+      this.txDepth = 0;
       try {
         this.db.exec('ROLLBACK;');
       } catch {

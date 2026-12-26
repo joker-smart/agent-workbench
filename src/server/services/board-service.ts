@@ -414,17 +414,16 @@ function buildDefaultRepoIndex(): RepoIndexEntry[] {
 }
 
 export function inferExecutionLocation(baseUrl: string): 'local_service' | 'remote_api' {
-  const lower = baseUrl.toLowerCase();
-  if (
-    lower.startsWith('http://localhost') ||
-    lower.startsWith('http://127.0.0.1') ||
-    lower.startsWith('http://[::1]') ||
-    lower.startsWith('https://localhost') ||
-    lower.startsWith('https://127.0.0.1') ||
-    lower.includes('ollama') ||
-    lower.includes('lmstudio')
-  ) {
-    return 'local_service';
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+        return 'local_service';
+      }
+    }
+  } catch {
+    // Non-URL or invalid URL defaults to remote_api (fail closed for privacy guard)
   }
   return 'remote_api';
 }

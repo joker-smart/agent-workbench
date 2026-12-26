@@ -35,11 +35,17 @@ export interface WorkbenchServices {
 export function createApiRouter(svc: WorkbenchServices): Router {
   const router = express.Router();
 
-  // LAN access key guard if LAN mode is explicitly enabled (Sec 11)
+  // LAN access key guard if LAN mode is explicitly enabled (Sec 11, fail-closed)
   router.use((req, res, next) => {
-    if (svc.config.allowLan && svc.config.lanAccessKey) {
-      const provided = req.header('x-workbench-key');
-      if (provided !== svc.config.lanAccessKey) {
+    if (svc.config.allowLan) {
+      if (!svc.config.lanAccessKey) {
+        res.status(503).json({ error: '已启用局域网模式但未配置 WORKBENCH_LAN_KEY，已拒绝访问' });
+        return;
+      }
+      const provided = req.header('x-workbench-key') ?? (req.path === '/events/stream' && typeof req.query.key === 'string' ? req.query.key : '');
+      const expectedBuf = Buffer.from(svc.config.lanAccessKey, 'utf8');
+      const providedBuf = Buffer.from(provided, 'utf8');
+      if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
         res.status(401).json({ error: '局域网访问需要有效的访问密钥' });
         return;
       }
@@ -52,7 +58,11 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   const broadcast = (event: string, data: unknown) => {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const client of sseClients) {
-      client.write(payload);
+      try {
+        client.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
     }
   };
 
@@ -64,11 +74,18 @@ export function createApiRouter(svc: WorkbenchServices): Router {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
-    res.write(`event: connected\ndata: ${JSON.stringify({ ts: nowUtcIso() })}\n\n`);
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    try {
+      res.write(`event: connected\ndata: ${JSON.stringify({ ts: nowUtcIso() })}\n\n`);
+    } catch {
+      return;
+    }
     sseClients.add(res);
-    req.on('close', () => {
+    const cleanup = () => {
       sseClients.delete(res);
-    });
+    };
+    req.on('close', cleanup);
+    res.on('error', cleanup);
   });
 
   // --- Projects ---
@@ -282,6 +299,18 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         return;
       }
 
+      const turnId = req.body?.turn_id ? String(req.body.turn_id) : null;
+      if (turnId) {
+        const turnTotal = svc.wbDb.db
+          .prepare('SELECT COALESCE(SUM(size_bytes), 0) as total FROM attachments WHERE turn_id = ?')
+          .get(turnId) as { total: number };
+        if ((turnTotal?.total ?? 0) + req.file.size > svc.config.maxTurnAttachmentsBytes) {
+          fs.unlinkSync(req.file.path);
+          res.status(413).json({ error: '单轮对话附件总大小超过 200MB 限制' });
+          return;
+        }
+      }
+
       const id = `att-${crypto.randomBytes(5).toString('hex')}`;
       const isImage = ALLOWED_IMAGE_MIMES.has(req.file.mimetype);
       const now = nowUtcIso();
@@ -296,7 +325,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
             id,
             card.id,
             req.body?.session_id ?? null,
-            req.body?.turn_id ?? null,
+            turnId,
             req.file!.originalname,
             req.file!.mimetype,
             req.file!.size,
@@ -322,6 +351,13 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         },
       });
     } catch (err) {
+      if (req.file && fs.existsSync(req.file.path)) {
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
       handleError(res, err);
     }
   });
@@ -350,13 +386,17 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   // --- Agent Sessions & Codex App Server ---
   router.get('/codex/capabilities', async (req, res) => {
-    if (req.query.refresh === 'true') {
-      await svc.codexProvider.connectAndProbe();
+    try {
+      if (req.query.refresh === 'true') {
+        await svc.codexProvider.connectAndProbe();
+      }
+      res.json({
+        capabilities: svc.codexProvider.getCapabilities(),
+        resources: svc.sessionService.getSystemResources(),
+      });
+    } catch (err) {
+      handleError(res, err);
     }
-    res.json({
-      capabilities: svc.codexProvider.getCapabilities(),
-      resources: svc.sessionService.getSystemResources(),
-    });
   });
 
   router.get('/sessions', (req, res) => {
@@ -546,21 +586,25 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   });
 
   router.post('/repo-index/match', (req, res) => {
-    let text = String(req.body.text ?? '');
-    if (req.body.card_id) {
-      const card = svc.cardService.getCard(String(req.body.card_id));
-      if (card) {
-        text = [
-          card.title,
-          card.summary,
-          card.description,
-          card.labels.join(' '),
-          card.source_refs.map((s) => `${s.label} ${s.url ?? ''}`).join(' '),
-        ].join('\n');
+    try {
+      let text = String(req.body?.text ?? '');
+      if (req.body?.card_id) {
+        const card = svc.cardService.getCard(String(req.body.card_id));
+        if (card) {
+          text = [
+            card.title,
+            card.summary,
+            card.description,
+            card.labels.join(' '),
+            card.source_refs.map((s) => `${s.label} ${s.url ?? ''}`).join(' '),
+          ].join('\n');
+        }
       }
+      const matches = svc.boardService.matchReposByText(text);
+      res.json({ matches });
+    } catch (err) {
+      handleError(res, err);
     }
-    const matches = svc.boardService.matchReposByText(text);
-    res.json({ matches });
   });
 
   router.get('/worktree-policy', (_req, res) => {
@@ -568,10 +612,14 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   });
 
   router.patch('/worktree-policy', (req, res) => {
-    const policy = svc.boardService.updateWorktreePolicy({
-      require_worktree_on_edit: Boolean(req.body.require_worktree_on_edit),
-    });
-    res.json(policy);
+    try {
+      const policy = svc.boardService.updateWorktreePolicy({
+        require_worktree_on_edit: Boolean(req.body?.require_worktree_on_edit),
+      });
+      res.json(policy);
+    } catch (err) {
+      handleError(res, err);
+    }
   });
 
   router.patch('/model-profiles/:id', (req, res) => {
@@ -589,8 +637,12 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   });
 
   router.patch('/slack/config', (req, res) => {
-    const config = svc.slackService.updateScanConfig(req.body);
-    res.json({ config });
+    try {
+      const config = svc.slackService.updateScanConfig(req.body);
+      res.json({ config });
+    } catch (err) {
+      handleError(res, err);
+    }
   });
 
   router.get('/slack/rules', (_req, res) => {
@@ -653,30 +705,36 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   // --- Signed Webhooks (Sec 10.2 & 19.4) ---
   router.post('/webhooks/:source', async (req, res) => {
-    const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
-    const check = svc.webhookService.verifyAndRecord({
-      source: req.params.source,
-      rawBody,
-      signature: req.header('x-workbench-signature'),
-      timestampHeader: req.header('x-workbench-timestamp'),
-      replayId: req.header('x-workbench-replay-id'),
-    });
-
-    if (!check.ok) {
-      res.status(check.statusCode).json({ error: check.reason });
-      return;
-    }
-
-    if (req.params.source === 'slack') {
-      const result = await svc.slackService.ingestCollectorBatch({
-        trigger_type: 'plugin_webhook',
-        messages: req.body?.messages ?? [],
+    try {
+      const rawBody =
+        (req as Request & { rawBody?: string }).rawBody ??
+        (typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {}));
+      const check = svc.webhookService.verifyAndRecord({
+        source: req.params.source,
+        rawBody,
+        signature: req.header('x-workbench-signature'),
+        timestampHeader: req.header('x-workbench-timestamp'),
+        replayId: req.header('x-workbench-replay-id'),
       });
-      res.json({ ok: true, result });
-      return;
-    }
 
-    res.json({ ok: true, source: req.params.source });
+      if (!check.ok) {
+        res.status(check.statusCode).json({ error: check.reason });
+        return;
+      }
+
+      if (req.params.source === 'slack') {
+        const result = await svc.slackService.ingestCollectorBatch({
+          trigger_type: 'plugin_webhook',
+          messages: req.body?.messages ?? [],
+        });
+        res.json({ ok: true, result });
+        return;
+      }
+
+      res.json({ ok: true, source: req.params.source });
+    } catch (err) {
+      handleError(res, err);
+    }
   });
 
   return router;

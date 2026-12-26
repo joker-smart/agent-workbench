@@ -184,9 +184,13 @@ export class SlackService {
       return { passed: false, hit_rule: null, skip_reason: 'cc_only' };
     }
 
+    const mentionTargets = [cfg.user_handle, cfg.user_display_name]
+      .map((s) => (s ?? '').trim())
+      .filter(Boolean)
+      .map((s) => `@${escapeRegExp(s)}`);
     const textMentionsUser =
       Boolean(msg.mentions_user) ||
-      new RegExp(`@${cfg.user_handle}|@${cfg.user_display_name}`, 'i').test(trimmed);
+      (mentionTargets.length > 0 && new RegExp(mentionTargets.join('|'), 'i').test(trimmed));
 
     if (textMentionsUser) {
       return { passed: true, hit_rule: 'direct_mention', skip_reason: null };
@@ -222,8 +226,8 @@ export class SlackService {
         [/xox[baprs]-[a-zA-Z0-9-]{10,}/g, '[REDACTED_SLACK_TOKEN]'],
         [/gh[pousr]_[a-zA-Z0-9]{16,}/g, '[REDACTED_GITHUB_TOKEN]'],
         [/Bearer\s+[a-zA-Z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]'],
-        [/(password|passwd|密码|secret|api_?key|token|access_?token)\s*[:=：]\s*(?!\[REDACTED_)[^\s,;"'，。]+/gi, '$1=[REDACTED_SECRET]'],
-        [/(客户名称|客户账号|customer_name|customer_id)\s*[:=：]\s*[^\s,;"'，。]+/gi, '$1=[REDACTED_CUSTOMER]'],
+        [/(password|passwd|密码|secret|api_?key|token|access_?token)\s*[:=：]\s*(?!\[REDACTED_)(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi, '$1=[REDACTED_SECRET]'],
+        [/(客户名称|客户账号|customer_name|customer_id)\s*[:=：]\s*(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi, '$1=[REDACTED_CUSTOMER]'],
         [/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]'],
         [/(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]'],
       ];
@@ -240,12 +244,31 @@ export class SlackService {
 
       const cfg = this.getScanConfig();
       for (const customPattern of cfg.custom_sensitive_patterns ?? []) {
-        if (!customPattern.trim()) continue;
-        const re = new RegExp(customPattern, 'gi');
-        text = text.replace(re, () => {
-          count++;
-          return '[REDACTED_CUSTOM]';
-        });
+        const trimmedPattern = customPattern.trim();
+        if (!trimmedPattern) continue;
+        if (trimmedPattern.length > 200 || /(\([^)]*[+*][^)]*\))[+*]/.test(trimmedPattern)) {
+          // Reject potentially catastrophic nested quantifiers (ReDoS) by falling back to literal match
+          const literalRe = new RegExp(escapeRegExp(trimmedPattern), 'gi');
+          text = text.replace(literalRe, () => {
+            count++;
+            return '[REDACTED_CUSTOM]';
+          });
+          continue;
+        }
+        try {
+          const re = new RegExp(trimmedPattern, 'gi');
+          text = text.replace(re, () => {
+            count++;
+            return '[REDACTED_CUSTOM]';
+          });
+        } catch {
+          // Invalid user regex: fall back to literal match rather than failing redaction
+          const literalRe = new RegExp(escapeRegExp(trimmedPattern), 'gi');
+          text = text.replace(literalRe, () => {
+            count++;
+            return '[REDACTED_CUSTOM]';
+          });
+        }
       }
 
       return { ok: true, redacted_text: text, redactions_count: count };
@@ -800,4 +823,8 @@ export class SlackService {
         nowUtcIso()
       );
   }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

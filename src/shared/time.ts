@@ -60,14 +60,18 @@ export function isWithinScheduleWindow(
     minute: '2-digit',
     hour12: false,
   }).formatToParts(date);
-  const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+  const hh = rawHour === 24 ? 0 : rawHour;
   const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   const currentMinutes = hh * 60 + mm;
 
   const [sh, sm] = windowStart.split(':').map(Number);
   const [eh, em] = windowEnd.split(':').map(Number);
-  const startMinutes = (sh ?? 10) * 60 + (sm ?? 0);
-  const endMinutes = (eh ?? 19) * 60 + (em ?? 0);
+  const startMinutes = (Number.isFinite(sh) ? sh : 10) * 60 + (Number.isFinite(sm) ? sm : 0);
+  const endMinutes = (Number.isFinite(eh) ? eh : 19) * 60 + (Number.isFinite(em) ? em : 0);
 
-  return currentMinutes >= startMinutes && currentMinutes <= endMinutes;
+  if (startMinutes <= endMinutes) {
+    return currentMinutes >= startMinutes && currentMinutes <= endMinutes;
+  }
+  return currentMinutes >= startMinutes || currentMinutes <= endMinutes;
 }

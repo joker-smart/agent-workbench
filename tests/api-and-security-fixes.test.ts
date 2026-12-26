@@ -1,0 +1,248 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createWorkbenchApp } from '../src/server/index.js';
+
+interface RunningServer {
+  baseUrl: string;
+  server: http.Server;
+  dir: string;
+  services: ReturnType<typeof createWorkbenchApp>['services'];
+}
+
+const running: RunningServer[] = [];
+
+async function startServer(overrides?: Parameters<typeof createWorkbenchApp>[0]): Promise<RunningServer> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-api-'));
+  const { app, services } = createWorkbenchApp({
+    dataDir: dir,
+    allowedRoots: [dir],
+    webhookSecret: 'api-test-secret',
+    ...overrides,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const entry: RunningServer = { baseUrl: `http://127.0.0.1:${addr.port}`, server, dir, services };
+  running.push(entry);
+  return entry;
+}
+
+afterEach(async () => {
+  while (running.length > 0) {
+    const item = running.pop()!;
+    await new Promise<void>((resolve) => {
+      if (typeof item.server.closeAllConnections === 'function') item.server.closeAllConnections();
+      item.server.close(() => resolve());
+    });
+    try {
+      item.services.wbDb.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(item.dir, { recursive: true, force: true });
+  }
+});
+
+describe('HTTP API Routes, Security Guards & Error Handling', () => {
+  it('enforces fail-closed LAN auth (503 when key unset, 401 on wrong key, 200 on valid key)', async () => {
+    const noKey = await startServer({ allowLan: true, lanAccessKey: null });
+    const r503 = await fetch(`${noKey.baseUrl}/api/projects`);
+    expect(r503.status).toBe(503);
+
+    const withKey = await startServer({ allowLan: true, lanAccessKey: 'super-lan-key' });
+    const r401 = await fetch(`${withKey.baseUrl}/api/projects`, { headers: { 'x-workbench-key': 'wrong' } });
+    expect(r401.status).toBe(401);
+
+    const r200 = await fetch(`${withKey.baseUrl}/api/projects`, { headers: { 'x-workbench-key': 'super-lan-key' } });
+    expect(r200.status).toBe(200);
+  });
+
+  it('verifies webhook HMAC against raw HTTP bytes (preserving whitespace/key order) and fails closed when secret unset', async () => {
+    const unset = await startServer({ webhookSecret: '' });
+    const rUnset = await fetch(`${unset.baseUrl}/api/webhooks/slack`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [] }),
+    });
+    expect(rUnset.status).toBe(503);
+
+    const srv = await startServer({ webhookSecret: 'raw-body-secret' });
+    // Pretty-printed JSON with whitespace & custom key order
+    const rawBody = '{\n  "extra": 1,\n  "messages": []\n}';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const replayId = 'wh-raw-1';
+    const sig = srv.services.webhookService.signPayload(rawBody, nowSec, replayId, 'slack');
+
+    const okRes = await fetch(`${srv.baseUrl}/api/webhooks/slack`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-workbench-signature': sig,
+        'x-workbench-timestamp': String(nowSec),
+        'x-workbench-replay-id': replayId,
+      },
+      body: rawBody,
+    });
+    expect(okRes.status).toBe(200);
+
+    // Replay returns 409
+    const dupRes = await fetch(`${srv.baseUrl}/api/webhooks/slack`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-workbench-signature': sig,
+        'x-workbench-timestamp': String(nowSec),
+        'x-workbench-replay-id': replayId,
+      },
+      body: rawBody,
+    });
+    expect(dupRes.status).toBe(409);
+
+    // Other source returns 200 when signed for that source
+    const ghSig = srv.services.webhookService.signPayload(rawBody, nowSec, 'wh-gh-1', 'github');
+    const ghRes = await fetch(`${srv.baseUrl}/api/webhooks/github`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-workbench-signature': ghSig,
+        'x-workbench-timestamp': String(nowSec),
+        'x-workbench-replay-id': 'wh-gh-1',
+      },
+      body: rawBody,
+    });
+    expect(ghRes.status).toBe(200);
+  });
+
+  it('returns JSON errors for malformed JSON and missing body on Express 5', async () => {
+    const srv = await startServer();
+
+    const badJson = await fetch(`${srv.baseUrl}/api/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{invalid-json',
+    });
+    expect(badJson.status).toBe(400);
+    const badData = (await badJson.json()) as { error: string };
+    expect(badData.error).toContain('JSON');
+
+    // POST without Content-Type or body should not crash with TypeError on req.body
+    const noBody = await fetch(`${srv.baseUrl}/api/repo-index/match`, { method: 'POST' });
+    expect(noBody.status).toBe(200);
+  });
+
+  it('exercises full REST API lifecycle: projects, boards, cards, attachments, sessions, settings, slack, backups, SSE', async () => {
+    const srv = await startServer();
+    const j = (body: unknown) => ({
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    // SSE stream connects and receives connected event
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${srv.baseUrl}/api/events/stream`, { signal: sseController.signal });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(new TextDecoder().decode(firstChunk.value)).toContain('event: connected');
+
+    // Projects
+    const pCreate = await fetch(`${srv.baseUrl}/api/projects`, { method: 'POST', ...j({ name: 'Proj HTTP' }) });
+    expect(pCreate.status).toBe(201);
+    const { project } = (await pCreate.json()) as { project: { id: string } };
+    expect((await fetch(`${srv.baseUrl}/api/projects/${project.id}`, { method: 'PATCH', ...j({ name: 'Proj HTTP 2' }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/projects`)).status).toBe(200);
+
+    // Boards
+    const bCreate = await fetch(`${srv.baseUrl}/api/boards`, { method: 'POST', ...j({ project_id: project.id, name: 'Board HTTP' }) });
+    expect(bCreate.status).toBe(201);
+    const { board } = (await bCreate.json()) as { board: { id: string } };
+    expect((await fetch(`${srv.baseUrl}/api/boards/${board.id}/settings`, { method: 'PATCH', ...j({ name: 'Board Renamed' }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/boards?projectId=${project.id}`)).status).toBe(200);
+
+    // Cards
+    const cCreate = await fetch(`${srv.baseUrl}/api/cards`, {
+      method: 'POST',
+      ...j({ title: 'HTTP Card', board_id: board.id, project_id: project.id, priority: 'P1' }),
+    });
+    expect(cCreate.status).toBe(201);
+    const { card } = (await cCreate.json()) as { card: { id: string; version: number } };
+    expect((await fetch(`${srv.baseUrl}/api/cards`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/CARD-NOPE`)).status).toBe(404);
+
+    // Patch + version conflict 409
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}`, { method: 'PATCH', ...j({ title: 'HTTP Card v2', expected_version: card.version }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}`, { method: 'PATCH', ...j({ title: 'Conflict', expected_version: 1 }) })).status).toBe(409);
+
+    // Transition, comment, source, archive, events, export
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/transition`, { method: 'POST', ...j({ target_status: 'in_progress', explicit_user_action: true }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/comments`, { method: 'POST', ...j({ body: 'hello comment' }) })).status).toBe(201);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/sources`, { method: 'POST', ...j({ source_system: 'github', label: 'Issue #2', url: 'https://github.com/a/b/issues/2' }) })).status).toBe(201);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/archive`, { method: 'POST', ...j({ archive: true }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/archive`, { method: 'POST', ...j({ archive: false }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/events`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/export?cardId=${card.id}`)).status).toBe(200);
+
+    // Attachment upload & delete (and unsupported ext rejection)
+    const badForm = new FormData();
+    badForm.append('file', new Blob(['#!/bin/sh'], { type: 'application/x-sh' }), 'evil.sh');
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/attachments`, { method: 'POST', body: badForm })).status).toBe(400);
+
+    const okForm = new FormData();
+    okForm.append('file', new Blob(['hello world'], { type: 'text/plain' }), 'notes.txt');
+    const attRes = await fetch(`${srv.baseUrl}/api/cards/${card.id}/attachments`, { method: 'POST', body: okForm });
+    expect(attRes.status).toBe(201);
+    const { attachment } = (await attRes.json()) as { attachment: { id: string } };
+    expect((await fetch(`${srv.baseUrl}/api/attachments/${attachment.id}`, { method: 'DELETE' })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/attachments/att-missing`, { method: 'DELETE' })).status).toBe(404);
+
+    // Sessions & Codex capabilities
+    expect((await fetch(`${srv.baseUrl}/api/codex/capabilities`)).status).toBe(200);
+    const sStart = await fetch(`${srv.baseUrl}/api/cards/${card.id}/sessions/start`, {
+      method: 'POST',
+      ...j({ skip_worktree: true }),
+    });
+    expect(sStart.status).toBe(201);
+    const { session } = (await sStart.json()) as { session: { id: string } };
+    expect((await fetch(`${srv.baseUrl}/api/sessions?cardId=${card.id}&activeOnly=true`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/sessions/question`, { method: 'POST', ...j({ session_kind: 'question' }) })).status).toBe(201);
+    expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/messages`, { method: 'POST', ...j({ text: 'hello agent' }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/events?afterSequence=0`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/live-stream`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/interrupt`, { method: 'POST' })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/recover`, { method: 'POST', ...j({}) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/control`, { method: 'POST', ...j({ action: 'pin' }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/report-complete`, { method: 'POST', ...j({ summary: 'done', tests_passed: true }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/authorizations`, { method: 'POST', ...j({ session_id: session.id, action_category: 'local_file_edit', target_paths: [srv.dir] }) })).status).toBe(201);
+
+    // Settings, repo-index, worktree-policy, model-profiles, slack, backups
+    expect((await fetch(`${srv.baseUrl}/api/model-profiles`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/model-profiles/profile-codex-default`, { method: 'PATCH', ...j({ model: 'gpt-5-codex' }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/repo-index`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/repo-index`, { method: 'PUT', ...j({ repos: [] }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/repo-index/match`, { method: 'POST', ...j({ card_id: card.id }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/worktree-policy`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/worktree-policy`, { method: 'PATCH', ...j({ require_worktree_on_edit: true }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/slack/status`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/slack/config`, { method: 'PATCH', ...j({ interval_minutes: 10 }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/slack/rules`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/slack/rules`, { method: 'POST', ...j({ scope_type: 'channel', scope_id: 'C9', scope_label: '#c9', allow_remote_api: false }) })).status).toBe(201);
+    expect((await fetch(`${srv.baseUrl}/api/slack/scan`, { method: 'POST', ...j({ messages: [] }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/worktrees?repoPath=${encodeURIComponent(srv.dir)}`)).status).toBe(200);
+
+    const bkCreate = await fetch(`${srv.baseUrl}/api/backups`, { method: 'POST' });
+    expect(bkCreate.status).toBe(201);
+    const bkData = (await bkCreate.json()) as { backupDir: string };
+    expect((await fetch(`${srv.baseUrl}/api/backups`)).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/backups/restore`, { method: 'POST', ...j({ backup_dir: bkData.backupDir }) })).status).toBe(200);
+
+    // Delete card & project
+    expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}`, { method: 'DELETE', ...j({ reason: 'cleanup' }) })).status).toBe(200);
+    expect((await fetch(`${srv.baseUrl}/api/projects/${project.id}`, { method: 'DELETE', ...j({ reason: 'cleanup' }) })).status).toBe(200);
+
+    sseController.abort();
+  });
+});

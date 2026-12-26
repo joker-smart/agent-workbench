@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentSession, Board, Card, CoreStatus, ProviderCapabilities } from '@shared/types';
 import { api } from './api/client';
 import { ActivePage, Sidebar } from './components/Sidebar';
@@ -38,8 +38,10 @@ export const App: React.FC = () => {
   const [toastError, setToastError] = useState<string | null>(null);
 
   const currentBoard = boards[0] ?? null;
+  const refreshSeqRef = useRef(0);
 
   const refreshData = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const [boardRes, cardsRes, sessRes, capRes] = await Promise.all([
         api.getBoards(),
@@ -53,29 +55,34 @@ export const App: React.FC = () => {
         api.getSessions(),
         api.getCapabilities(),
       ]);
+      if (seq !== refreshSeqRef.current) return;
       setBoards(boardRes.boards);
       setCards(cardsRes.cards);
       setSessions(sessRes.sessions);
       setResources(sessRes.resources);
       setCapabilities(capRes.capabilities);
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
       setToastError((err as Error).message);
     }
   }, [archiveScope, search, priorityFilter, sourceFilter, sortMode]);
+
+  const refreshDataRef = useRef(refreshData);
+  refreshDataRef.current = refreshData;
 
   useEffect(() => {
     refreshData();
   }, [refreshData]);
 
-  // SSE realtime refresh
+  // SSE realtime refresh (mount once; never tear down on search/filter changes)
   useEffect(() => {
     const es = new EventSource('/api/events/stream');
-    const onUpdate = () => refreshData();
+    const onUpdate = () => refreshDataRef.current();
     es.addEventListener('card_updated', onUpdate);
     es.addEventListener('board_updated', onUpdate);
     es.addEventListener('session_updated', onUpdate);
     return () => es.close();
-  }, [refreshData]);
+  }, []);
 
   const cardsById = useMemo(() => new Map(cards.map((c) => [c.id, c])), [cards]);
   const activeSession = useMemo(

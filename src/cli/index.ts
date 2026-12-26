@@ -23,8 +23,9 @@ async function main() {
   try {
     if (group === 'card') {
       if (action === 'list') {
-        const status = getFlag(rest, '--status') as CoreStatus | undefined;
-        const search = getFlag(rest, '--search');
+        const parsed = parseCliArgs(rest, ['--status', '--search']);
+        const status = parsed.flags['--status'] as CoreStatus | undefined;
+        const search = parsed.flags['--search'];
         const cards = services.cardService.listCards({ status, search });
         for (const c of cards) {
           console.log(
@@ -35,19 +36,21 @@ async function main() {
       }
 
       if (action === 'create') {
-        const title = rest.find((r) => !r.startsWith('--'));
-        if (!title) throw new Error('用法: workbench card create "任务标题" [--priority P1] [--status inbox]');
-        const priority = (getFlag(rest, '--priority') ?? null) as Priority;
-        const status = (getFlag(rest, '--status') ?? 'planned') as CoreStatus;
+        const parsed = parseCliArgs(rest, ['--priority', '--status']);
+        const title = parsed.positionals[0];
+        if (!title) throw new Error('用法: workbench card create "任务标题" [--priority P1] [--status planned]');
+        const priority = (parsed.flags['--priority'] ?? null) as Priority;
+        const status = (parsed.flags['--status'] ?? 'planned') as CoreStatus;
         const { card } = services.cardService.createCard({ title, priority, status, source: 'cli' });
         console.log(JSON.stringify(card, null, 2));
         return;
       }
 
       if (action === 'move') {
-        const [cardId, targetStatus] = rest.filter((r) => !r.startsWith('--'));
+        const parsed = parseCliArgs(rest, ['--reason']);
+        const [cardId, targetStatus] = parsed.positionals;
         if (!cardId || !targetStatus) throw new Error('用法: workbench card move <CARD_ID> <STATUS> [--reason "..."]');
-        const reason = getFlag(rest, '--reason');
+        const reason = parsed.flags['--reason'];
         const res = services.cardService.transitionStatus(cardId, targetStatus as CoreStatus, {
           actor_type: 'user',
           actor_name: '我',
@@ -60,7 +63,8 @@ async function main() {
       }
 
       if (action === 'history') {
-        const cardId = rest[0];
+        const parsed = parseCliArgs(rest, []);
+        const cardId = parsed.positionals[0];
         if (!cardId) throw new Error('用法: workbench card history <CARD_ID>');
         const events = services.cardService.getEvents(cardId);
         for (const e of events) {
@@ -82,9 +86,10 @@ async function main() {
 
     if (group === 'session') {
       if (action === 'start') {
-        const cardId = rest[0];
+        const parsed = parseCliArgs(rest, ['--repo']);
+        const cardId = parsed.positionals[0];
         if (!cardId) throw new Error('用法: workbench session start <CARD_ID> [--repo /path/to/repo]');
-        const repoPath = getFlag(rest, '--repo');
+        const repoPath = parsed.flags['--repo'];
         const res = await services.sessionService.startWorkSession({
           cardId,
           repoPath,
@@ -101,16 +106,31 @@ async function main() {
     }
 
     if (group === 'slack' && action === 'scan') {
-      const file = getFlag(rest, '--file');
-      const messages = file ? JSON.parse(fs.readFileSync(file, 'utf-8')) : [];
-      const res = await services.slackService.ingestCollectorBatch({ trigger_type: 'manual', messages });
+      const parsed = parseCliArgs(rest, ['--file']);
+      const file = parsed.flags['--file'];
+      let messages: unknown = [];
+      if (file) {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        if (Array.isArray(raw)) {
+          messages = raw;
+        } else if (raw && typeof raw === 'object' && Array.isArray((raw as { messages?: unknown }).messages)) {
+          messages = (raw as { messages: unknown[] }).messages;
+        } else {
+          throw new Error('Slack 消息文件格式错误：必须为 JSON 数组或包含 messages 数组的对象');
+        }
+      }
+      const res = await services.slackService.ingestCollectorBatch({
+        trigger_type: 'manual',
+        messages: messages as never[],
+      });
       console.log(JSON.stringify(res, null, 2));
       return;
     }
 
     if (group === 'export') {
-      const projectId = getFlag(rest, '--project');
-      const cardId = getFlag(rest, '--card');
+      const parsed = parseCliArgs(rest, ['--project', '--card']);
+      const projectId = parsed.flags['--project'];
+      const cardId = parsed.flags['--card'];
       const data = services.cardService.exportData({ projectId, cardId });
       console.log(JSON.stringify(data, null, 2));
       return;
@@ -123,15 +143,44 @@ async function main() {
     }
 
     printHelp();
+    process.exitCode = 1;
   } finally {
     services.wbDb.close();
   }
 }
 
-function getFlag(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx !== -1 && idx + 1 < args.length) return args[idx + 1];
-  return undefined;
+export function parseCliArgs(
+  args: string[],
+  valueFlags: string[]
+): { positionals: string[]; flags: Record<string, string | undefined> } {
+  const valueFlagSet = new Set(valueFlags);
+  const positionals: string[] = [];
+  const flags: Record<string, string | undefined> = {};
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--')) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = arg.slice(0, eqIdx);
+        if (valueFlagSet.has(key)) {
+          flags[key] = arg.slice(eqIdx + 1);
+          continue;
+        }
+      } else if (valueFlagSet.has(arg)) {
+        const next = args[i + 1];
+        if (next === undefined || next.startsWith('--')) {
+          throw new Error(`参数 ${arg} 缺少取值`);
+        }
+        flags[arg] = next;
+        i++;
+        continue;
+      }
+    }
+    positionals.push(arg);
+  }
+
+  return { positionals, flags };
 }
 
 function printHelp() {
@@ -151,7 +200,14 @@ function printHelp() {
 `);
 }
 
-main().catch((err) => {
-  console.error(`错误: ${(err as Error).message}`);
-  process.exit(1);
-});
+const normalizedCliEntry = process.argv[1]?.replace(/\\/g, '/');
+const isDirectCliRun =
+  Boolean(normalizedCliEntry) &&
+  (normalizedCliEntry!.endsWith('/cli/index.ts') || normalizedCliEntry!.endsWith('/cli/index.js'));
+
+if (isDirectCliRun) {
+  main().catch((err) => {
+    console.error(`错误: ${(err as Error).message}`);
+    process.exit(1);
+  });
+}

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   LayoutGrid,
@@ -39,6 +40,14 @@ function renderStatusBadge(status: AgentSession['status']) {
       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#B45309' }}>
         <span className="status-dot" style={{ width: 7, height: 7, background: 'var(--color-warning)' }} />
         <span>待确认</span>
+      </span>
+    );
+  }
+  if (status === 'completed') {
+    return (
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+        <CheckCircle2 size={12} />
+        <span>已完成</span>
       </span>
     );
   }

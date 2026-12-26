@@ -210,9 +210,15 @@ export class CodexAppServerProvider extends EventEmitter {
     return { ok: true };
   }
 
+  private readonly activeTurnCleanupByThread = new Map<string, () => void>();
+
   public async interruptTurn(threadId: string, turnId?: string): Promise<void> {
     if (this.capabilities.mode !== 'live' || !this.proc) return;
     const tid = turnId ?? this.activeTurnByThread.get(threadId);
+    const prevCleanup = this.activeTurnCleanupByThread.get(threadId);
+    if (prevCleanup) {
+      prevCleanup();
+    }
     try {
       await this.sendRpc('turn/interrupt', tid ? { threadId, turnId: tid } : { threadId }, 5000);
     } catch {
@@ -286,14 +292,32 @@ export class CodexAppServerProvider extends EventEmitter {
       }
     }
 
+    // Ensure no stale listener from an earlier turn on the same thread remains attached
+    const staleCleanup = this.activeTurnCleanupByThread.get(activeThreadId);
+    if (staleCleanup) {
+      staleCleanup();
+    }
+
     let collected = '';
     let finished = false;
+    let currentTurnId: string | null = null;
 
     const cleanup = () => {
       if (finished) return;
       finished = true;
       this.off('notification', onNotif);
-      this.activeTurnByThread.delete(activeThreadId);
+      this.off('exit', onExit);
+      if (this.activeTurnCleanupByThread.get(activeThreadId) === cleanup) {
+        this.activeTurnCleanupByThread.delete(activeThreadId);
+      }
+      if (!currentTurnId || this.activeTurnByThread.get(activeThreadId) === currentTurnId) {
+        this.activeTurnByThread.delete(activeThreadId);
+      }
+    };
+
+    const onExit = () => {
+      cleanup();
+      params.onError('Codex App Server 进程意外退出');
     };
 
     const onNotif = (msg: JsonRpcResponse) => {
@@ -301,6 +325,8 @@ export class CodexAppServerProvider extends EventEmitter {
       const p = (msg.params ?? {}) as Record<string, unknown>;
       const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
       if (msgThreadId && msgThreadId !== activeThreadId) return;
+      const msgTurnId = String(p.turnId ?? (p.turn as Record<string, unknown>)?.id ?? '');
+      if (currentTurnId && msgTurnId && msgTurnId !== currentTurnId) return;
 
       if (
         method === 'item/reasoning/summaryTextDelta' ||
@@ -365,7 +391,9 @@ export class CodexAppServerProvider extends EventEmitter {
       }
     };
 
+    this.activeTurnCleanupByThread.set(activeThreadId, cleanup);
     this.on('notification', onNotif);
+    this.once('exit', onExit);
     try {
       const approvalPolicy = resolveApprovalPolicy(params.permissionMode, params.approvalMode);
       const sandboxPolicy = resolveSandboxPolicy(params.permissionMode, params.approvalMode);
@@ -378,6 +406,7 @@ export class CodexAppServerProvider extends EventEmitter {
         sandbox: sandboxPolicy,
       })) as { turn?: { id: string } };
       const turnId = res?.turn?.id ?? `turn-${Date.now()}`;
+      currentTurnId = turnId;
       this.activeTurnByThread.set(activeThreadId, turnId);
       return { turnId, newThreadId };
     } catch (err) {
@@ -457,7 +486,12 @@ export class CodexAppServerProvider extends EventEmitter {
         }
       };
 
+      const onTurnExit = () => {
+        doneResolve();
+      };
       this.on('notification', onNotif);
+      this.once('exit', onTurnExit);
+      let turnTimer: NodeJS.Timeout | null = null;
       try {
         const res = (await this.sendRpc('turn/start', {
           threadId: activeThreadId,
@@ -470,7 +504,9 @@ export class CodexAppServerProvider extends EventEmitter {
         // Wait up to 90s for turn/completed
         await Promise.race([
           donePromise,
-          new Promise<void>((resolve) => setTimeout(resolve, 90_000)),
+          new Promise<void>((resolve) => {
+            turnTimer = setTimeout(resolve, 90_000);
+          }),
         ]);
 
         return {
@@ -479,7 +515,9 @@ export class CodexAppServerProvider extends EventEmitter {
           newThreadId,
         };
       } finally {
+        if (turnTimer) clearTimeout(turnTimer);
         this.off('notification', onNotif);
+        this.off('exit', onTurnExit);
       }
     }
 
@@ -515,86 +553,151 @@ export class CodexAppServerProvider extends EventEmitter {
   }
 
   public disconnect(): void {
-    if (this.proc) {
+    const hadProc = Boolean(this.proc);
+    if (this.rl) {
       try {
-        this.proc.kill('SIGTERM');
+        this.rl.close();
       } catch {
         // ignore
       }
+      this.rl = null;
+    }
+    if (this.proc) {
+      const child = this.proc;
       this.proc = null;
+      try {
+        child.kill('SIGTERM');
+        const killTimer = setTimeout(() => {
+          try {
+            if (!child.killed) child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 3000);
+        killTimer.unref();
+      } catch {
+        // ignore
+      }
     }
     this.loadedThreads.clear();
+    this.activeTurnByThread.clear();
+    this.capabilities.connected = false;
+    this.capabilities.mode = 'fallback';
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new Error('Codex App Server 连接已关闭'));
     }
     this.pending.clear();
+    if (hadProc) {
+      this.emit('exit', null);
+    }
+    this.activeTurnCleanupByThread.clear();
   }
+
+  private rl: readline.Interface | null = null;
+  private spawnPromise: Promise<void> | null = null;
 
   private async spawnStdioProcess(cwd: string): Promise<void> {
     if (this.proc) return;
-    const child = spawn('codex', ['app-server', '--stdio'], {
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env },
-    });
+    if (this.spawnPromise) return this.spawnPromise;
 
-    await new Promise<void>((resolve, reject) => {
-      const onSpawn = () => {
-        child.off('error', onInitialError);
-        resolve();
-      };
-      const onInitialError = (err: Error) => {
-        child.off('spawn', onSpawn);
-        reject(err);
-      };
-      child.once('spawn', onSpawn);
-      child.once('error', onInitialError);
-    });
+    this.spawnPromise = (async () => {
+      const child = spawn('codex', ['app-server', '--stdio'], {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env },
+      });
 
-    this.proc = child;
-    this.proc.on('error', () => {
-      this.disconnect();
-    });
-    this.proc.stdin?.on('error', () => {
-      // ignore EPIPE if child exits mid-write
-    });
+      // Drain stderr continuously so the child never deadlocks on a full 64KB pipe buffer
+      child.stderr?.resume();
 
-    const rl = readline.createInterface({ input: this.proc.stdout! });
-    rl.on('line', (line) => {
-      if (!line.trim()) return;
-      try {
-        const msg = JSON.parse(line) as JsonRpcResponse;
-        if (msg.id !== undefined && !msg.method && this.pending.has(msg.id)) {
-          const waiter = this.pending.get(msg.id)!;
-          this.pending.delete(msg.id);
-          clearTimeout(waiter.timer);
-          if (msg.error) {
-            waiter.reject(new Error(msg.error.message));
-          } else {
-            waiter.resolve(msg.result);
+      await new Promise<void>((resolve, reject) => {
+        const onSpawn = () => {
+          child.off('error', onInitialError);
+          resolve();
+        };
+        const onInitialError = (err: Error) => {
+          child.off('spawn', onSpawn);
+          reject(err);
+        };
+        child.once('spawn', onSpawn);
+        child.once('error', onInitialError);
+      });
+
+      this.proc = child;
+      this.proc.on('error', () => {
+        if (this.proc !== child) return;
+        this.disconnect();
+      });
+      this.proc.stdin?.on('error', () => {
+        // ignore EPIPE if child exits mid-write
+      });
+
+      const rl = readline.createInterface({ input: this.proc.stdout! });
+      this.rl = rl;
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        try {
+          const msg = JSON.parse(line) as JsonRpcResponse;
+          if (msg.id !== undefined && !msg.method && this.pending.has(msg.id)) {
+            const waiter = this.pending.get(msg.id)!;
+            this.pending.delete(msg.id);
+            clearTimeout(waiter.timer);
+            if (msg.error) {
+              waiter.reject(new Error(msg.error.message));
+            } else {
+              waiter.resolve(msg.result);
+            }
+          } else if (msg.id !== undefined && msg.method) {
+            // Server-initiated JSON-RPC request (e.g. commandExecution/requestApproval, fileChange/requestApproval)
+            this.emit('server_request', {
+              requestId: msg.id,
+              method: msg.method,
+              params: msg.params ?? {},
+            });
+          } else if (msg.method) {
+            this.emit('notification', msg);
           }
-        } else if (msg.id !== undefined && msg.method) {
-          // Server-initiated JSON-RPC request (e.g. commandExecution/requestApproval, fileChange/requestApproval)
-          this.emit('server_request', {
-            requestId: msg.id,
-            method: msg.method,
-            params: msg.params ?? {},
-          });
-        } else if (msg.method) {
-          this.emit('notification', msg);
+        } catch {
+          // ignore non-JSON stderr/stdout banner lines
         }
-      } catch {
-        // ignore non-JSON stderr/stdout banner lines
-      }
+      });
+
+      this.proc.on('exit', (code) => {
+        // Ignore stale exit events from a previously disconnected child process
+        if (this.proc !== child) {
+          try {
+            rl.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        this.proc = null;
+        if (this.rl === rl) {
+          try {
+            rl.close();
+          } catch {
+            // ignore
+          }
+          this.rl = null;
+        }
+        this.loadedThreads.clear();
+        this.activeTurnByThread.clear();
+        this.capabilities.connected = false;
+        this.capabilities.mode = 'fallback';
+        for (const [, p] of this.pending) {
+          clearTimeout(p.timer);
+          p.reject(new Error(`Codex App Server 进程退出 (code=${code ?? 'null'})`));
+        }
+        this.pending.clear();
+        this.emit('exit', code);
+      });
+    })().finally(() => {
+      this.spawnPromise = null;
     });
 
-    this.proc.on('exit', (code) => {
-      this.proc = null;
-      this.loadedThreads.clear();
-      this.capabilities.connected = false;
-      this.emit('exit', code);
-    });
+    return this.spawnPromise;
   }
 
   private sendRpc(method: string, params: Record<string, unknown>, timeoutMs = 8000): Promise<unknown> {
@@ -650,14 +753,22 @@ export function permissionModeToSandboxPolicy(mode: PermissionMode): string {
 }
 
 export function resolveApprovalPolicy(mode: PermissionMode, approvalMode?: ApprovalMode): string {
-  if (approvalMode === 'full') return 'never';
+  // Enforce permissionMode as an upper bound: read_only / local_analysis never skip approvals
+  if (mode === 'read_only') return 'untrusted';
+  if (mode === 'local_analysis') {
+    if (approvalMode === 'ask') return 'on-request';
+    return permissionModeToApprovalPolicy(mode);
+  }
+  if (approvalMode === 'full') return 'on-failure';
   if (approvalMode === 'auto') return 'on-failure';
   if (approvalMode === 'ask') return 'on-request';
   return permissionModeToApprovalPolicy(mode);
 }
 
-export function resolveSandboxPolicy(mode: PermissionMode, approvalMode?: ApprovalMode): string {
-  if (approvalMode === 'full') return 'danger-full-access';
-  if (approvalMode === 'auto' || approvalMode === 'ask') return 'workspace-write';
+export function resolveSandboxPolicy(mode: PermissionMode, _approvalMode?: ApprovalMode): string {
+  // Never return danger-full-access; permissionMode strictly caps sandbox access
+  if (mode === 'read_only' || mode === 'local_analysis') {
+    return 'read-only';
+  }
   return permissionModeToSandboxPolicy(mode);
 }

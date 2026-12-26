@@ -16,7 +16,7 @@
   - 支持定时窗口与手动触发增量扫描，经过本地规则预筛选、敏感信息脱敏与去重后，自动推断优先级并直接写入看板「已计划」列。
 - **本地优先与数据安全**：
   - 默认仅监听 `127.0.0.1`，数据存储在本地 SQLite（WAL 模式），支持一键原子备份与 SHA-256 校验恢复。
-  - 支持三档操作批准策略（请求批准 / 帮我批准 / 完全访问权限），默认安全模式。
+  - 支持三档操作批准策略（请求批准 / 帮我批准（工作区可写） / 自动批准（工作区沙箱）），默认安全模式。
 
 ## 技术栈
 
@@ -73,7 +73,8 @@ npm run cli -- export
 | `WORKBENCH_DATA_DIR` | `./data` | SQLite 数据库、附件与备份存储目录 |
 | `WORKBENCH_ALLOWED_ROOTS` | 当前目录与数据目录 | 允许访问的仓库/导出根目录列表（路径分隔符分隔） |
 | `WORKBENCH_TIMEZONE` | `Asia/Shanghai` | 界面时间显示与 Slack 扫描时区 |
-| `WORKBENCH_ALLOW_LAN` | `false` | 是否允许局域网访问（开启时建议同时配置 `WORKBENCH_LAN_KEY`） |
+| `WORKBENCH_ALLOW_LAN` | `false` | 是否允许局域网访问（开启时**必须**同时配置 `WORKBENCH_LAN_KEY`，否则拒绝访问） |
+| `WORKBENCH_WEBHOOK_SECRET` | 空（默认关闭） | Webhook HMAC-SHA256 验签密钥（签名格式：`${source}.${timestamp}.${replayId}.${rawBody}`） |
 | `WORKBENCH_CODEX_MOCK` | 未设置 | 设为 `1` 时强制启用 Codex 本地模拟模式 |
 
 ## 目录结构

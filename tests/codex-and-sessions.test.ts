@@ -1,0 +1,391 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createWorkbenchApp } from '../src/server/index.js';
+import {
+  CodexAppServerProvider,
+  permissionModeToApprovalPolicy,
+  permissionModeToSandboxPolicy,
+  resolveApprovalPolicy,
+  resolveSandboxPolicy,
+} from '../src/server/services/codex-provider.js';
+import { PathSecurityError } from '../src/server/config.js';
+
+const tempDirs: string[] = [];
+const openDbs: Array<{ close: () => void }> = [];
+
+function createEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-codex-'));
+  tempDirs.push(dir);
+  const { services } = createWorkbenchApp({
+    dataDir: dir,
+    allowedRoots: [dir],
+    webhookSecret: 'codex-test-secret',
+  });
+  openDbs.push(services.wbDb);
+  return { dir, services };
+}
+
+afterEach(() => {
+  while (openDbs.length > 0) {
+    try {
+      openDbs.pop()!.close();
+    } catch {
+      // ignore
+    }
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('Codex Policy Security & Provider Lifecycle', () => {
+  it('never returns danger-full-access and enforces permissionMode upper bound on read_only/local_analysis', () => {
+    expect(permissionModeToApprovalPolicy('read_only')).toBe('untrusted');
+    expect(permissionModeToApprovalPolicy('local_analysis')).toBe('on-request');
+    expect(permissionModeToApprovalPolicy('local_edit')).toBe('on-request');
+    expect(permissionModeToApprovalPolicy('external_write')).toBe('untrusted');
+
+    expect(permissionModeToSandboxPolicy('read_only')).toBe('read-only');
+    expect(permissionModeToSandboxPolicy('local_analysis')).toBe('read-only');
+    expect(permissionModeToSandboxPolicy('local_edit')).toBe('workspace-write');
+    expect(permissionModeToSandboxPolicy('external_write')).toBe('workspace-write');
+
+    // Even with approvalMode = 'full', sandbox MUST NEVER be danger-full-access
+    expect(resolveSandboxPolicy('read_only', 'full')).toBe('read-only');
+    expect(resolveSandboxPolicy('local_analysis', 'full')).toBe('read-only');
+    expect(resolveSandboxPolicy('local_edit', 'full')).toBe('workspace-write');
+    expect(resolveSandboxPolicy('external_write', 'full')).toBe('workspace-write');
+
+    // Approval policy respects read_only / local_analysis
+    expect(resolveApprovalPolicy('read_only', 'full')).toBe('untrusted');
+    expect(resolveApprovalPolicy('local_analysis', 'full')).toBe('on-request');
+    expect(resolveApprovalPolicy('local_analysis', 'ask')).toBe('on-request');
+    expect(resolveApprovalPolicy('local_edit', 'full')).toBe('on-failure');
+    expect(resolveApprovalPolicy('local_edit', 'auto')).toBe('on-failure');
+    expect(resolveApprovalPolicy('local_edit', 'ask')).toBe('on-request');
+    expect(resolveApprovalPolicy('local_edit', undefined)).toBe('on-request');
+  });
+
+  it('handles fallback mode startThread, startTurnStreaming, sendTurn, resumeThread, interruptTurn, disconnect', async () => {
+    const provider = new CodexAppServerProvider();
+    expect(provider.getCapabilities().mode).toBe('fallback');
+
+    const thr = await provider.startThread({
+      cwd: process.cwd(),
+      modelId: 'o4-mini',
+      permissionMode: 'local_analysis',
+    });
+    expect(thr.threadId).toContain('thr-local-');
+
+    const resumed = await provider.resumeThread(thr.threadId, process.cwd());
+    expect(typeof resumed.ok).toBe('boolean');
+
+    let completedText = '';
+    const streamRes = await provider.startTurnStreaming({
+      threadId: thr.threadId,
+      text: 'analyze code',
+      modelId: 'o4-mini',
+      permissionMode: 'read_only',
+      skills: [{ name: 'test-skill', path: '/tmp/skill' }],
+      onReasoningDelta: () => {},
+      onToolActivity: () => {},
+      onAgentDelta: () => {},
+      onCompleted: (txt) => {
+        completedText = txt;
+      },
+      onError: () => {},
+    });
+    expect(streamRes.turnId).toContain('turn-local-');
+    expect(completedText).toContain('analyze code');
+
+    const turn = await provider.sendTurn({
+      threadId: thr.threadId,
+      text: 'edit file',
+      modelId: 'o4-mini',
+      permissionMode: 'local_edit',
+      attachments: [{ id: 'a1', fileName: 'spec.md', path: '/tmp/spec.md' }],
+    });
+    expect(turn.replyText).toContain('本地修改模式');
+    expect(turn.replyText).toContain('spec.md');
+
+    await provider.interruptTurn(thr.threadId);
+    provider.respondToServerRequest(1, { decision: 'accept' });
+    provider.disconnect();
+  });
+
+  it('handles live streaming notifications, server_request, exit mid-turn cleanup, and disconnect', async () => {
+    const provider = new CodexAppServerProvider();
+    const fakeStdin = new PassThrough();
+    const fakeStdout = new PassThrough();
+    const fakeProc = Object.assign(new EventEmitter(), {
+      stdin: fakeStdin,
+      stdout: fakeStdout,
+      stderr: new PassThrough(),
+      killed: false,
+      kill: vi.fn(() => {
+        fakeProc.killed = true;
+      }),
+    });
+
+    // Wire internal live state via sendRpc spy to simulate live app-server
+    const internal = provider as unknown as {
+      proc: typeof fakeProc | null;
+      capabilities: { mode: 'live' | 'fallback'; connected: boolean; models: unknown[] };
+      loadedThreads: Set<string>;
+      activeTurnByThread: Map<string, string>;
+      sendRpc: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+    };
+    internal.proc = fakeProc;
+    internal.capabilities.mode = 'live';
+    internal.capabilities.connected = true;
+    internal.loadedThreads.add('thr-live-1');
+
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    internal.sendRpc = vi.fn(async (method: string, params: Record<string, unknown>) => {
+      rpcCalls.push({ method, params });
+      if (method === 'turn/start') return { turn: { id: 'turn-live-1' } };
+      if (method === 'turn/interrupt') return {};
+      if (method === 'thread/start') return { thread: { id: 'thr-live-2' } };
+      return {};
+    });
+
+    const reasoning: string[] = [];
+    const tools: string[] = [];
+    const deltas: string[] = [];
+    let finalReply = '';
+    let errText = '';
+
+    await provider.startTurnStreaming({
+      threadId: 'thr-live-1',
+      text: 'run check',
+      modelId: 'gpt-5',
+      permissionMode: 'read_only',
+      approvalMode: 'full', // must still be capped at read-only!
+      onReasoningDelta: (d) => reasoning.push(d),
+      onToolActivity: (t) => tools.push(t),
+      onAgentDelta: (d) => deltas.push(d),
+      onCompleted: (t) => {
+        finalReply = t;
+      },
+      onError: (e) => {
+        errText = e;
+      },
+    });
+
+    // Verify sandbox was capped at read-only even though approvalMode='full'
+    expect(rpcCalls[0].params.sandbox).toBe('read-only');
+    expect(rpcCalls[0].params.approvalPolicy).toBe('untrusted');
+
+    provider.emit('notification', { method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thr-live-1', delta: 'thinking...' } });
+    provider.emit('notification', { method: 'item/started', params: { threadId: 'thr-live-1', item: { type: 'commandExecution', command: 'ls -la' } } });
+    provider.emit('notification', { method: 'item/started', params: { threadId: 'thr-live-1', item: { type: 'fileChange' } } });
+    provider.emit('notification', { method: 'item/started', params: { threadId: 'thr-live-1', item: { type: 'mcpToolCall', name: 'search' } } });
+    provider.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: 'thr-live-1', delta: 'Done!' } });
+    provider.emit('notification', { method: 'turn/completed', params: { threadId: 'thr-live-1', turn: { status: 'completed' } } });
+
+    expect(reasoning).toEqual(['thinking...']);
+    expect(tools.length).toBe(3);
+    expect(deltas).toEqual(['Done!']);
+    expect(finalReply).toBe('Done!');
+    expect(errText).toBe('');
+
+    // Simulate disconnect() mid-turn -> must emit 'exit' so onError fires and listeners detach
+    let exitErr = '';
+    await provider.startTurnStreaming({
+      threadId: 'thr-live-1',
+      text: 'second turn',
+      modelId: 'gpt-5',
+      permissionMode: 'local_edit',
+      onReasoningDelta: () => {},
+      onToolActivity: () => {},
+      onAgentDelta: () => {},
+      onCompleted: () => {},
+      onError: (e) => {
+        exitErr = e;
+      },
+    });
+
+    // respondToServerRequest writes JSON-RPC response to stdin
+    const written: string[] = [];
+    fakeStdin.on('data', (chunk) => written.push(chunk.toString('utf8')));
+    provider.respondToServerRequest(42, { decision: 'accept' });
+    expect(written.join('')).toContain('"id":42');
+
+    provider.disconnect();
+    expect(exitErr).toContain('意外退出');
+    expect(fakeProc.kill).toHaveBeenCalledWith('SIGTERM');
+    expect(provider.getCapabilities().mode).toBe('fallback');
+  });
+});
+
+describe('SessionService Concurrency, Approval Security & Controls', () => {
+  it('prevents concurrent duplicate work sessions via mutex and enforces allowedRoots on repoPaths/cwd', async () => {
+    const { services } = createEnv();
+    const card = services.cardService.createCard({ title: 'Concurrent Task' }).card;
+
+    // Concurrent startWorkSession calls must yield only 1 work session
+    const [r1, r2] = await Promise.all([
+      services.sessionService.startWorkSession({ cardId: card.id, skipWorktree: true }),
+      services.sessionService.startWorkSession({ cardId: card.id, skipWorktree: true }),
+    ]);
+    expect(r1.session.id).toBe(r2.session.id);
+    expect(r1.reused || r2.reused).toBe(true);
+    expect(services.sessionService.listSessions({ cardId: card.id }).length).toBe(1);
+
+    // Path outside allowedRoots must be rejected
+    const card2 = services.cardService.createCard({ title: 'Escape Task' }).card;
+    await expect(
+      services.sessionService.startWorkSession({
+        cardId: card2.id,
+        repoPaths: ['/etc'],
+        skipWorktree: true,
+      })
+    ).rejects.toThrow(PathSecurityError);
+  });
+
+  it('validates approval requestId and blocks cross-session or read-only approval hijacking', async () => {
+    const { services } = createEnv();
+    const card = services.cardService.createCard({ title: 'Approval Card' }).card;
+    const work = (await services.sessionService.startWorkSession({ cardId: card.id, skipWorktree: true })).session;
+    const qSess = await services.sessionService.createQuestionSession({ cardId: card.id });
+
+    // Read-only session cannot respond to approval
+    expect(() => services.sessionService.respondToApproval(qSess.id, 99, 'accept')).toThrow('只读子会话');
+
+    // Unknown or mismatched requestId on work session is rejected
+    expect(() => services.sessionService.respondToApproval(work.id, 99, 'accept')).toThrow('无效或已过期');
+
+    // Inject active liveStream on work session and emit server_request for its threadId
+    const internal = services.sessionService as unknown as {
+      liveStreams: Map<string, { session_id: string; turn_id: string; reasoning: string; tools: string[]; reply: string; pending_approval: unknown; started_at: string }>;
+    };
+    internal.liveStreams.set(work.id, {
+      session_id: work.id,
+      turn_id: 't1',
+      reasoning: '',
+      tools: [],
+      reply: '',
+      pending_approval: null,
+      started_at: new Date().toISOString(),
+    });
+
+    services.codexProvider.emit('server_request', {
+      requestId: 777,
+      method: 'commandExecution/requestApproval',
+      params: { threadId: work.provider_thread_id, command: 'npm test' },
+    });
+
+    expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.request_id).toBe(777);
+    expect(() => services.sessionService.respondToApproval(work.id, 888, 'accept')).toThrow('无效或已过期');
+
+    const approved = services.sessionService.respondToApproval(work.id, 777, 'accept');
+    expect(approved.status).toBe('running');
+    expect(services.sessionService.getLiveStream(work.id)?.pending_approval).toBeNull();
+
+    // P1: Read-only sub-session receiving server_request MUST auto-decline instead of entering waiting_user
+    const respondSpy = vi.spyOn(services.codexProvider, 'respondToServerRequest');
+    services.codexProvider.emit('server_request', {
+      requestId: 778,
+      method: 'commandExecution/requestApproval',
+      params: { threadId: qSess.provider_thread_id, command: 'rm -rf /' },
+    });
+    expect(respondSpy).toHaveBeenCalledWith(778, { decision: 'decline' });
+    expect(services.sessionService.getSession(qSess.id)!.status).not.toBe('waiting_user');
+
+    // P0: images and skills[].path outside allowedRoots must be rejected with PathSecurityError
+    await expect(
+      services.sessionService.sendMessage(work.id, {
+        text: 'read secret image',
+        images: ['/etc/passwd'],
+      })
+    ).rejects.toThrow(PathSecurityError);
+    await expect(
+      services.sessionService.sendMessage(work.id, {
+        text: 'read secret skill',
+        skills: [{ name: 'evil', path: '/etc/hosts' }],
+      })
+    ).rejects.toThrow(PathSecurityError);
+  });
+
+  it('covers session controls, write lease conflict, NL intents, recover, and reportAgentCompletion', async () => {
+    const { services } = createEnv();
+    const card = services.cardService.createCard({ title: 'Lifecycle Card', status: 'planned' }).card;
+    const work = (
+      await services.sessionService.startWorkSession({
+        cardId: card.id,
+        skipWorktree: true,
+        leaseOwner: 'window-1',
+      })
+    ).session;
+
+    // Different leaseOwner blocked
+    await expect(
+      services.sessionService.sendMessage(work.id, { text: 'hi', leaseOwner: 'window-2' })
+    ).rejects.toThrow('写入租约');
+
+    // Takeover lease succeeds
+    const taken = services.sessionService.updateSessionControl(work.id, 'takeover_lease', { leaseOwner: 'window-2' });
+    expect(taken.write_lease_owner).toBe('window-2');
+
+    // NL block + resume intents
+    const blk = await services.sessionService.sendMessage(work.id, {
+      text: '卡住了，等上游接口修复',
+      leaseOwner: 'window-2',
+    });
+    expect(blk.statusChangedTo).toBe('blocked');
+
+    const res = await services.sessionService.sendMessage(work.id, {
+      text: '解除阻塞，继续推进开发',
+      leaseOwner: 'window-2',
+      confirmIntent: true,
+    });
+    expect(res.statusChangedTo).toBe('in_progress');
+
+    // Report agent completion -> pending_review & session waiting_user
+    const comp = services.sessionService.reportAgentCompletion(work.id, {
+      summary: 'Implemented fix',
+      test_results: 'all passed',
+      files_changed: ['src/app.ts'],
+    });
+    expect(comp.card.status).toBe('pending_review');
+    expect(services.sessionService.getSession(work.id)!.status).toBe('waiting_user');
+
+    // Moving pending_review back to in_progress clears waiting_user -> idle
+    services.cardService.transitionStatus(card.id, 'in_progress', {
+      actor_type: 'user',
+      explicit_user_action: true,
+    });
+    expect(services.sessionService.getSession(work.id)!.status).toBe('idle');
+
+    // Submit review again, then accept card -> done automatically marks session completed
+    services.sessionService.reportAgentCompletion(work.id, { summary: 'Ready for review' });
+    expect(services.sessionService.getSession(work.id)!.status).toBe('waiting_user');
+    services.cardService.transitionStatus(card.id, 'done', {
+      actor_type: 'user',
+      explicit_user_action: true,
+    });
+    expect(services.sessionService.getSession(work.id)!.status).toBe('completed');
+
+    // Reopening done card -> planned resets completed session -> idle
+    services.cardService.transitionStatus(card.id, 'planned', {
+      actor_type: 'user',
+      explicit_user_action: true,
+    });
+    expect(services.sessionService.getSession(work.id)!.status).toBe('idle');
+
+    // Controls: pin, unpin, archive, unarchive, mark_read, cancel, close, recover
+    expect(services.sessionService.updateSessionControl(work.id, 'pin').pinned).toBe(true);
+    expect(services.sessionService.updateSessionControl(work.id, 'unpin').pinned).toBe(false);
+    expect(services.sessionService.updateSessionControl(work.id, 'archive').archived).toBe(true);
+    expect(services.sessionService.updateSessionControl(work.id, 'unarchive').archived).toBe(false);
+    expect(services.sessionService.updateSessionControl(work.id, 'mark_read').unread_count).toBe(0);
+    expect(services.sessionService.updateSessionControl(work.id, 'cancel').status).toBe('idle');
+    expect(services.sessionService.updateSessionControl(work.id, 'close').status).toBe('closed');
+    expect((await services.sessionService.probeAndRecoverSession(work.id, 'window-3')).status).toBe('idle');
+    expect(services.sessionService.getSystemResources().cpu_cores).toBeGreaterThan(0);
+  });
+});

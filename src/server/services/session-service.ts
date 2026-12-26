@@ -19,6 +19,7 @@ import { BoardService } from './board-service.js';
 import { CardService } from './card-service.js';
 import { CodexAppServerProvider } from './codex-provider.js';
 import { WorktreeService } from './worktree-service.js';
+import { assertPathInsideAllowedRoots } from '../config.js';
 
 /**
  * Sec 7, 18: Agent Session lifecycle, work vs read-only question sessions,
@@ -45,6 +46,7 @@ export interface LiveStreamState {
 export class SessionService extends EventEmitter {
   private readonly liveStreams = new Map<string, LiveStreamState>();
   private readonly contextInjectedThreads = new Set<string>();
+  private readonly startingCards = new Map<string, Promise<{ session: AgentSession; snapshot: TaskContextSnapshot; reused: boolean }>>();
 
   constructor(
     private readonly wbDb: WorkbenchDatabase,
@@ -63,8 +65,8 @@ export class SessionService extends EventEmitter {
           req.params?.threadId ?? (req.params?.turn as Record<string, unknown>)?.threadId ?? ''
         );
         const matchingSession = this.findSessionByThreadId(threadId);
-        if (!matchingSession) {
-          // If no matching session found, decline safely so app-server doesn't hang
+        if (!matchingSession || matchingSession.session_kind !== 'work') {
+          // If no matching work session found (including read-only sub-sessions), decline safely so app-server doesn't hang
           this.codexProvider.respondToServerRequest(req.requestId, { decision: 'decline' });
           return;
         }
@@ -103,11 +105,15 @@ export class SessionService extends EventEmitter {
   public respondToApproval(sessionId: string, requestId: number | string, decision: 'accept' | 'decline'): AgentSession {
     const session = this.getSession(sessionId);
     if (!session) throw new Error(`会话不存在：${sessionId}`);
-    this.codexProvider.respondToServerRequest(requestId, { decision });
-    const st = this.liveStreams.get(sessionId);
-    if (st) {
-      st.pending_approval = null;
+    if (session.session_kind !== 'work') {
+      throw new Error('只读子会话不允许执行审批操作');
     }
+    const st = this.liveStreams.get(sessionId);
+    if (!st?.pending_approval || String(st.pending_approval.request_id) !== String(requestId)) {
+      throw new Error(`无效或已过期的审批请求 ID：${requestId}`);
+    }
+    this.codexProvider.respondToServerRequest(requestId, { decision });
+    st.pending_approval = null;
     this.updateSessionStatus(sessionId, 'running');
     this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
     const updated = this.getSession(sessionId)!;
@@ -122,9 +128,12 @@ export class SessionService extends EventEmitter {
         .get(threadId) as Record<string, unknown> | undefined;
       if (row) return rowToSession(row);
     }
-    // Fallback to the sole currently-running live stream session
-    const firstActiveId = this.liveStreams.keys().next().value;
-    return firstActiveId ? this.getSession(firstActiveId) : null;
+    // Only fall back when there is a single unambiguous active live stream
+    if (this.liveStreams.size === 1) {
+      const firstActiveId = this.liveStreams.keys().next().value;
+      return firstActiveId ? this.getSession(firstActiveId) : null;
+    }
+    return null;
   }
 
   public getLiveStream(sessionId: string): LiveStreamState | null {
@@ -219,6 +228,33 @@ export class SessionService extends EventEmitter {
     idempotencyKey?: string;
     skipWorktree?: boolean;
   }): Promise<{ session: AgentSession; snapshot: TaskContextSnapshot; reused: boolean }> {
+    const inflight = this.startingCards.get(input.cardId);
+    if (inflight) {
+      const res = await inflight;
+      return { ...res, reused: true };
+    }
+    const task = this.startWorkSessionInner(input).finally(() => {
+      this.startingCards.delete(input.cardId);
+    });
+    this.startingCards.set(input.cardId, task);
+    return task;
+  }
+
+  private async startWorkSessionInner(input: {
+    cardId: string;
+    repoPath?: string;
+    repoPaths?: string[];
+    baseBranch?: string;
+    permissionMode?: PermissionMode;
+    approvalMode?: ApprovalMode;
+    modelId?: string;
+    reasoningEffort?: string;
+    confirmedScope?: string;
+    prohibitions?: string[];
+    leaseOwner?: string;
+    idempotencyKey?: string;
+    skipWorktree?: boolean;
+  }): Promise<{ session: AgentSession; snapshot: TaskContextSnapshot; reused: boolean }> {
     const card = this.cardService.getCard(input.cardId);
     if (!card) throw new Error(`卡片不存在：${input.cardId}`);
 
@@ -239,18 +275,29 @@ export class SessionService extends EventEmitter {
     const reasoningEffort =
       input.reasoningEffort ?? String(codexProfile?.reasoning_params?.reasoning_effort ?? 'medium');
 
+    const allowedRoots = this.worktreeService.getAllowedRoots();
+
     const selectedRepos = Array.from(
       new Set([
         ...(input.repoPaths ?? []),
         ...(input.repoPath ? [input.repoPath] : []),
       ].map((p) => p.trim()).filter(Boolean))
-    );
+    ).map((repo) => assertPathInsideAllowedRoots(repo, allowedRoots));
 
     let worktreePath: string | null = null;
     let branch: string | null = null;
     let baseBranch: string | null = input.baseBranch ?? null;
     let baseCommitSha: string | null = null;
-    let cwd = computeCommonParentDir(selectedRepos) ?? process.cwd();
+    const candidateCwd = computeCommonParentDir(selectedRepos) ?? process.cwd();
+    let cwd: string;
+    try {
+      cwd = assertPathInsideAllowedRoots(candidateCwd, allowedRoots);
+    } catch {
+      // When multiple sibling repos are selected, their common parent may sit above allowed roots;
+      // fall back to the first validated repo or process.cwd() instead of failing.
+      cwd = assertPathInsideAllowedRoots(selectedRepos[0] ?? process.cwd(), allowedRoots);
+    }
+    let createdWorktreeRepo: string | null = null;
 
     if (input.repoPath && !input.skipWorktree) {
       // Legacy / explicit single-repo worktree creation
@@ -264,6 +311,7 @@ export class SessionService extends EventEmitter {
       baseBranch = wt.baseBranch;
       baseCommitSha = wt.baseCommitSha;
       cwd = wt.worktreePath;
+      createdWorktreeRepo = wt.repoPath;
 
       this.cardService.appendSystemEvent(card.id, 'worktree_created', {
         actor_type: 'system',
@@ -274,98 +322,109 @@ export class SessionService extends EventEmitter {
       });
     }
 
-    const thread = await this.codexProvider.startThread({
-      cwd,
-      modelId,
-      permissionMode,
-      approvalMode: input.approvalMode,
-    });
-    const now = nowUtcIso();
-    const sessionId = `sess-${crypto.randomBytes(5).toString('hex')}`;
-    const leaseOwner = input.leaseOwner ?? 'primary-web-client';
-    const leaseExpires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    try {
+      const thread = await this.codexProvider.startThread({
+        cwd,
+        modelId,
+        permissionMode,
+        approvalMode: input.approvalMode,
+      });
+      const now = nowUtcIso();
+      const sessionId = `sess-${crypto.randomBytes(5).toString('hex')}`;
+      const leaseOwner = input.leaseOwner ?? 'primary-web-client';
+      const leaseExpires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
-    const snapshot = this.createSnapshot(card, {
-      worktree_path: worktreePath,
-      branch,
-      cwd,
-      permission_mode: permissionMode,
-      confirmedScope: input.confirmedScope,
-      prohibitions: input.prohibitions,
-      repoPath: selectedRepos[0] ?? null,
-      repoPaths: selectedRepos,
-    });
+      const snapshot = this.createSnapshot(card, {
+        worktree_path: worktreePath,
+        branch,
+        cwd,
+        permission_mode: permissionMode,
+        confirmedScope: input.confirmedScope,
+        prohibitions: input.prohibitions,
+        repoPath: selectedRepos[0] ?? null,
+        repoPaths: selectedRepos,
+      });
 
-    this.wbDb.transaction(() => {
-      this.wbDb.db
-        .prepare(
-          `INSERT INTO agent_sessions (
-            id, card_id, session_kind, parent_session_id, agent_type, cwd, worktree_path,
-            branch, base_branch, base_commit_sha, status, provider_session_id, provider_thread_id,
-            provider_version, model_profile_id, model_id, reasoning_effort,
-            task_context_snapshot_id, context_snapshot_sequence, last_event_sequence,
-            last_seen_at, permission_mode, write_lease_owner, write_lease_expires_at,
-            created_at
-          ) VALUES (?, ?, 'work', NULL, 'codex', ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          sessionId,
-          card.id,
-          cwd,
-          worktreePath,
-          branch,
-          baseBranch,
-          baseCommitSha,
-          thread.providerSessionId,
-          thread.threadId,
-          this.codexProvider.getCapabilities().providerVersion,
-          codexProfile?.id ?? null,
-          modelId,
-          reasoningEffort,
-          snapshot.id,
-          snapshot.snapshot_sequence,
-          now,
-          permissionMode,
-          leaseOwner,
-          leaseExpires,
-          now
-        );
+      this.wbDb.transaction(() => {
+        this.wbDb.db
+          .prepare(
+            `INSERT INTO agent_sessions (
+              id, card_id, session_kind, parent_session_id, agent_type, cwd, worktree_path,
+              branch, base_branch, base_commit_sha, status, provider_session_id, provider_thread_id,
+              provider_version, model_profile_id, model_id, reasoning_effort,
+              task_context_snapshot_id, context_snapshot_sequence, last_event_sequence,
+              last_seen_at, permission_mode, write_lease_owner, write_lease_expires_at,
+              created_at
+            ) VALUES (?, ?, 'work', NULL, 'codex', ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            sessionId,
+            card.id,
+            cwd,
+            worktreePath,
+            branch,
+            baseBranch,
+            baseCommitSha,
+            thread.providerSessionId,
+            thread.threadId,
+            this.codexProvider.getCapabilities().providerVersion,
+            codexProfile?.id ?? null,
+            modelId,
+            reasoningEffort,
+            snapshot.id,
+            snapshot.snapshot_sequence,
+            now,
+            permissionMode,
+            leaseOwner,
+            leaseExpires,
+            now
+          );
 
-      const nextSessionRefs = Array.from(new Set([...card.session_refs, sessionId]));
-      const nextBranches = branch ? Array.from(new Set([...card.branch_refs, branch])) : card.branch_refs;
-      const nextRepos = selectedRepos.length > 0 ? Array.from(new Set([...card.repository_refs, ...selectedRepos])) : card.repository_refs;
-      this.wbDb.db
-        .prepare('UPDATE cards SET session_refs_json = ?, branch_refs_json = ?, repository_refs_json = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify(nextSessionRefs), JSON.stringify(nextBranches), JSON.stringify(nextRepos), now, card.id);
-    });
+        const nextSessionRefs = Array.from(new Set([...card.session_refs, sessionId]));
+        const nextBranches = branch ? Array.from(new Set([...card.branch_refs, branch])) : card.branch_refs;
+        const nextRepos = selectedRepos.length > 0 ? Array.from(new Set([...card.repository_refs, ...selectedRepos])) : card.repository_refs;
+        this.wbDb.db
+          .prepare('UPDATE cards SET session_refs_json = ?, branch_refs_json = ?, repository_refs_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(nextSessionRefs), JSON.stringify(nextBranches), JSON.stringify(nextRepos), now, card.id);
+      });
 
-    this.cardService.appendSystemEvent(card.id, 'session_bound', {
-      actor_type: 'user',
-      actor_name: '我',
-      source: 'codex_session',
-      new_value: { session_id: sessionId, session_kind: 'work', model_id: modelId, permission_mode: permissionMode },
-      idempotency_key: input.idempotencyKey ? `${input.idempotencyKey}:bind` : null,
-    });
-
-    // Sec 5.3 & 18.1: Auto transition to in_progress on explicit start if card is inbox/planned/blocked
-    const board = this.boardService.getBoard(card.board_id);
-    if (
-      (board?.auto_transitions.auto_in_progress_on_agent_start ?? true) &&
-      (card.status === 'planned' || card.status === 'blocked')
-    ) {
-      this.cardService.transitionStatus(card.id, 'in_progress', {
+      this.cardService.appendSystemEvent(card.id, 'session_bound', {
         actor_type: 'user',
         actor_name: '我',
-        source: 'explicit_start',
-        reason: '用户确认开始执行并创建工作会话',
-        explicit_user_action: true,
-        idempotency_key: input.idempotencyKey ? `${input.idempotencyKey}:start` : `start:${sessionId}`,
+        source: 'codex_session',
+        new_value: { session_id: sessionId, session_kind: 'work', model_id: modelId, permission_mode: permissionMode },
+        idempotency_key: input.idempotencyKey ? `${input.idempotencyKey}:bind` : null,
       });
-    }
 
-    const session = this.getSession(sessionId)!;
-    this.emit('session_updated', session);
-    return { session, snapshot, reused: false };
+      // Sec 5.3 & 18.1: Auto transition to in_progress on explicit start if card is inbox/planned/blocked
+      const board = this.boardService.getBoard(card.board_id);
+      if (
+        (board?.auto_transitions.auto_in_progress_on_agent_start ?? true) &&
+        (card.status === 'planned' || card.status === 'blocked')
+      ) {
+        this.cardService.transitionStatus(card.id, 'in_progress', {
+          actor_type: 'user',
+          actor_name: '我',
+          source: 'explicit_start',
+          reason: '用户确认开始执行并创建工作会话',
+          explicit_user_action: true,
+          idempotency_key: input.idempotencyKey ? `${input.idempotencyKey}:start` : `start:${sessionId}`,
+        });
+      }
+
+      const session = this.getSession(sessionId)!;
+      this.emit('session_updated', session);
+      return { session, snapshot, reused: false };
+    } catch (err) {
+      if (createdWorktreeRepo && worktreePath) {
+        try {
+          this.worktreeService.removeWorktree(createdWorktreeRepo, worktreePath, true);
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      throw err;
+    }
   }
 
   /**
@@ -490,13 +549,27 @@ export class SessionService extends EventEmitter {
       throw new Error(`当前主会话写入租约由 ${session.write_lease_owner} 持有，其他窗口仅可只读查看或请求接管`);
     }
 
+    // Enforce allowedRoots on image paths & validate skill paths (P0 path-escape protection)
+    const allowedRoots = this.worktreeService.getAllowedRoots();
+    const safeImages = (input.images ?? []).map((imgPath) => assertPathInsideAllowedRoots(imgPath, allowedRoots));
+    const advertisedSkillPaths = new Set(
+      this.codexProvider
+        .getCapabilities()
+        .skills.map((s) => s.path)
+        .filter(Boolean)
+    );
+    const safeSkills = (input.skills ?? []).map((sk) => {
+      if (advertisedSkillPaths.has(sk.path)) return sk;
+      return { ...sk, path: assertPathInsideAllowedRoots(sk.path, allowedRoots) };
+    });
+
     // Resolve valid modelId against live provider capabilities so stale default models (e.g. o4-mini) never fail
     const liveModels = this.codexProvider.getCapabilities().models;
     let modelId = input.modelId ?? session.model_id ?? liveModels[0]?.id ?? 'o4-mini';
     if (liveModels.length > 0 && !liveModels.some((m) => m.id === modelId)) {
       modelId = liveModels[0].id;
     }
-    if (input.images && input.images.length > 0) {
+    if (safeImages.length > 0) {
       const modelInfo = this.codexProvider.getCapabilities().models.find((m) => m.id === modelId);
       if (modelInfo && !modelInfo.inputModalities.includes('image')) {
         throw new Error(`当前模型 ${modelId} 不支持图片输入，请切换支持图片模态的模型`);
@@ -508,8 +581,8 @@ export class SessionService extends EventEmitter {
       text: input.text,
       model_id: modelId,
       reasoning_effort: input.reasoningEffort ?? session.reasoning_effort,
-      skills: input.skills ?? [],
-      images: input.images ?? [],
+      skills: safeSkills,
+      images: safeImages,
       attachments: input.attachments ?? [],
     });
 
@@ -605,9 +678,9 @@ export class SessionService extends EventEmitter {
           modelId,
           effort: input.reasoningEffort ?? session.reasoning_effort ?? 'medium',
           permissionMode: session.session_kind === 'work' ? session.permission_mode : 'read_only',
-          approvalMode: input.approvalMode,
-          skills: input.skills,
-          images: input.images,
+          approvalMode: session.session_kind === 'work' ? input.approvalMode : undefined,
+          skills: safeSkills,
+          images: safeImages,
           steerIfRunning: wasRunning,
           onReasoningDelta: (delta) => {
             const st = this.liveStreams.get(sessionId);
@@ -693,8 +766,8 @@ export class SessionService extends EventEmitter {
         modelId,
         effort: input.reasoningEffort ?? session.reasoning_effort ?? 'medium',
         permissionMode: session.session_kind === 'work' ? session.permission_mode : 'read_only',
-        skills: input.skills,
-        images: input.images,
+        skills: safeSkills,
+        images: safeImages,
         attachments: input.attachments,
       });
     } catch (err) {

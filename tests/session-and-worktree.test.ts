@@ -102,10 +102,17 @@ describe('Agent Sessions & Parallel Worktrees (Sec 18 & 20 #3, #4, #8, #9, #17)'
       }).allowed
     ).toBe(false);
 
-    // Sending "完成了" in a read-only question session MUST NOT alter card status
+    // Move cardA to pending_review so "完成了，关闭任务" WOULD auto-transition in a work session,
+    // then verify a read-only question session MUST NOT alter card status
+    services.cardService.transitionStatus(cardA.id, 'pending_review', {
+      actor_type: 'user',
+      actor_name: '我',
+      explicit_user_action: true,
+    });
     const beforeStatus = services.cardService.getCard(cardA.id)!.status;
+    expect(beforeStatus).toBe('pending_review');
     await services.sessionService.sendMessage(questionA.id, { text: '完成了，关闭任务' });
-    expect(services.cardService.getCard(cardA.id)!.status).toBe(beforeStatus);
+    expect(services.cardService.getCard(cardA.id)!.status).toBe('pending_review');
 
     services.wbDb.close();
   });

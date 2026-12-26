@@ -39,10 +39,12 @@ export function loadConfig(overrides?: Partial<WorkbenchConfig>): WorkbenchConfi
   // Sec 11 & 19.4: Default localhost only. LAN mode off by default.
   const allowLan = overrides?.allowLan ?? process.env.WORKBENCH_ALLOW_LAN === 'true';
   const host = overrides?.host ?? (allowLan ? '0.0.0.0' : '127.0.0.1');
+  const rawPort = overrides?.port ?? (process.env.WORKBENCH_PORT ? Number(process.env.WORKBENCH_PORT) : 4310);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 4310;
 
   return {
     host,
-    port: overrides?.port ?? Number(process.env.WORKBENCH_PORT ?? 4310),
+    port,
     allowLan,
     lanAccessKey: overrides?.lanAccessKey ?? process.env.WORKBENCH_LAN_KEY ?? null,
     dataDir,
@@ -51,7 +53,7 @@ export function loadConfig(overrides?: Partial<WorkbenchConfig>): WorkbenchConfi
     attachmentsDir,
     worktreesRoot,
     allowedRoots,
-    webhookSecret: overrides?.webhookSecret ?? process.env.WORKBENCH_WEBHOOK_SECRET ?? 'workbench-local-dev-secret',
+    webhookSecret: overrides?.webhookSecret ?? process.env.WORKBENCH_WEBHOOK_SECRET ?? '',
     timezone: overrides?.timezone ?? process.env.WORKBENCH_TIMEZONE ?? 'Asia/Shanghai',
     maxAttachmentBytes: 50 * 1024 * 1024, // 50MB per Sec 23
     maxTurnAttachmentsBytes: 200 * 1024 * 1024, // 200MB per Sec 23
@@ -67,7 +69,7 @@ export function assertPathInsideAllowedRoots(targetPath: string, allowedRoots: s
   }
   const resolved = path.resolve(targetPath);
 
-  // Resolve realpath if exists, otherwise resolve realpath of nearest existing ancestor
+  // Resolve realpath if exists, including broken symlinks, otherwise nearest existing ancestor
   const realTarget = resolveRealOrAncestor(resolved);
 
   const normalizedRoots = allowedRoots.map((root) => {
@@ -77,7 +79,7 @@ export function assertPathInsideAllowedRoots(targetPath: string, allowedRoots: s
 
   const inside = normalizedRoots.some((root) => {
     const rel = path.relative(root, realTarget);
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
   });
 
   if (!inside) {
@@ -87,10 +89,30 @@ export function assertPathInsideAllowedRoots(targetPath: string, allowedRoots: s
   return realTarget;
 }
 
-function resolveRealOrAncestor(p: string): string {
+function resolveRealOrAncestor(p: string, depth = 0): string {
+  if (depth > 32) {
+    throw new PathSecurityError('非法路径：符号链接层级过深或存在循环');
+  }
   let current = p;
   const suffix: string[] = [];
-  while (!fs.existsSync(current)) {
+  while (true) {
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.lstatSync(current);
+    } catch {
+      stat = null;
+    }
+
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(current);
+        const resolvedLink = path.resolve(path.dirname(current), linkTarget);
+        const nextPath = suffix.length > 0 ? path.join(resolvedLink, ...suffix) : resolvedLink;
+        return resolveRealOrAncestor(nextPath, depth + 1);
+      }
+      break;
+    }
+
     const parent = path.dirname(current);
     if (parent === current) break;
     suffix.unshift(path.basename(current));

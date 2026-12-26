@@ -77,13 +77,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
       const slackP = list.find((p) => p.kind === 'slack_model_profile');
       const fallbackModel = loadedCaps?.models[0]?.id ?? 'o4-mini';
 
+      const liveModels = loadedCaps?.models ?? [];
       if (codexP) {
-        setChatModel(codexP.model || fallbackModel);
+        const useChatModel =
+          liveModels.length > 0
+            ? liveModels.some((m) => m.id === codexP.model)
+              ? codexP.model
+              : fallbackModel
+            : codexP.model || fallbackModel;
+        setChatModel(useChatModel);
         setChatEffort(String(codexP.reasoning_params?.reasoning_effort ?? 'medium'));
       }
       if (slackP) {
         const useModel =
-          loadedCaps?.models.some((m) => m.id === slackP.model) ? slackP.model : fallbackModel;
+          liveModels.length > 0
+            ? liveModels.some((m) => m.id === slackP.model)
+              ? slackP.model
+              : fallbackModel
+            : slackP.model || fallbackModel;
         setSlackModel(useModel);
         setSlackEffort(String(slackP.reasoning_params?.reasoning_effort ?? 'low'));
       }

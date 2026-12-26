@@ -84,8 +84,8 @@ export const api = {
     form.append('file', file);
     if (sessionId) form.append('session_id', sessionId);
     const res = await fetch(`/api/cards/${cardId}/attachments`, { method: 'POST', body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || '上传附件失败');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `上传附件失败 (${res.status})`);
     return data;
   },
   deleteAttachment: (attachmentId: string) =>

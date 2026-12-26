@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
-import { loadConfig, WorkbenchConfig } from './config.js';
+import { fileURLToPath } from 'node:url';
+import express, { NextFunction, Request, Response } from 'express';
+import multer from 'multer';
+import { loadConfig, PathSecurityError, WorkbenchConfig } from './config.js';
 import { WorkbenchDatabase } from './db/database.js';
 import { BackupService } from './db/backup.js';
 import { BoardService } from './services/board-service.js';
-import { CardService } from './services/card-service.js';
+import { CardService, VersionConflictError } from './services/card-service.js';
 import { CodexAppServerProvider } from './services/codex-provider.js';
 import { KeychainService } from './services/keychain.js';
 import { SessionService } from './services/session-service.js';
@@ -13,6 +15,9 @@ import { SlackService } from './services/slack-service.js';
 import { WebhookService } from './services/webhook-service.js';
 import { WorktreeService } from './services/worktree-service.js';
 import { createApiRouter, WorkbenchServices } from './routes/api.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   const config = loadConfig(configOverrides);
@@ -41,17 +46,62 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   };
 
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(
+    express.json({
+      limit: '5mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
+  // Express 5 leaves req.body undefined when no body/content-type is sent; normalize to {}
+  app.use((req, _res, next) => {
+    if (req.body === undefined) {
+      req.body = {};
+    }
+    next();
+  });
+
   app.use('/api', createApiRouter(services));
 
-  // Serve built frontend in production if dist/web exists
-  const webDist = path.resolve(process.cwd(), 'dist/web');
+  // Serve built frontend in production if dist/web exists (module-relative first, cwd fallback)
+  const moduleRelativeWebDist = path.resolve(__dirname, '../../web');
+  const cwdWebDist = path.resolve(process.cwd(), 'dist/web');
+  const webDist = fs.existsSync(moduleRelativeWebDist) ? moduleRelativeWebDist : cwdWebDist;
   if (fs.existsSync(webDist)) {
     app.use(express.static(webDist));
     app.get(/^(?!\/api).*/, (_req, res) => {
       res.sendFile(path.join(webDist, 'index.html'));
     });
   }
+
+  // Centralized JSON error handler (handles JSON syntax errors, Multer limits, unhandled errors)
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      res.status(status).json({ error: `附件上传失败：${err.message}`, code: err.code });
+      return;
+    }
+    if (err instanceof VersionConflictError) {
+      res.status(409).json({
+        error: err.message,
+        code: 'VERSION_CONFLICT',
+        expected_version: err.expectedVersion,
+        actual_version: err.actualVersion,
+      });
+      return;
+    }
+    if (err instanceof PathSecurityError) {
+      res.status(403).json({ error: err.message, code: 'PATH_SECURITY_ERROR' });
+      return;
+    }
+    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+      res.status(400).json({ error: '请求体 JSON 格式错误' });
+      return;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: message || '服务器内部错误' });
+  });
 
   return { app, services };
 }
@@ -66,6 +116,10 @@ if (isDirectRun) {
   const { app, services } = createWorkbenchApp();
   // Reset any stale 'running'/'waiting_user' sessions left over from a previous server crash/restart
   services.wbDb.db.exec("UPDATE agent_sessions SET status = 'idle' WHERE status IN ('running', 'preparing', 'waiting_user');");
+  // Reconcile sessions whose card is already 'done' to 'completed'
+  services.wbDb.db.exec(
+    "UPDATE agent_sessions SET status = 'completed' WHERE status IN ('waiting_user', 'idle') AND card_id IN (SELECT id FROM cards WHERE status = 'done' AND deleted_at IS NULL);"
+  );
   services.slackService.startScheduler();
   services.codexProvider.connectAndProbe().catch(() => {
     // fallback handled inside provider
@@ -77,11 +131,33 @@ if (isDirectRun) {
     );
   });
 
+  let shuttingDown = false;
   const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     services.slackService.stopScheduler();
     services.codexProvider.disconnect();
-    services.wbDb.close();
-    server.close(() => process.exit(0));
+    const forceTimer = setTimeout(() => {
+      try {
+        services.wbDb.close();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref();
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+    server.close(() => {
+      clearTimeout(forceTimer);
+      try {
+        services.wbDb.close();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

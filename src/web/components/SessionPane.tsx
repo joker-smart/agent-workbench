@@ -53,15 +53,17 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [skillQuery, setSkillQuery] = useState<string | null>(null);
   const [skillActiveIdx, setSkillActiveIdx] = useState(0);
   const [sending, setSending] = useState(false);
+  const [approving, setApproving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const onRefreshAllRef = useRef(onRefreshAll);
+  onRefreshAllRef.current = onRefreshAll;
+  const activeSessionIdRef = useRef<string | null>(session?.id ?? null);
+  activeSessionIdRef.current = session?.id ?? null;
 
+  // Initialize modelId and effort only when switching sessions (never overwrite user selection on SSE refresh)
   useEffect(() => {
-    if (!session) {
-      setEvents([]);
-      setLiveStream(null);
-      return;
-    }
+    if (!session) return;
     const validModels = capabilities?.models ?? [];
     const candidateModel = session.model_id ?? validModels[0]?.id ?? 'o4-mini';
     const resolvedModel =
@@ -70,11 +72,37 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         : candidateModel;
     setModelId(resolvedModel);
     setEffort(session.reasoning_effort ?? 'medium');
-    if (session.unread_count > 0) {
-      api.controlSession(session.id, 'mark_read').then(onRefreshAll).catch(() => {});
+  }, [session?.id]);
+
+  // Reconcile modelId when capabilities finish loading only if current modelId is invalid
+  useEffect(() => {
+    const validModels = capabilities?.models ?? [];
+    if (validModels.length === 0) return;
+    setModelId((prev) => (validModels.some((m) => m.id === prev) ? prev : validModels[0].id));
+  }, [capabilities]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setEvents([]);
+    setLiveStream(null);
+    setFeedback(null);
+    setSelectedSkills([]);
+    setSkillQuery(null);
+
+    if (!session) {
+      return;
     }
-    api.getSessionEvents(session.id).then((res) => setEvents(res.events)).catch(() => {});
-    api.getLiveStream(session.id).then((res) => {
+    const sid = session.id;
+    if (session.unread_count > 0) {
+      api.controlSession(sid, 'mark_read').then(() => {
+        if (!cancelled) onRefreshAllRef.current();
+      }).catch(() => {});
+    }
+    api.getSessionEvents(sid).then((res) => {
+      if (!cancelled) setEvents(res.events);
+    }).catch(() => {});
+    api.getLiveStream(sid).then((res) => {
+      if (cancelled) return;
       if (res.stream) {
         setLiveStream({
           reasoning: res.stream.reasoning,
@@ -86,6 +114,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         setLiveStream(null);
       }
     }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [session?.id]);
 
   // Subscribe to real-time SSE stream for AI thinking, tool steps, and reply deltas
@@ -100,18 +131,20 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         if (data.session_id !== sid) return;
         const kind = String(data.kind);
         if (kind === 'started') {
-          setLiveStream({ reasoning: '', tools: [], reply: '' });
+          setLiveStream({ reasoning: '', tools: [], reply: '', pending_approval: null });
         } else if (kind === 'reasoning') {
           setLiveStream((prev) => ({
             reasoning: String(data.reasoning ?? ((prev?.reasoning ?? '') + String(data.delta ?? ''))),
             tools: prev?.tools ?? [],
             reply: prev?.reply ?? '',
+            pending_approval: prev?.pending_approval ?? null,
           }));
         } else if (kind === 'tool') {
           setLiveStream((prev) => ({
             reasoning: prev?.reasoning ?? '',
             tools: Array.isArray(data.tools) ? (data.tools as string[]) : [...(prev?.tools ?? []), String(data.label ?? '')],
             reply: prev?.reply ?? '',
+            pending_approval: prev?.pending_approval ?? null,
           }));
         } else if (kind === 'delta') {
           setLiveStream((prev) => ({
@@ -131,8 +164,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           setLiveStream((prev) => (prev ? { ...prev, pending_approval: null } : prev));
         } else if (kind === 'done' || kind === 'error') {
           setLiveStream(null);
-          api.getSessionEvents(sid).then((res) => setEvents(res.events)).catch(() => {});
-          api.controlSession(sid, 'mark_read').then(onRefreshAll).catch(() => {});
+          api.getSessionEvents(sid).then((res) => {
+            if (activeSessionIdRef.current === sid) setEvents(res.events);
+          }).catch(() => {});
+          api.controlSession(sid, 'mark_read').then(() => onRefreshAllRef.current()).catch(() => {});
         }
       } catch {
         // ignore parse errors
@@ -249,16 +284,17 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
   const handleSend = async (confirmIntent = false) => {
     if (!draft.trim() || sending) return;
+    const targetSessionId = session.id;
     const textToSend = draft.trim();
     setSending(true);
     setFeedback(null);
-    onDraftChange(session.id, '');
+    onDraftChange(targetSessionId, '');
     try {
       const skillsPayload = validSkills
         .filter((s) => selectedSkills.includes(s.name))
         .map((s) => ({ name: s.name, path: s.path }));
 
-      const res = await api.sendSessionMessage(session.id, {
+      const res = await api.sendSessionMessage(targetSessionId, {
         text: textToSend,
         model_id: modelId,
         reasoning_effort: effort,
@@ -266,22 +302,26 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         skills: skillsPayload,
         confirm_intent: confirmIntent,
       });
-      setEvents((prev) => {
-        const next = [...prev];
-        if (res.userEvent && !next.some((x) => x.id === res.userEvent.id)) next.push(res.userEvent);
-        const agentEvt = res.agentEvent;
-        if (agentEvt && !next.some((x) => x.id === agentEvt.id)) next.push(agentEvt);
-        return next;
-      });
-      if (res.statusChangedTo) {
-        setFeedback(`已根据自然语言意图更新任务状态为：${res.statusChangedTo}`);
-      } else if (res.intentResult?.requires_confirmation && res.intentResult.target_status) {
-        setFeedback(`检测到潜在状态意图（${res.intentResult.explanation}），请确认后流转。`);
+      if (activeSessionIdRef.current === targetSessionId) {
+        setEvents((prev) => {
+          const next = [...prev];
+          if (res.userEvent && !next.some((x) => x.id === res.userEvent.id)) next.push(res.userEvent);
+          const agentEvt = res.agentEvent;
+          if (agentEvt && !next.some((x) => x.id === agentEvt.id)) next.push(agentEvt);
+          return next;
+        });
+        if (res.statusChangedTo) {
+          setFeedback(`已根据自然语言意图更新任务状态为：${res.statusChangedTo}`);
+        } else if (res.intentResult?.requires_confirmation && res.intentResult.target_status) {
+          setFeedback(`检测到潜在状态意图（${res.intentResult.explanation}），请确认后流转。`);
+        }
       }
-      onRefreshAll();
+      onRefreshAllRef.current();
     } catch (err) {
-      onDraftChange(session.id, textToSend);
-      setFeedback(`发送失败：${(err as Error).message}`);
+      onDraftChange(targetSessionId, textToSend);
+      if (activeSessionIdRef.current === targetSessionId) {
+        setFeedback(`发送失败：${(err as Error).message}`);
+      }
     } finally {
       setSending(false);
     }
@@ -507,10 +547,24 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                     type="button"
                     className="btn-primary"
                     style={{ minHeight: 30, fontSize: 12 }}
+                    disabled={approving}
                     onClick={async () => {
-                      const reqId = liveStream.pending_approval!.request_id;
-                      await api.respondApproval(session.id, reqId, 'accept');
-                      onRefreshAll();
+                      if (approving || !liveStream.pending_approval) return;
+                      const reqId = liveStream.pending_approval.request_id;
+                      setApproving(true);
+                      try {
+                        await api.respondApproval(session.id, reqId, 'accept');
+                        onRefreshAllRef.current();
+                      } catch (err) {
+                        setFeedback(`审批失败：${(err as Error).message}`);
+                        api.getLiveStream(session.id).then((r) => {
+                          if (activeSessionIdRef.current === session.id) {
+                            setLiveStream(r.stream ? { ...r.stream, pending_approval: r.stream.pending_approval ?? null } : null);
+                          }
+                        }).catch(() => {});
+                      } finally {
+                        setApproving(false);
+                      }
                     }}
                   >
                     允许执行
@@ -519,10 +573,24 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                     type="button"
                     className="btn-secondary"
                     style={{ minHeight: 30, fontSize: 12 }}
+                    disabled={approving}
                     onClick={async () => {
-                      const reqId = liveStream.pending_approval!.request_id;
-                      await api.respondApproval(session.id, reqId, 'decline');
-                      onRefreshAll();
+                      if (approving || !liveStream.pending_approval) return;
+                      const reqId = liveStream.pending_approval.request_id;
+                      setApproving(true);
+                      try {
+                        await api.respondApproval(session.id, reqId, 'decline');
+                        onRefreshAllRef.current();
+                      } catch (err) {
+                        setFeedback(`拒绝审批失败：${(err as Error).message}`);
+                        api.getLiveStream(session.id).then((r) => {
+                          if (activeSessionIdRef.current === session.id) {
+                            setLiveStream(r.stream ? { ...r.stream, pending_approval: r.stream.pending_approval ?? null } : null);
+                          }
+                        }).catch(() => {});
+                      } finally {
+                        setApproving(false);
+                      }
                     }}
                   >
                     拒绝
@@ -698,8 +766,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 }}
               >
                 <option value="ask">请求批准</option>
-                <option value="auto">帮我批准</option>
-                <option value="full">完全访问权限</option>
+                <option value="auto">帮我批准（工作区可写）</option>
+                <option value="full">自动批准（工作区沙箱）</option>
               </select>
             </div>
 

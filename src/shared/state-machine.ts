@@ -52,14 +52,14 @@ export function validateStatusTransition(
 
   const openStatuses: CoreStatus[] = ['planned', 'in_progress', 'pending_review', 'blocked'];
   if (to === 'canceled' && openStatuses.includes(from)) {
-    if (options.actorType !== 'user' && !options.explicitUserAction) {
+    if (options.actorType !== 'user' || !options.explicitUserAction) {
       return { allowed: false, requiresConfirmation: true, reason: '只有用户明确取消才允许进入已取消' };
     }
     return { allowed: true, requiresConfirmation: true };
   }
 
   if ((from === 'done' || from === 'canceled') && to === 'planned') {
-    if (options.actorType !== 'user' && !options.explicitUserAction) {
+    if (options.actorType !== 'user' || !options.explicitUserAction) {
       return { allowed: false, requiresConfirmation: true, reason: '只有用户可以重新打开已完成或已取消的任务' };
     }
     return { allowed: true, requiresConfirmation: true };

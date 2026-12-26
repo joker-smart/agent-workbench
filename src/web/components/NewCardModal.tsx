@@ -21,16 +21,22 @@ export const NewCardModal: React.FC<NewCardModalProps> = ({
   onClose,
   onCreate,
 }) => {
+  const normalizeInitialStatus = (s: CoreStatus): CoreStatus =>
+    s === 'in_progress' ? 'in_progress' : 'planned';
+
   const [title, setTitle] = useState('');
   const [summary, setSummary] = useState('');
   const [description, setDescription] = useState('');
-  const [status, setStatus] = useState<CoreStatus>(defaultStatus);
+  const [status, setStatus] = useState<CoreStatus>(normalizeInitialStatus(defaultStatus));
   const [priority, setPriority] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setStatus(defaultStatus);
+    if (open) {
+      setStatus(normalizeInitialStatus(defaultStatus));
+      setError(null);
+    }
   }, [defaultStatus, open]);
 
   useEffect(() => {
@@ -63,6 +69,7 @@ export const NewCardModal: React.FC<NewCardModalProps> = ({
       setTitle('');
       setSummary('');
       setDescription('');
+      setPriority('');
       onClose();
     } catch (err) {
       setError((err as Error).message);
