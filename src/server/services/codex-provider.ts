@@ -172,6 +172,13 @@ export class CodexAppServerProvider extends EventEmitter {
     }
   }
 
+  public async ensureConnected(cwd = process.cwd()): Promise<ProviderCapabilities> {
+    if (this.capabilities.mode === 'live' && this.proc) {
+      return this.capabilities;
+    }
+    return this.connectAndProbe(cwd);
+  }
+
   public async startThread(params: {
     cwd: string;
     modelId: string;
@@ -427,6 +434,8 @@ export class CodexAppServerProvider extends EventEmitter {
     skills?: Array<{ name: string; path: string }>;
     images?: string[];
     attachments?: Array<{ id: string; fileName: string; path: string }>;
+    timeoutMs?: number;
+    autoApproveServerRequests?: (req: { method: string; params: Record<string, unknown> }) => boolean;
     onDelta?: (text: string) => void;
   }): Promise<{ turnId: string; replyText: string; newThreadId?: string }> {
     const fullText = params.contextPrefix ? `${params.contextPrefix}\n\n---\n用户消息：\n${params.text}` : params.text;
@@ -451,6 +460,7 @@ export class CodexAppServerProvider extends EventEmitter {
             cwd: params.cwd ?? process.cwd(),
             modelId: params.modelId,
             permissionMode: params.permissionMode,
+            approvalMode: params.approvalMode,
           });
           activeThreadId = started.threadId;
           newThreadId = started.threadId;
@@ -459,6 +469,8 @@ export class CodexAppServerProvider extends EventEmitter {
 
       // Collect streamed agent message deltas until turn/completed
       let collected = '';
+      let turnOutcome: 'completed' | 'failed' | 'canceled' | 'timeout' | 'exited' = 'timeout';
+      let turnErrorMsg = '';
       let doneResolve!: () => void;
       const donePromise = new Promise<void>((resolve) => {
         doneResolve = resolve;
@@ -468,7 +480,7 @@ export class CodexAppServerProvider extends EventEmitter {
         const method = msg.method ?? '';
         const p = (msg.params ?? {}) as Record<string, unknown>;
         const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
-        if (msgThreadId && msgThreadId !== activeThreadId) return;
+        if (!msgThreadId || msgThreadId !== activeThreadId) return;
 
         if (method === 'item/agentMessage/delta' || method === 'agentMessage/delta') {
           const delta = String(p.delta ?? p.text ?? '');
@@ -481,15 +493,31 @@ export class CodexAppServerProvider extends EventEmitter {
           if (item.type === 'agentMessage' && typeof item.text === 'string' && !collected) {
             collected = item.text;
           }
-        } else if (method === 'turn/completed' || method === 'turn/failed' || method === 'turn/canceled') {
+        } else if (method === 'turn/completed') {
+          turnOutcome = 'completed';
+          doneResolve();
+        } else if (method === 'turn/failed' || method === 'turn/canceled') {
+          turnOutcome = method === 'turn/failed' ? 'failed' : 'canceled';
+          turnErrorMsg = String((p.error as Record<string, unknown>)?.message ?? p.message ?? method);
           doneResolve();
         }
       };
 
+      const onServerRequest = (req: { requestId: number | string; method: string; params: Record<string, unknown> }) => {
+        const reqThreadId = String(req.params?.threadId ?? (req.params?.turn as Record<string, unknown>)?.threadId ?? '');
+        if (!reqThreadId || reqThreadId !== activeThreadId) return;
+        const allow = params.autoApproveServerRequests
+          ? params.autoApproveServerRequests({ method: req.method, params: req.params })
+          : false;
+        this.respondToServerRequest(req.requestId, { decision: allow ? 'accept' : 'decline' });
+      };
+
       const onTurnExit = () => {
+        turnOutcome = 'exited';
         doneResolve();
       };
       this.on('notification', onNotif);
+      this.on('server_request', onServerRequest);
       this.once('exit', onTurnExit);
       let turnTimer: NodeJS.Timeout | null = null;
       try {
@@ -498,16 +526,26 @@ export class CodexAppServerProvider extends EventEmitter {
           input,
           model: params.modelId,
           effort: params.effort ?? 'medium',
-          approvalPolicy: permissionModeToApprovalPolicy(params.permissionMode),
+          approvalPolicy: resolveApprovalPolicy(params.permissionMode, params.approvalMode),
+          sandbox: resolveSandboxPolicy(params.permissionMode, params.approvalMode),
         })) as { turn?: { id: string } };
 
-        // Wait up to 90s for turn/completed
+        const timeoutMs = params.timeoutMs ?? 90_000;
+        // Wait up to timeoutMs (default 90s) for turn/completed
         await Promise.race([
           donePromise,
           new Promise<void>((resolve) => {
-            turnTimer = setTimeout(resolve, 90_000);
+            turnTimer = setTimeout(resolve, timeoutMs);
           }),
         ]);
+
+        if (turnOutcome === 'timeout') {
+          await this.interruptTurn(activeThreadId, res?.turn?.id);
+          throw new Error(`Codex 回合执行超时（${Math.round(timeoutMs / 1000)}s）`);
+        }
+        if (turnOutcome === 'failed' || turnOutcome === 'canceled' || turnOutcome === 'exited') {
+          throw new Error(`Codex 回合未正常完成（${turnOutcome}${turnErrorMsg ? `: ${turnErrorMsg}` : ''}）`);
+        }
 
         return {
           turnId: res?.turn?.id ?? `turn-${Date.now()}`,
@@ -517,6 +555,7 @@ export class CodexAppServerProvider extends EventEmitter {
       } finally {
         if (turnTimer) clearTimeout(turnTimer);
         this.off('notification', onNotif);
+        this.off('server_request', onServerRequest);
         this.off('exit', onTurnExit);
       }
     }
@@ -753,8 +792,8 @@ export function permissionModeToSandboxPolicy(mode: PermissionMode): string {
 }
 
 export function resolveApprovalPolicy(mode: PermissionMode, approvalMode?: ApprovalMode): string {
-  // Enforce permissionMode as an upper bound: read_only / local_analysis never skip approvals
-  if (mode === 'read_only') return 'untrusted';
+  // Enforce permissionMode as an upper bound: read_only / local_analysis / external_write never skip approvals
+  if (mode === 'read_only' || mode === 'external_write') return 'untrusted';
   if (mode === 'local_analysis') {
     if (approvalMode === 'ask') return 'on-request';
     return permissionModeToApprovalPolicy(mode);

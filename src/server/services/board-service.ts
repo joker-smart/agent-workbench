@@ -414,8 +414,12 @@ function buildDefaultRepoIndex(): RepoIndexEntry[] {
 }
 
 export function inferExecutionLocation(baseUrl: string): 'local_service' | 'remote_api' {
+  const trimmed = baseUrl.trim();
+  if (trimmed.startsWith('stdio://')) {
+    return 'local_service';
+  }
   try {
-    const parsed = new URL(baseUrl);
+    const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
       const host = parsed.hostname.toLowerCase();
       if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {

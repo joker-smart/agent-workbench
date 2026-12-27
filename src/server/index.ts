@@ -29,7 +29,7 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   const worktreeService = new WorktreeService(config);
   const codexProvider = new CodexAppServerProvider();
   const sessionService = new SessionService(wbDb, cardService, boardService, worktreeService, codexProvider);
-  const slackService = new SlackService(wbDb, cardService, boardService, keychain);
+  const slackService = new SlackService(wbDb, cardService, boardService, keychain, codexProvider, sessionService);
   const webhookService = new WebhookService(wbDb, config);
 
   const services: WorkbenchServices = {

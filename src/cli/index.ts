@@ -108,9 +108,9 @@ async function main() {
     if (group === 'slack' && action === 'scan') {
       const parsed = parseCliArgs(rest, ['--file']);
       const file = parsed.flags['--file'];
-      let messages: unknown = [];
       if (file) {
         const raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        let messages: unknown = [];
         if (Array.isArray(raw)) {
           messages = raw;
         } else if (raw && typeof raw === 'object' && Array.isArray((raw as { messages?: unknown }).messages)) {
@@ -118,11 +118,16 @@ async function main() {
         } else {
           throw new Error('Slack 消息文件格式错误：必须为 JSON 数组或包含 messages 数组的对象');
         }
+        const res = await services.slackService.ingestCollectorBatch({
+          trigger_type: 'manual',
+          messages: messages as never[],
+        });
+        console.log(JSON.stringify(res, null, 2));
+        return;
       }
-      const res = await services.slackService.ingestCollectorBatch({
-        trigger_type: 'manual',
-        messages: messages as never[],
-      });
+
+      await services.codexProvider.connectAndProbe(process.cwd());
+      const res = await services.slackService.triggerLiveOrEmptyScan({ trigger_type: 'manual' });
       console.log(JSON.stringify(res, null, 2));
       return;
     }

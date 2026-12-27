@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { WorkbenchDatabase } from '../db/database.js';
-import type { Priority, SlackRemoteRule, SlackScanConfig } from '../../shared/types.js';
-import { isWithinScheduleWindow, nowUtcIso } from '../../shared/time.js';
+import type { Card, Priority, SlackRemoteRule, SlackScanConfig, SourceRef } from '../../shared/types.js';
+import { getMinutesInTimeZone, isValidTimeZone, isWithinScheduleWindow, nowUtcIso } from '../../shared/time.js';
 import { BoardService } from './board-service.js';
 import { CardService } from './card-service.js';
+import { CodexAppServerProvider } from './codex-provider.js';
 import { KeychainService } from './keychain.js';
+import type { SessionService } from './session-service.js';
+import { buildSlackMcpInstructionBlock, discoverSlackMcpInfo } from './slack-mcp-discovery.js';
 
 export const REDACTION_RULE_VERSION = 'v1.0';
 
@@ -46,7 +50,7 @@ export interface RedactionResult {
 
 export interface StructuredSlackSummaryItem {
   keep: boolean;
-  item_type: 'todo' | 'decision' | 'blocker' | 'progress' | 'reminder';
+  item_type: 'todo' | 'decision' | 'blocker' | 'progress' | 'reminder' | 'pr_review';
   title: string;
   summary: string;
   next_step: string;
@@ -54,7 +58,25 @@ export interface StructuredSlackSummaryItem {
   related_refs: string[];
   confidence: number;
   existing_card_id?: string | null;
+  pr_url?: string | null;
   discard_reason?: string;
+}
+
+export interface AutomatedPrReviewResult {
+  verdict: 'approve_ready' | 'changes_requested' | 'needs_human';
+  summary: string;
+  issues: string[];
+  slack_reply: string;
+}
+
+const PR_URL_REGEX = /https?:\/\/[^\s<>|)]+(?:\/pull\/\d+|\/-\/merge_requests\/\d+)/i;
+const PR_REVIEW_INTENT_REGEX = /(review|cr|code\s*review|看一下\s*pr|帮忙看下|审核|看下这个\s*pr|看下\s*mr|approve|lgtm|合入前|再看下|已修改|已修复|重新看|updated|fixed)/i;
+const PR_CLOSING_NOISE_REGEX = /^(?:已合并|merged|已\s*approve|approved|thanks|谢谢|辛苦了?|done|closed|已合入)[!！。.\s]*$/i;
+const CC_PREFIX_REGEX = /^\s*(?:cc|抄送|fyi|知会)\s*[:：,\s]/i;
+
+export function extractPrUrl(text: string): string | null {
+  const match = text.match(PR_URL_REGEX);
+  return match ? match[0].replace(/[.,;!?)]+$/, '') : null;
 }
 
 export function inferPriorityFromContent(text: string, itemType?: string): Priority {
@@ -88,20 +110,23 @@ const VAGUE_TITLE_REGEX = /^(跟进进展|进展同步|Slack消息|频道消息|
  */
 export class SlackService {
   private schedulerTimer: NodeJS.Timeout | null = null;
+  private lastScheduledMinuteKey: string | null = null;
+  private scanInFlight = false;
 
   constructor(
     private readonly wbDb: WorkbenchDatabase,
     private readonly cardService: CardService,
     private readonly boardService: BoardService,
-    private readonly keychain: KeychainService
+    private readonly keychain: KeychainService,
+    private readonly codexProvider?: CodexAppServerProvider,
+    private readonly sessionService?: SessionService
   ) {}
 
   public getScanConfig(): SlackScanConfig {
     const row = this.wbDb.db
       .prepare("SELECT value_json FROM app_settings WHERE key = 'slack_scan_config'")
       .get() as { value_json: string } | undefined;
-    if (row) return JSON.parse(row.value_json) as SlackScanConfig;
-    return {
+    const defaults: SlackScanConfig = {
       enabled: true,
       timezone: 'Asia/Shanghai',
       window_start: '10:00',
@@ -110,10 +135,24 @@ export class SlackService {
       user_handle: 'me',
       user_display_name: 'Me',
       custom_sensitive_patterns: [],
+      auto_pr_review: true,
+      auto_reply_slack_on_pr_issues: true,
     };
+    if (row) return { ...defaults, ...(JSON.parse(row.value_json) as Partial<SlackScanConfig>) };
+    return defaults;
   }
 
   public updateScanConfig(patch: Partial<SlackScanConfig>): SlackScanConfig {
+    if (patch.timezone !== undefined && !isValidTimeZone(patch.timezone)) {
+      throw new Error(`无效的时区名称：${patch.timezone}（请使用标准 IANA 时区，如 Asia/Shanghai）`);
+    }
+    if (patch.interval_minutes !== undefined) {
+      const n = Number(patch.interval_minutes);
+      if (!Number.isFinite(n) || n < 1 || n > 1440) {
+        throw new Error('扫描间隔必须为 1 到 1440 之间的数字（分钟）');
+      }
+      patch = { ...patch, interval_minutes: Math.floor(n) };
+    }
     const next = { ...this.getScanConfig(), ...patch };
     this.wbDb.db
       .prepare('INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)')
@@ -181,6 +220,9 @@ export class SlackService {
       return { passed: false, hit_rule: null, skip_reason: 'untargeted_bot_message' };
     }
     if (msg.cc_only && !msg.mentions_user && !msg.assigned_to_user) {
+      return { passed: false, hit_rule: null, skip_reason: 'cc_only' };
+    }
+    if (CC_PREFIX_REGEX.test(trimmed) && !msg.assigned_to_user) {
       return { passed: false, hit_rule: null, skip_reason: 'cc_only' };
     }
 
@@ -330,6 +372,17 @@ export class SlackService {
     board_id?: string;
     project_id?: string | null;
     customSummarizer?: (redactedText: string, msg: IncomingSlackMessage) => Promise<StructuredSlackSummaryItem[]>;
+    customPrReviewer?: (params: {
+      card: Card;
+      prUrl: string;
+      msg: IncomingSlackMessage;
+    }) => Promise<AutomatedPrReviewResult>;
+    customSlackReplier?: (params: {
+      channel_id: string;
+      thread_ts: string;
+      text: string;
+    }) => Promise<{ ok: boolean; error?: string }>;
+    asyncPrReview?: boolean;
   }): Promise<{
     scan_run_id: string;
     fetched: number;
@@ -342,6 +395,8 @@ export class SlackService {
     failed: number;
     queued_local_count: number;
     created_card_ids: string[];
+    pr_reviews_triggered: number;
+    slack_replies_sent: number;
   }> {
     const scanRunId = `scan-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const startedAt = nowUtcIso();
@@ -363,11 +418,34 @@ export class SlackService {
     let skipped = 0;
     let failed = 0;
     let queuedLocalCount = 0;
+    let prReviewsTriggered = 0;
+    let slackRepliesSent = 0;
     const createdCardIds: string[] = [];
+    const failedChannels = new Set<string>();
+    const cfg = this.getScanConfig();
 
     const profile = this.boardService.getModelProfileByKind('slack_model_profile');
+    const safeAdvance = (workspaceId: string, channelId: string, lastTs: string) => {
+      const chKey = `${workspaceId}:${channelId}`;
+      if (failedChannels.has(chKey)) return;
+      this.advanceCheckpoint(workspaceId, channelId, lastTs, scanRunId);
+    };
 
-    for (const msg of input.messages) {
+    // Sort messages ascending by message_ts so per-channel checkpoints never skip an older failed message
+    const orderedMessages = [...input.messages].sort((a, b) => {
+      const ta = Number.parseFloat(String(a?.message_ts ?? '0'));
+      const tb = Number.parseFloat(String(b?.message_ts ?? '0'));
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return String(a?.message_ts ?? '').localeCompare(String(b?.message_ts ?? ''));
+    });
+
+    for (const rawMsg of orderedMessages) {
+      if (!rawMsg || typeof rawMsg !== 'object' || typeof rawMsg.text !== 'string') {
+        failed++;
+        continue;
+      }
+      const msg = rawMsg;
+      const chKey = `${msg.workspace_id}:${msg.channel_id}`;
       const revision = msg.revision ?? 1;
       const sourceIdentityKey = `slack:${msg.workspace_id}:${msg.channel_id}:${msg.message_ts}:${revision}`;
       const baseThreadKey = `slack:${msg.workspace_id}:${msg.channel_id}:${msg.thread_root_ts ?? msg.thread_ts ?? msg.message_ts}`;
@@ -381,23 +459,24 @@ export class SlackService {
           )
           .run(nowUtcIso(), nowUtcIso(), msg.workspace_id, msg.channel_id, msg.message_ts);
         skipped++;
-        this.advanceCheckpoint(msg.workspace_id, msg.channel_id, msg.message_ts, scanRunId);
+        safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
         continue;
       }
 
-      // Check exact identity deduplication (replay safety)
+      // Check exact identity deduplication (replay safety).
+      // Allow previously 'queued_local' messages to be reprocessed if policy now permits.
       const existingExact = this.wbDb.db
         .prepare(
-          `SELECT id, card_id FROM source_messages
+          `SELECT id, card_id, processing_status FROM source_messages
            WHERE provider = 'slack' AND workspace_id = ? AND channel_id = ? AND message_ts = ? AND revision = ?`
         )
         .get(msg.workspace_id, msg.channel_id, msg.message_ts, revision) as
-        | { id: string; card_id: string | null }
+        | { id: string; card_id: string | null; processing_status: string }
         | undefined;
 
-      if (existingExact) {
+      if (existingExact && existingExact.processing_status !== 'queued_local') {
         deduped++;
-        this.advanceCheckpoint(msg.workspace_id, msg.channel_id, msg.message_ts, scanRunId);
+        safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
         continue;
       }
 
@@ -417,7 +496,7 @@ export class SlackService {
           processingStatus: 'skipped',
         });
         skipped++;
-        this.advanceCheckpoint(msg.workspace_id, msg.channel_id, msg.message_ts, scanRunId);
+        safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
         continue;
       }
       prefilterPassed++;
@@ -427,6 +506,7 @@ export class SlackService {
       if (!redaction.ok) {
         queuedLocalCount++;
         failed++;
+        failedChannels.add(chKey);
         continue;
       }
 
@@ -447,16 +527,22 @@ export class SlackService {
           processingStatus: 'queued_local',
         });
         queuedLocalCount++;
-        this.advanceCheckpoint(msg.workspace_id, msg.channel_id, msg.message_ts, scanRunId);
+        safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
         continue;
       }
 
-      // Step 4: Model summarization (using redacted text only; raw text never leaves memory or hits DB)
+      // Step 4: Model semantic triage & summarization using page's configured slack_model_profile
       let items: StructuredSlackSummaryItem[];
       try {
         modelJudged++;
         if (input.customSummarizer) {
           items = await input.customSummarizer(redaction.redacted_text, msg);
+        } else if (this.codexProvider?.getCapabilities().mode === 'live') {
+          const activeCards = this.cardService.listCards({
+            boardId,
+            status: ['planned', 'in_progress', 'pending_review', 'blocked'],
+          });
+          items = await this.summarizeWithConfiguredModel(redaction.redacted_text, msg, activeCards);
         } else {
           items = this.heuristicSummarize(redaction.redacted_text, msg);
         }
@@ -473,6 +559,7 @@ export class SlackService {
         }
       } catch {
         failed++;
+        failedChannels.add(chKey);
         continue;
       }
 
@@ -492,18 +579,36 @@ export class SlackService {
           processingStatus: 'skipped',
         });
         skipped++;
-        this.advanceCheckpoint(msg.workspace_id, msg.channel_id, msg.message_ts, scanRunId);
+        safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
         continue;
       }
 
-      // Check existing card for same thread / external issue ref
+      // Check existing card for same thread / external issue ref / PR URL
       const existingThreadRow = this.wbDb.db
         .prepare('SELECT card_id FROM source_messages WHERE dedupe_key = ? AND card_id IS NOT NULL LIMIT 1')
         .get(baseThreadKey) as { card_id: string } | undefined;
 
       for (let idx = 0; idx < keptItems.length; idx++) {
         const item = keptItems[idx];
-        const targetCardId = item.existing_card_id ?? (keptItems.length === 1 ? existingThreadRow?.card_id : null);
+        const detectedPrUrl = item.pr_url ?? extractPrUrl(redaction.redacted_text) ?? extractPrUrl(item.summary);
+        const isPrReview =
+          item.item_type === 'pr_review' ||
+          (Boolean(detectedPrUrl) && PR_REVIEW_INTENT_REGEX.test(`${item.title} ${item.summary} ${redaction.redacted_text}`));
+
+        // Also try matching existing open card by PR URL across threads/channels
+        const existingPrCard =
+          !item.existing_card_id && detectedPrUrl
+            ? this.cardService
+                .listCards({ boardId, status: ['planned', 'in_progress', 'pending_review', 'blocked'] })
+                .find((c) => c.source_refs.some((s) => s.url === detectedPrUrl))
+            : undefined;
+
+        const targetCardId =
+          item.existing_card_id ??
+          existingPrCard?.id ??
+          (keptItems.length === 1 ? existingThreadRow?.card_id : null);
+
+        let touchedCard: Card | null = null;
 
         if (targetCardId && this.cardService.getCard(targetCardId)) {
           // Append update to existing card; never overwrite human-edited title (Sec 6.5)
@@ -518,6 +623,21 @@ export class SlackService {
               idempotency_key: `slack_comment:${sourceIdentityKey}:${idx}`,
             }
           );
+          touchedCard = this.cardService.getCard(targetCardId);
+          if (touchedCard && detectedPrUrl && !touchedCard.source_refs.some((s) => s.url === detectedPrUrl)) {
+            touchedCard = this.cardService.addSourceRef(
+              touchedCard.id,
+              {
+                source_system: detectedPrUrl.includes('github.com') ? 'github' : 'manual',
+                label: `PR Review 链接`,
+                url: detectedPrUrl,
+                summary: item.title.trim(),
+                external_id: detectedPrUrl,
+              },
+              'slack_collector',
+              'Slack 归纳器'
+            );
+          }
           cardsUpdated++;
           if (idx === 0) {
             this.recordSourceMessage({
@@ -536,32 +656,49 @@ export class SlackService {
         } else {
           const inferredPriority =
             item.priority ?? inferPriorityFromContent(`${item.title} ${item.summary}`, item.item_type);
+          const sourceRefs: SourceRef[] = [
+            {
+              id: `src-slack-${crypto.randomBytes(3).toString('hex')}`,
+              source_system: 'slack',
+              label: `Slack #${msg.channel_id}`,
+              url: msg.permalink ?? null,
+              summary: item.summary,
+              external_id: `${msg.workspace_id}/${msg.channel_id}/${msg.message_ts}`,
+              added_at: nowUtcIso(),
+            },
+          ];
+          if (detectedPrUrl) {
+            sourceRefs.push({
+              id: `src-pr-${crypto.randomBytes(3).toString('hex')}`,
+              source_system: detectedPrUrl.includes('github.com') ? 'github' : 'manual',
+              label: `PR Review 链接`,
+              url: detectedPrUrl,
+              summary: item.title.trim(),
+              external_id: detectedPrUrl,
+              added_at: nowUtcIso(),
+            });
+          }
+
+          const labels = Array.from(
+            new Set([isPrReview ? 'pr_review' : item.item_type, ...item.related_refs.slice(0, 3)])
+          );
           const { card, deduplicated } = this.cardService.createCard({
             title: item.title.trim(),
             summary: item.summary,
-            description: `${item.summary}${item.next_step ? `\n\n下一步：${item.next_step}` : ''}`,
+            description: `${item.summary}${detectedPrUrl ? `\n\nPR 链接：${detectedPrUrl}` : ''}${item.next_step ? `\n\n下一步：${item.next_step}` : ''}`,
             board_id: boardId,
             project_id: projectId,
             status: 'planned',
             priority: inferredPriority,
-            labels: [item.item_type, ...item.related_refs.slice(0, 3)],
-            source_refs: [
-              {
-                id: `src-slack-${crypto.randomBytes(3).toString('hex')}`,
-                source_system: 'slack',
-                label: `Slack #${msg.channel_id}`,
-                url: msg.permalink ?? null,
-                summary: item.summary,
-                external_id: `${msg.workspace_id}/${msg.channel_id}/${msg.message_ts}`,
-                added_at: nowUtcIso(),
-              },
-            ],
+            labels,
+            source_refs: sourceRefs,
             unread: true,
             actor_type: 'slack_collector',
             actor_name: 'Slack 归纳器',
             source: 'slack_collector',
             idempotency_key: `slack_card:${sourceIdentityKey}:${idx}`,
           });
+          touchedCard = card;
 
           if (!deduplicated) {
             cardsCreated++;
@@ -585,9 +722,69 @@ export class SlackService {
             });
           }
         }
+
+        // Step 6: Auto-dispatch PR Code Review when PR review or re-review request is detected
+        const cardPrUrl =
+          detectedPrUrl ??
+          touchedCard?.source_refs.find((s) => s.url && PR_URL_REGEX.test(s.url))?.url ??
+          null;
+        const cleanedForPrCheck = redaction.redacted_text.replace(/@[a-zA-Z0-9._\u4e00-\u9fa5-]+/g, '').trim();
+        const isClosingChatter = PR_CLOSING_NOISE_REGEX.test(cleanedForPrCheck);
+        const isExistingPrCardReReview =
+          Boolean(cardPrUrl) &&
+          !isClosingChatter &&
+          Boolean(touchedCard?.labels.includes('pr_review')) &&
+          PR_REVIEW_INTENT_REGEX.test(`${item.title} ${item.summary} ${cleanedForPrCheck}`);
+        const shouldDispatchPrReview =
+          !isClosingChatter &&
+          (isPrReview || isExistingPrCardReReview) &&
+          Boolean(cardPrUrl) &&
+          Boolean(touchedCard) &&
+          cfg.auto_pr_review !== false &&
+          (Boolean(input.customPrReviewer) || this.codexProvider?.getCapabilities().mode === 'live');
+
+        if (shouldDispatchPrReview && cardPrUrl && touchedCard) {
+          prReviewsTriggered++;
+          const runReview = async () => {
+            try {
+              const reviewOutcome = await this.dispatchAutomatedPrReview({
+                card: touchedCard!,
+                prUrl: cardPrUrl,
+                msg,
+                autoReplySlack: cfg.auto_reply_slack_on_pr_issues !== false,
+                customPrReviewer: input.customPrReviewer,
+                customSlackReplier: input.customSlackReplier,
+              });
+              if (reviewOutcome.repliedToSlack) {
+                slackRepliesSent++;
+              }
+            } catch (err) {
+              failed++;
+              try {
+                this.cardService.addComment(
+                  touchedCard!.id,
+                  `[自动 PR Review 执行失败] ${(err as Error).message}\nPR 链接：${cardPrUrl}`,
+                  {
+                    actor_type: 'agent',
+                    actor_name: 'PR Review Agent',
+                    source: 'slack_pr_review',
+                  }
+                );
+              } catch {
+                // ignore
+              }
+            }
+          };
+
+          if (input.asyncPrReview) {
+            void runReview();
+          } else {
+            await runReview();
+          }
+        }
       }
 
-      this.advanceCheckpoint(msg.workspace_id, msg.channel_id, msg.message_ts, scanRunId);
+      safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
     }
 
     const finishedAt = nowUtcIso();
@@ -624,7 +821,588 @@ export class SlackService {
       failed,
       queued_local_count: queuedLocalCount,
       created_card_ids: createdCardIds,
+      pr_reviews_triggered: prReviewsTriggered,
+      slack_replies_sent: slackRepliesSent,
     };
+  }
+
+  /**
+   * Trigger a live Slack MCP scan when Codex provider is connected, or record an empty scan when offline/test.
+   */
+  public async triggerLiveOrEmptyScan(input?: {
+    trigger_type?: 'scheduled' | 'manual';
+    board_id?: string;
+    project_id?: string | null;
+  }) {
+    if (this.scanInFlight) {
+      return {
+        scan_run_id: `scan-busy-${Date.now()}`,
+        fetched: 0,
+        prefilter_passed: 0,
+        deduped: 0,
+        model_judged: 0,
+        cards_created: 0,
+        cards_updated: 0,
+        skipped: 0,
+        failed: 0,
+        queued_local_count: 0,
+        created_card_ids: [],
+        pr_reviews_triggered: 0,
+        slack_replies_sent: 0,
+        note: '已有 Slack 扫描任务正在执行，本次跳过并发触发',
+      };
+    }
+
+    if (this.codexProvider && this.codexProvider.getCapabilities().mode !== 'live') {
+      try {
+        await this.codexProvider.ensureConnected(process.cwd());
+      } catch {
+        // stay in fallback mode if Codex CLI is unavailable
+      }
+    }
+
+    if (this.codexProvider?.getCapabilities().mode !== 'live') {
+      return this.ingestCollectorBatch({
+        trigger_type: input?.trigger_type ?? 'manual',
+        messages: [],
+        board_id: input?.board_id,
+        project_id: input?.project_id,
+      });
+    }
+
+    this.scanInFlight = true;
+    try {
+      const fetchedMessages = await this.fetchNewMessagesViaSlackMcp();
+      return await this.ingestCollectorBatch({
+        trigger_type: input?.trigger_type ?? 'manual',
+        messages: fetchedMessages,
+        board_id: input?.board_id,
+        project_id: input?.project_id,
+        asyncPrReview: true,
+      });
+    } catch (err) {
+      const scanRunId = `scan-err-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const ts = nowUtcIso();
+      this.wbDb.db
+        .prepare(
+          `INSERT INTO slack_scan_runs (scan_run_id, trigger_type, status, started_at, finished_at, failed_count, error_message)
+           VALUES (?, ?, 'failed', ?, ?, 1, ?)`
+        )
+        .run(scanRunId, input?.trigger_type ?? 'manual', ts, ts, (err as Error).message);
+      throw err;
+    } finally {
+      this.scanInFlight = false;
+    }
+  }
+
+  private resolveLiveCodexModel(profileKind: 'slack_model_profile' | 'codex_provider_profile'): {
+    modelId: string;
+    effort: string;
+  } {
+    const profile = this.boardService.getModelProfileByKind(profileKind);
+    const liveModels = this.codexProvider?.getCapabilities().models ?? [];
+    const configured = profile?.model?.trim() ?? '';
+    const isLegacyOllamaModel = configured.includes(':') || configured === 'qwen2.5:7b';
+    const isKnownLive = liveModels.length === 0 || liveModels.some((m) => m.id === configured);
+    const modelId =
+      configured && !isLegacyOllamaModel && isKnownLive
+        ? configured
+        : liveModels[0]?.id ?? 'o4-mini';
+    const effort = String(
+      profile?.reasoning_params?.reasoning_effort ?? (profileKind === 'slack_model_profile' ? 'low' : 'medium')
+    );
+    return { modelId, effort };
+  }
+
+  /**
+   * Use the page's configured Slack model + Slack MCP to pull new messages since last checkpoints.
+   */
+  public async fetchNewMessagesViaSlackMcp(): Promise<IncomingSlackMessage[]> {
+    if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
+      return [];
+    }
+
+    const cfg = this.getScanConfig();
+    const { modelId, effort } = this.resolveLiveCodexModel('slack_model_profile');
+
+    const checkpoints = this.wbDb.db
+      .prepare('SELECT workspace_id, channel_id, last_ts FROM slack_checkpoints ORDER BY updated_at DESC LIMIT 50')
+      .all() as Array<{ workspace_id: string; channel_id: string; last_ts: string }>;
+
+    const checkpointLines =
+      checkpoints.length > 0
+        ? checkpoints.map((c) => `- workspace=${c.workspace_id}, channel=${c.channel_id}, last_ts=${c.last_ts}`).join('\n')
+        : '（尚无历史游标，请拉取最近 2 小时内与当前用户相关的新消息）';
+
+    const isPlaceholderUser =
+      (!cfg.user_handle || cfg.user_handle.toLowerCase() === 'me') &&
+      (!cfg.user_display_name || cfg.user_display_name.toLowerCase() === 'me');
+    const userIdentityDesc = isPlaceholderUser
+      ? '当前已授权登录 Slack MCP 的账号本人（不要按字面去搜索 "@me"，请直接使用 Slack MCP 中当前登录用户身份检索与本人相关的 @提及、私聊 DM、群聊 MPIM 及参与线程）'
+      : `当前用户（handle: ${cfg.user_handle}, display_name: ${cfg.user_display_name}）`;
+
+    const prompt = [
+      buildSlackMcpInstructionBlock(),
+      `你的任务：通过 Slack MCP 增量读取与${userIdentityDesc}相关的新消息（包括 @提及、私聊 DM、群聊 MPIM、以及用户参与的线程回复）。`,
+      `历史增量游标（仅拉取时间戳大于对应 last_ts 的新消息）：\n${checkpointLines}`,
+      `请直接调用 Slack MCP 工具读取新消息，最后**仅输出严格 JSON 数组**（不要加 Markdown 解释文字），每个元素格式如下：`,
+      `[`,
+      `  {`,
+      `    "workspace_id": "W...",`,
+      `    "channel_id": "C... 或 D...",`,
+      `    "channel_type": "channel | dm | mpim",`,
+      `    "message_ts": "1700000000.000100",`,
+      `    "thread_ts": "可选，原线程根时间戳",`,
+      `    "sender_id": "U...",`,
+      `    "sender_name": "发送者姓名",`,
+      `    "is_bot": false,`,
+      `    "text": "消息正文（保留 PR 链接）",`,
+      `    "permalink": "https://...slack.com/archives/...",`,
+      `    "mentions_user": true,`,
+      `    "cc_only": false,`,
+      `    "replied_to_user": false`,
+      `  }`,
+      `]`,
+      `如果没有新增消息，输出 []。`,
+    ].join('\n\n');
+
+    const { threadId } = await this.codexProvider.startThread({
+      cwd: process.cwd(),
+      modelId,
+      permissionMode: 'local_analysis',
+      approvalMode: 'auto',
+    });
+
+    const { replyText } = await this.codexProvider.sendTurn({
+      threadId,
+      cwd: process.cwd(),
+      text: prompt,
+      modelId,
+      effort,
+      permissionMode: 'local_analysis',
+      approvalMode: 'auto',
+      timeoutMs: 90_000,
+      autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: false }),
+    });
+
+    const parsed = extractJsonFromModelReply<IncomingSlackMessage[]>(replyText);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (m) =>
+        m &&
+        typeof m === 'object' &&
+        typeof m.channel_id === 'string' &&
+        typeof m.message_ts === 'string' &&
+        typeof m.text === 'string'
+    );
+  }
+
+  /**
+   * Semantic triage & summarization via the page's configured Slack model profile (Codex App Server).
+   * Filters CC-only / noise, matches existing open cards across threads, and identifies PR review requests.
+   */
+  private async summarizeWithConfiguredModel(
+    redactedText: string,
+    msg: IncomingSlackMessage,
+    activeCards: Card[]
+  ): Promise<StructuredSlackSummaryItem[]> {
+    if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
+      return this.heuristicSummarize(redactedText, msg);
+    }
+
+    const { modelId, effort } = this.resolveLiveCodexModel('slack_model_profile');
+
+    const cardContext = activeCards
+      .slice(0, 40)
+      .map((c) => {
+        const urls = c.source_refs.map((s) => s.url).filter(Boolean).join(', ');
+        return `- id=${c.id} | status=${c.status} | title=${c.title}${urls ? ` | refs=${urls}` : ''}`;
+      })
+      .join('\n');
+
+    const prompt = [
+      `你是个人研发工作台的 Slack 语义分诊器。请判断下面这条 Slack 消息是否需要用户本人采取行动，并输出严格 JSON 数组。`,
+      `规则：`,
+      `1. 如果只是抄送（CC / FYI / 知会同步）、寒暄、无关群聊，或不需要用户本人跟进，返回 [{"keep": false, "item_type": "progress", "title": "", "summary": "", "next_step": "", "related_refs": [], "confidence": 0.9, "discard_reason": "cc_or_irrelevant"}]。`,
+      `2. 如果消息与下方「当前未完成看板卡片」中的某张卡片属于同一件事或同一个 PR（即使在不同频道或新线程），必须在 existing_card_id 填入该卡片 id，以便追加评论跟踪。`,
+      `3. 如果有人请用户帮忙 Review PR / MR（包含 GitHub pull 或 GitLab merge_requests 链接），item_type 设为 "pr_review"，并在 pr_url 填入完整 PR 链接。`,
+      `4. 如果一条消息包含多个独立待办，拆分为多个对象。`,
+      `当前未完成看板卡片：\n${cardContext || '（暂无）'}`,
+      `待分诊消息（已本地脱敏）：\n发送者：${msg.sender_name}\n频道：${msg.channel_id} (${msg.channel_type})\n内容：${redactedText}`,
+      `请**仅输出 JSON 数组**，元素字段：keep, item_type ("todo"|"decision"|"blocker"|"progress"|"reminder"|"pr_review"), title, summary, next_step, priority ("P0"|"P1"|"P2"|"P3"), related_refs (string[]), confidence (0-1), existing_card_id (string|null), pr_url (string|null), discard_reason (optional string)。`,
+    ].join('\n\n');
+
+    const { threadId } = await this.codexProvider.startThread({
+      cwd: process.cwd(),
+      modelId,
+      permissionMode: 'read_only',
+    });
+
+    const { replyText } = await this.codexProvider.sendTurn({
+      threadId,
+      cwd: process.cwd(),
+      text: prompt,
+      modelId,
+      effort,
+      permissionMode: 'read_only',
+      timeoutMs: 45_000,
+    });
+
+    const parsed = extractJsonFromModelReply<StructuredSlackSummaryItem[]>(replyText);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return this.heuristicSummarize(redactedText, msg);
+    }
+    return parsed.map((it) => ({
+      keep: Boolean(it.keep),
+      item_type: it.item_type ?? 'todo',
+      title: String(it.title ?? ''),
+      summary: String(it.summary ?? ''),
+      next_step: String(it.next_step ?? ''),
+      priority: it.priority,
+      related_refs: Array.isArray(it.related_refs) ? it.related_refs.map(String) : [],
+      confidence: typeof it.confidence === 'number' ? it.confidence : 0.85,
+      existing_card_id: it.existing_card_id ?? null,
+      pr_url: it.pr_url ?? extractPrUrl(redactedText),
+      discard_reason: it.discard_reason,
+    }));
+  }
+
+  /**
+   * Automated PR Code Review workflow:
+   * - Runs Codex review against the PR diff & matched local repo;
+   * - If changes_requested -> posts findings to card & replies in original Slack thread via Slack MCP;
+   * - If approve_ready -> moves card to pending_review ('待验收') with PR link so user can click to approve.
+   */
+  public async dispatchAutomatedPrReview(params: {
+    card: Card;
+    prUrl: string;
+    msg: IncomingSlackMessage;
+    autoReplySlack: boolean;
+    customPrReviewer?: (input: {
+      card: Card;
+      prUrl: string;
+      msg: IncomingSlackMessage;
+    }) => Promise<AutomatedPrReviewResult>;
+    customSlackReplier?: (input: {
+      channel_id: string;
+      thread_ts: string;
+      text: string;
+    }) => Promise<{ ok: boolean; error?: string }>;
+  }): Promise<{ result: AutomatedPrReviewResult; repliedToSlack: boolean }> {
+    const { card, prUrl, msg } = params;
+
+    // Move card to in_progress while Agent reviews (supports initial review from planned AND re-review from blocked/pending_review)
+    const latestBeforeReview = this.cardService.getCard(card.id) ?? card;
+    if (
+      latestBeforeReview.status === 'planned' ||
+      latestBeforeReview.status === 'blocked' ||
+      latestBeforeReview.status === 'pending_review'
+    ) {
+      try {
+        this.cardService.transitionStatus(card.id, 'in_progress', {
+          actor_type: 'agent',
+          actor_name: 'PR Review Agent',
+          source: 'slack_pr_review',
+          reason:
+            latestBeforeReview.status === 'blocked'
+              ? `收到作者修改反馈，自动开始 PR 复审：${prUrl}`
+              : `自动开始代码审核：${prUrl}`,
+        });
+      } catch {
+        // ignore if already transitioned
+      }
+    }
+
+    const matchedRepos = this.boardService.matchReposByText(`${card.title} ${prUrl} ${msg.text}`);
+    const reviewCwd = matchedRepos[0]?.path ?? process.cwd();
+    const { modelId: reviewModelId, effort: reviewEffort } = this.resolveLiveCodexModel('codex_provider_profile');
+
+    let reviewResult: AutomatedPrReviewResult;
+    let reviewThreadId: string | null = null;
+    if (params.customPrReviewer) {
+      reviewResult = await params.customPrReviewer({ card, prUrl, msg });
+    } else {
+      const codexRes = await this.runCodexPrReview(card, prUrl, msg, reviewCwd, reviewModelId, reviewEffort);
+      reviewResult = codexRes.result;
+      reviewThreadId = codexRes.threadId;
+    }
+
+    // Persist a real 'review' AgentSession attached to the card so the user can view findings & follow up in the same thread
+    if (this.sessionService) {
+      try {
+        const issuesSummary =
+          reviewResult.issues.length > 0
+            ? `\n\n问题清单：\n${reviewResult.issues.map((iss, i) => `${i + 1}. ${iss}`).join('\n')}`
+            : '';
+        this.sessionService.recordAutomatedReviewSession({
+          cardId: card.id,
+          cwd: reviewCwd,
+          modelId: reviewModelId,
+          effort: reviewEffort,
+          threadId: reviewThreadId,
+          promptSummary: `自动 PR Review：${prUrl}（来自 Slack ${msg.sender_name}）`,
+          reviewSummary: `[${reviewResult.verdict}] ${reviewResult.summary}${issuesSummary}\n\nPR 链接：${prUrl}`,
+          verdict: reviewResult.verdict,
+          prUrl,
+        });
+      } catch {
+        // non-fatal if session persistence fails
+      }
+    }
+
+    let repliedToSlack = false;
+    const threadTs = msg.thread_ts || msg.thread_root_ts || msg.message_ts;
+
+    if (reviewResult.verdict === 'changes_requested') {
+      const issuesBlock =
+        reviewResult.issues.length > 0
+          ? reviewResult.issues.map((iss, i) => `${i + 1}. ${iss}`).join('\n')
+          : reviewResult.summary;
+      const replyText =
+        reviewResult.slack_reply?.trim() ||
+        `已自动完成 PR 预审（${prUrl}），发现以下需要确认/修改的问题：\n${issuesBlock}`;
+
+      if (params.autoReplySlack && msg.channel_id && threadTs) {
+        const replyRes = params.customSlackReplier
+          ? await params.customSlackReplier({ channel_id: msg.channel_id, thread_ts: threadTs, text: replyText })
+          : await this.replyToSlackThreadViaMcp({ channel_id: msg.channel_id, thread_ts: threadTs, text: replyText });
+        repliedToSlack = replyRes.ok;
+      }
+
+      this.cardService.addComment(
+        card.id,
+        [
+          `[自动 PR Review · 发现问题] ${reviewResult.summary}`,
+          reviewResult.issues.length > 0 ? `问题清单：\n${issuesBlock}` : '',
+          `PR 链接：${prUrl}`,
+          repliedToSlack
+            ? `✅ 已通过 Slack MCP 自动回复至原线程（#${msg.channel_id}）。`
+            : `⚠️ 未自动回复 Slack（可手动查看或启用自动回复）。`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        {
+          actor_type: 'agent',
+          actor_name: 'PR Review Agent',
+          source: 'slack_pr_review',
+          related_object: { pr_url: prUrl, verdict: reviewResult.verdict, replied_to_slack: repliedToSlack },
+        }
+      );
+
+      try {
+        this.cardService.transitionStatus(card.id, 'blocked', {
+          actor_type: 'agent',
+          actor_name: 'PR Review Agent',
+          source: 'slack_pr_review',
+          reason: repliedToSlack ? 'PR 预审发现问题，已通过 Slack MCP 回复作者修改' : 'PR 预审发现问题，等待修改',
+        });
+      } catch {
+        // ignore transition errors
+      }
+    } else if (reviewResult.verdict === 'approve_ready') {
+      this.cardService.addComment(
+        card.id,
+        [
+          `[自动 PR Review · 审核通过，可 Approve] ${reviewResult.summary}`,
+          `👉 点击前往 PR 进行最终 Approve：${prUrl}`,
+        ].join('\n\n'),
+        {
+          actor_type: 'agent',
+          actor_name: 'PR Review Agent',
+          source: 'slack_pr_review',
+          related_object: { pr_url: prUrl, verdict: reviewResult.verdict },
+        }
+      );
+
+      try {
+        this.cardService.transitionStatus(card.id, 'pending_review', {
+          actor_type: 'agent',
+          actor_name: 'PR Review Agent',
+          source: 'slack_pr_review',
+          reason: `Agent 预审通过，等待你最终 Approve：${prUrl}`,
+          completion_evidence: { pr_url: prUrl, verdict: 'approve_ready' },
+        });
+      } catch {
+        // ignore transition errors
+      }
+      this.cardService.updateCard(card.id, { unread: true, actor_type: 'agent', actor_name: 'PR Review Agent' });
+      this.notifyPrReadyToApprove(card.title, prUrl);
+    } else {
+      this.cardService.addComment(
+        card.id,
+        `[自动 PR Review · 需人工介入] ${reviewResult.summary}\n\nPR 链接：${prUrl}`,
+        {
+          actor_type: 'agent',
+          actor_name: 'PR Review Agent',
+          source: 'slack_pr_review',
+          related_object: { pr_url: prUrl, verdict: reviewResult.verdict },
+        }
+      );
+      try {
+        this.cardService.transitionStatus(card.id, 'blocked', {
+          actor_type: 'agent',
+          actor_name: 'PR Review Agent',
+          source: 'slack_pr_review',
+          reason: `自动 PR Review 需要人工介入：${reviewResult.summary}`,
+        });
+      } catch {
+        // ignore
+      }
+      this.cardService.updateCard(card.id, { unread: true, actor_type: 'agent', actor_name: 'PR Review Agent' });
+    }
+
+    return { result: reviewResult, repliedToSlack };
+  }
+
+  private async runCodexPrReview(
+    card: Card,
+    prUrl: string,
+    msg: IncomingSlackMessage,
+    cwd: string,
+    modelId: string,
+    effort: string
+  ): Promise<{ result: AutomatedPrReviewResult; threadId: string | null }> {
+    if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
+      return {
+        threadId: null,
+        result: {
+          verdict: 'needs_human',
+          summary: 'Codex App Server 当前未连接，无法自动拉取并审核 PR。',
+          issues: [],
+          slack_reply: '',
+        },
+      };
+    }
+
+    const matchedRepos = this.boardService.matchReposByText(`${card.title} ${prUrl} ${msg.text}`);
+
+    const prompt = [
+      buildSlackMcpInstructionBlock(),
+      `你是自动 PR Code Review Agent。请只读审核以下 PR（禁止修改代码、禁止自动 approve/merge）：`,
+      `- PR 链接：${prUrl}`,
+      `- Slack 请求者：${msg.sender_name}`,
+      `- 匹配本地仓库：${matchedRepos.map((r) => `${r.name} (${r.path})`).join(', ') || cwd}`,
+      `请先使用本地 CLI（如 \`gh pr view\` / \`gh pr diff\` 或 \`glab mr view\` / \`glab mr diff\`）读取 PR 描述、变更 diff 和上下文代码，仔细检查：逻辑 Bug、边界条件、安全隐患、并发/幂等性、破坏性变更。`,
+      `审核完成后，**仅输出严格 JSON 对象**：`,
+      `{`,
+      `  "verdict": "approve_ready" | "changes_requested" | "needs_human",`,
+      `  "summary": "简明扼要的审核结论（1-3句话）",`,
+      `  "issues": ["仅在 changes_requested 时列出具体文件、行号/符号与修改建议"],`,
+      `  "slack_reply": "仅在 changes_requested 时填写直接发给 PR 作者的礼貌、具体的中文回复文案"`,
+      `}`,
+      `注意：不要在本步骤直接调用 Slack 发送消息（由工作台统一通过 Slack MCP 发送并留痕）。`,
+    ].join('\n\n');
+
+    const { threadId } = await this.codexProvider.startThread({
+      cwd,
+      modelId,
+      permissionMode: 'local_analysis',
+      approvalMode: 'auto',
+    });
+
+    const { replyText } = await this.codexProvider.sendTurn({
+      threadId,
+      cwd,
+      text: prompt,
+      modelId,
+      effort,
+      permissionMode: 'local_analysis',
+      approvalMode: 'auto',
+      timeoutMs: 180_000,
+      autoApproveServerRequests: (req) => isSafeReadOnlyReviewApproval(req),
+    });
+
+    const parsed = extractJsonFromModelReply<Partial<AutomatedPrReviewResult>>(replyText);
+    if (!parsed || !parsed.verdict) {
+      return {
+        threadId,
+        result: {
+          verdict: 'needs_human',
+          summary: replyText.slice(0, 400) || '未能解析出结构化 PR Review 结论',
+          issues: [],
+          slack_reply: '',
+        },
+      };
+    }
+
+    return {
+      threadId,
+      result: {
+        verdict:
+          parsed.verdict === 'approve_ready' || parsed.verdict === 'changes_requested'
+            ? parsed.verdict
+            : 'needs_human',
+        summary: String(parsed.summary ?? ''),
+        issues: Array.isArray(parsed.issues) ? parsed.issues.map(String) : [],
+        slack_reply: String(parsed.slack_reply ?? ''),
+      },
+    };
+  }
+
+  /**
+   * Reply to a Slack thread using the already-authenticated Slack MCP inside Codex App Server.
+   */
+  public async replyToSlackThreadViaMcp(params: {
+    channel_id: string;
+    thread_ts: string;
+    text: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
+      return { ok: false, error: 'Codex App Server 未连接，无法通过 Slack MCP 回复' };
+    }
+
+    const { modelId, effort } = this.resolveLiveCodexModel('slack_model_profile');
+
+    const prompt = [
+      buildSlackMcpInstructionBlock(),
+      `请立即调用 Slack MCP 发送线程回复：`,
+      `- channel_id: ${params.channel_id}`,
+      `- thread_ts: ${params.thread_ts}`,
+      `- 回复正文：\n${params.text}`,
+      `发送完成后，仅返回 JSON：{"ok": true}；如果发送失败，返回 {"ok": false, "error": "失败原因"}。`,
+    ].join('\n\n');
+
+    try {
+      const { threadId } = await this.codexProvider.startThread({
+        cwd: process.cwd(),
+        modelId,
+        permissionMode: 'local_analysis',
+        approvalMode: 'ask',
+      });
+
+      const { replyText } = await this.codexProvider.sendTurn({
+        threadId,
+        cwd: process.cwd(),
+        text: prompt,
+        modelId,
+        effort,
+        permissionMode: 'local_analysis',
+        approvalMode: 'ask',
+        timeoutMs: 60_000,
+        autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: true }),
+      });
+
+      const parsed = extractJsonFromModelReply<{ ok?: boolean; error?: string }>(replyText);
+      if (parsed && parsed.ok === true) {
+        return { ok: true };
+      }
+      return { ok: false, error: parsed?.error ?? '未能确认 Slack MCP 回复结果' };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
+  private notifyPrReadyToApprove(title: string, prUrl: string): void {
+    if (process.platform !== 'darwin' || process.env.VITEST || process.env.NODE_ENV === 'test') return;
+    const safeTitle = title.replace(/[\r\n"\\]+/g, ' ').slice(0, 80);
+    const safeUrl = prUrl.replace(/[\r\n"\\]+/g, ' ').slice(0, 120);
+    execFile(
+      'osascript',
+      ['-e', `display notification "${safeUrl}" with title "PR 预审通过，可 Approve" subtitle "${safeTitle}"`],
+      () => {
+        // best-effort desktop notification
+      }
+    );
   }
 
   /**
@@ -659,22 +1437,30 @@ export class SlackService {
     return segments.map((seg) => {
       const firstLine = seg.split('\n')[0].trim();
       const title = firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine;
-      const itemType: StructuredSlackSummaryItem['item_type'] = /(阻塞|卡住|blocked|报错|故障)/i.test(seg)
-        ? 'blocker'
-        : /(确认|决定|方案|评审)/i.test(seg)
-          ? 'decision'
-          : /(提醒|注意|截止)/i.test(seg)
-            ? 'reminder'
-            : 'todo';
+      const prUrl = extractPrUrl(seg);
+      const itemType: StructuredSlackSummaryItem['item_type'] =
+        prUrl && PR_REVIEW_INTENT_REGEX.test(seg)
+          ? 'pr_review'
+          : /(阻塞|卡住|blocked|报错|故障)/i.test(seg)
+            ? 'blocker'
+            : /(确认|决定|方案|评审)/i.test(seg)
+              ? 'decision'
+              : /(提醒|注意|截止)/i.test(seg)
+                ? 'reminder'
+                : 'todo';
 
       return {
         keep: true,
         item_type: itemType,
         title,
         summary: seg.slice(0, 240),
-        next_step: `确认并处理来自 ${msg.sender_name} 的事项`,
+        next_step:
+          itemType === 'pr_review'
+            ? `自动执行 PR Code Review（${prUrl}）`
+            : `确认并处理来自 ${msg.sender_name} 的事项`,
         priority: inferPriorityFromContent(seg, itemType),
         related_refs: refs,
+        pr_url: prUrl,
         confidence: 0.85,
       };
     });
@@ -682,24 +1468,26 @@ export class SlackService {
 
   public startScheduler(): void {
     if (this.schedulerTimer) return;
-    // Check every 60 seconds whether we're inside the configured Asia/Shanghai window & interval
+    // Check every 30 seconds using configured timezone minutes + minute-key dedup
     this.schedulerTimer = setInterval(() => {
-      const cfg = this.getScanConfig();
-      if (!cfg.enabled) return;
-      const now = new Date();
-      if (!isWithinScheduleWindow(now, cfg.window_start, cfg.window_end, cfg.timezone)) return;
-      if (now.getMinutes() % Math.max(1, cfg.interval_minutes) !== 0) return;
+      try {
+        const cfg = this.getScanConfig();
+        if (!cfg.enabled) return;
+        const now = new Date();
+        if (!isWithinScheduleWindow(now, cfg.window_start, cfg.window_end, cfg.timezone)) return;
+        const { hour, minute, dateKey } = getMinutesInTimeZone(now, cfg.timezone);
+        const totalMinutes = hour * 60 + minute;
+        if (totalMinutes % Math.max(1, cfg.interval_minutes) !== 0) return;
+        if (this.lastScheduledMinuteKey === dateKey) return;
+        this.lastScheduledMinuteKey = dateKey;
 
-      // Record scheduled heartbeat run (external read-only Slack plugin pushes or pulls via API/CLI)
-      const runId = `scan-sched-${Date.now()}`;
-      const ts = nowUtcIso();
-      this.wbDb.db
-        .prepare(
-          `INSERT INTO slack_scan_runs (scan_run_id, trigger_type, status, started_at, finished_at)
-           VALUES (?, 'scheduled', 'succeeded', ?, ?)`
-        )
-        .run(runId, ts, ts);
-    }, 60_000);
+        void this.triggerLiveOrEmptyScan({ trigger_type: 'scheduled' }).catch(() => {
+          // scheduler errors are recorded inside slack_scan_runs / never crash process
+        });
+      } catch {
+        // never allow scheduler timer to throw uncaught exceptions
+      }
+    }, 30_000);
     this.schedulerTimer.unref();
   }
 
@@ -723,6 +1511,7 @@ export class SlackService {
 
     return {
       config: this.getScanConfig(),
+      mcp: discoverSlackMcpInfo(),
       last_success_at: recentRuns.find((r) => r.status === 'succeeded')?.finished_at ?? null,
       last_failure_at: recentRuns.find((r) => r.status !== 'succeeded')?.finished_at ?? null,
       queued_local_count: queuedLocal?.c ?? 0,
@@ -761,12 +1550,24 @@ export class SlackService {
     const profile = this.boardService.getModelProfileByKind('slack_model_profile');
     this.wbDb.db
       .prepare(
-        `INSERT OR IGNORE INTO source_messages (
+        `INSERT INTO source_messages (
           id, provider, workspace_id, channel_id, dm_id, message_ts, thread_ts, thread_root_ts,
           revision, edited_at, permalink, summary, relevance_decision, relevance_rule, skip_reason,
           model_name, model_version, processed, card_id, dedupe_key, scan_run_id, processing_status,
           created_at, updated_at
-        ) VALUES (?, 'slack', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, 'slack', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, workspace_id, channel_id, message_ts, revision) DO UPDATE SET
+          summary = excluded.summary,
+          relevance_decision = excluded.relevance_decision,
+          relevance_rule = excluded.relevance_rule,
+          skip_reason = excluded.skip_reason,
+          model_name = excluded.model_name,
+          model_version = excluded.model_version,
+          processed = excluded.processed,
+          card_id = COALESCE(excluded.card_id, source_messages.card_id),
+          scan_run_id = excluded.scan_run_id,
+          processing_status = excluded.processing_status,
+          updated_at = excluded.updated_at`
       )
       .run(
         `smsg-${crypto.randomUUID()}`,
@@ -827,4 +1628,94 @@ export class SlackService {
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractJsonFromModelReply<T>(text: string): T | null {
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    // Balanced bracket scan so trailing prose containing other brackets won't break extraction
+    const startIdx = candidate.search(/[\[{]/);
+    if (startIdx < 0) return null;
+    const openChar = candidate[startIdx];
+    const closeChar = openChar === '[' ? ']' : '}';
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = startIdx; i < candidate.length; i++) {
+      const ch = candidate[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === openChar) {
+        depth++;
+      } else if (ch === closeChar) {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(candidate.slice(startIdx, i + 1)) as T;
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+}
+
+const SLACK_WRITE_TOOL_REGEX = /(post|send|reply|update|delete|create|invite|kick|archive|reaction|pin|set_)/i;
+const SHELL_CHAINING_REGEX = /(&&|\|\||;|\||\$\(|`|>|<|\n|\r)/;
+const SAFE_PR_CLI_REGEX =
+  /^(?:gh\s+pr\s+(?:view|diff|checks|status|list)\b|glab\s+mr\s+(?:view|diff|list)\b|git\s+(?:diff|log|show|status|rev-parse|branch\s+--show-current)\b)/i;
+
+export function isSafeSlackMcpApproval(
+  req: { method: string; params: Record<string, unknown> },
+  options: { allowWrite: boolean }
+): boolean {
+  const method = (req.method ?? '').toLowerCase();
+  // Never auto-approve shell commands or local file changes inside Slack MCP turns
+  if (method.includes('commandexecution') || method.includes('filechange') || method.includes('exec')) {
+    return false;
+  }
+  const params = req.params ?? {};
+  const server = String(params.server ?? params.serverName ?? '').toLowerCase();
+  const tool = String(params.tool ?? params.toolName ?? params.name ?? '').toLowerCase();
+  const isSlackMcp =
+    (method.includes('mcp') || Boolean(server)) &&
+    (server.includes('slack') || tool.includes('slack'));
+  if (!isSlackMcp) return false;
+  if (!options.allowWrite && SLACK_WRITE_TOOL_REGEX.test(tool)) {
+    return false;
+  }
+  return true;
+}
+
+export function isSafeReadOnlyReviewApproval(req: { method: string; params: Record<string, unknown> }): boolean {
+  const method = (req.method ?? '').toLowerCase();
+  if (method.includes('filechange')) return false;
+  if (isSafeSlackMcpApproval(req, { allowWrite: false })) return true;
+
+  if (method.includes('commandexecution') || method.includes('exec')) {
+    const params = req.params ?? {};
+    const cmdRaw = Array.isArray(params.command)
+      ? params.command.map(String).join(' ')
+      : String(params.command ?? params.cmd ?? '');
+    const cmd = cmdRaw.trim();
+    if (!cmd || SHELL_CHAINING_REGEX.test(cmd)) return false;
+    return SAFE_PR_CLI_REGEX.test(cmd);
+  }
+  return false;
 }

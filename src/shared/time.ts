@@ -48,14 +48,24 @@ export function formatDisplayTime(
   return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
 }
 
+export function isValidTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function isWithinScheduleWindow(
   date: Date,
   windowStart: string,
   windowEnd: string,
   timeZone = DEFAULT_TIMEZONE
 ): boolean {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
   const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
+    timeZone: safeTz,
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
@@ -74,4 +84,26 @@ export function isWithinScheduleWindow(
     return currentMinutes >= startMinutes && currentMinutes <= endMinutes;
   }
   return currentMinutes >= startMinutes || currentMinutes <= endMinutes;
+}
+
+export function getMinutesInTimeZone(date: Date, timeZone = DEFAULT_TIMEZONE): { hour: number; minute: number; dateKey: string } {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: safeTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '0';
+  const rawHour = Number(get('hour'));
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number(get('minute'));
+  return {
+    hour,
+    minute,
+    dateKey: `${get('year')}-${get('month')}-${get('day')} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+  };
 }

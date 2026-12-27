@@ -19,6 +19,7 @@ import { BoardService } from './board-service.js';
 import { CardService } from './card-service.js';
 import { CodexAppServerProvider } from './codex-provider.js';
 import { WorktreeService } from './worktree-service.js';
+import { buildSlackMcpInstructionBlock } from './slack-mcp-discovery.js';
 import { assertPathInsideAllowedRoots } from '../config.js';
 
 /**
@@ -714,7 +715,26 @@ export class SessionService extends EventEmitter {
               model_id: modelId,
               session_kind: session.session_kind,
             });
-            this.updateSessionStatus(sessionId, 'idle');
+            if (session.session_kind !== 'work' && finalText.trim()) {
+              try {
+                this.cardService.addComment(
+                  session.card_id,
+                  `[${session.session_kind} 会话结论]\n${finalText.slice(0, 1200)}`,
+                  {
+                    actor_type: 'agent',
+                    actor_name: `Agent (${session.session_kind})`,
+                    source: 'agent_session',
+                    related_object: { session_id: sessionId, session_kind: session.session_kind },
+                  }
+                );
+              } catch {
+                // ignore if card deleted
+              }
+            }
+            const currentSess = this.getSession(sessionId);
+            if (currentSess && currentSess.status !== 'closed' && currentSess.status !== 'paused') {
+              this.updateSessionStatus(sessionId, 'idle');
+            }
             this.wbDb.db
               .prepare('UPDATE agent_sessions SET unread_count = unread_count + 1 WHERE id = ?')
               .run(sessionId);
@@ -903,6 +923,17 @@ export class SessionService extends EventEmitter {
     const session = this.getSession(sessionId);
     if (!session) throw new Error(`会话不存在：${sessionId}`);
     const now = nowUtcIso();
+
+    if (action === 'pause' || action === 'cancel' || action === 'close') {
+      const live = this.liveStreams.get(sessionId);
+      if (live?.pending_approval) {
+        this.codexProvider.respondToServerRequest(live.pending_approval.request_id, { decision: 'decline' });
+      }
+      this.liveStreams.delete(sessionId);
+      if (session.provider_thread_id) {
+        void this.codexProvider.interruptTurn(session.provider_thread_id, live?.turn_id);
+      }
+    }
 
     if (action === 'pause') {
       this.updateSessionStatus(sessionId, 'paused');
@@ -1140,6 +1171,7 @@ export class SessionService extends EventEmitter {
       worktreePolicy.require_worktree_on_edit
         ? `[Worktree 约束] 只读排查或分析时可直接读取关联仓库；一旦需要修改任何仓库代码，必须先为该仓库创建独立 Git Worktree 分支（task/${card.id.toLowerCase()}），禁止直接在主仓库工作目录改代码。`
         : '',
+      buildSlackMcpInstructionBlock(),
     ].filter(Boolean);
 
     return parts.join('\n\n');
@@ -1188,6 +1220,7 @@ export class SessionService extends EventEmitter {
       selectedBlock,
       repoHintLines ? `\n---\n本地仓库关键字索引：\n${repoHintLines}` : '',
       worktreeRuleBlock,
+      `\n---\n${buildSlackMcpInstructionBlock()}`,
     ].join('');
 
     this.wbDb.db
@@ -1217,16 +1250,96 @@ export class SessionService extends EventEmitter {
     return this.getSnapshot(id)!;
   }
 
+  /**
+   * Persist an automated PR review as a real 'review' AgentSession bound to the card,
+   * so users can view the findings in the sidebar/card drawer and continue asking follow-up questions
+   * in the exact same Codex thread.
+   */
+  public recordAutomatedReviewSession(params: {
+    cardId: string;
+    cwd: string;
+    modelId: string;
+    effort: string;
+    threadId: string | null;
+    promptSummary: string;
+    reviewSummary: string;
+    verdict: string;
+    prUrl: string;
+  }): AgentSession {
+    const card = this.cardService.getCard(params.cardId);
+    if (!card) throw new Error(`卡片不存在：${params.cardId}`);
+
+    const sessionId = `sess-rev-${crypto.randomBytes(4).toString('hex')}`;
+    const now = nowUtcIso();
+    const codexProfile = this.boardService.getModelProfileByKind('codex_provider_profile');
+    const snapshot = this.createSnapshot(card, {
+      cwd: params.cwd,
+      permission_mode: 'local_analysis',
+      confirmedScope: `自动 PR Review：${params.prUrl}`,
+      repoPath: params.cwd,
+    });
+
+    this.wbDb.db
+      .prepare(
+        `INSERT INTO agent_sessions (
+          id, card_id, session_kind, agent_type, cwd, status,
+          provider_session_id, provider_thread_id, provider_version,
+          model_profile_id, model_id, reasoning_effort, task_context_snapshot_id,
+          context_snapshot_sequence, permission_mode, unread_count,
+          last_message_at, last_seen_at, created_at
+        ) VALUES (?, ?, 'review', 'codex', ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 'local_analysis', 1, ?, ?, ?)`
+      )
+      .run(
+        sessionId,
+        card.id,
+        params.cwd,
+        params.threadId,
+        params.threadId,
+        this.codexProvider.getCapabilities().providerVersion,
+        codexProfile?.id ?? null,
+        params.modelId,
+        params.effort,
+        snapshot.id,
+        card.last_event_sequence,
+        now,
+        now,
+        now
+      );
+
+    this.appendSessionEvent(sessionId, 'user_message', {
+      text: params.promptSummary,
+      pr_url: params.prUrl,
+      automated: true,
+    });
+    this.appendSessionEvent(sessionId, 'agent_message', {
+      text: params.reviewSummary,
+      verdict: params.verdict,
+      pr_url: params.prUrl,
+      model_id: params.modelId,
+      session_kind: 'review',
+    });
+
+    const nextRefs = Array.from(new Set([...card.session_refs, sessionId]));
+    this.wbDb.db
+      .prepare('UPDATE cards SET session_refs_json = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(nextRefs), now, card.id);
+
+    const created = this.getSession(sessionId)!;
+    this.emit('session_updated', created);
+    return created;
+  }
+
   private appendSessionEvent(
     sessionId: string,
     eventType: SessionEvent['event_type'],
     payload: Record<string, unknown>
   ): SessionEvent {
-    const session = this.getSession(sessionId)!;
-    const seq = session.last_event_sequence + 1;
     const id = `sevt-${crypto.randomUUID()}`;
     const now = nowUtcIso();
+    let seq = 1;
     this.wbDb.transaction(() => {
+      const session = this.getSession(sessionId)!;
+      seq = session.last_event_sequence + 1;
       this.wbDb.db
         .prepare(
           `INSERT INTO session_events (id, session_id, sequence, event_type, payload_json, created_at)

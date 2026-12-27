@@ -69,6 +69,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   svc.sessionService.on('session_event', (evt) => broadcast('session_event', evt));
   svc.sessionService.on('session_updated', (sess) => broadcast('session_updated', sess));
   svc.sessionService.on('session_stream', (chunk) => broadcast('session_stream', chunk));
+  svc.cardService.on('card_updated', (card) => broadcast('card_updated', card));
 
   router.get('/events/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -638,7 +639,12 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.patch('/slack/config', (req, res) => {
     try {
-      const config = svc.slackService.updateScanConfig(req.body);
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'Slack 配置参数必须为对象' });
+        return;
+      }
+      const config = svc.slackService.updateScanConfig(body);
       res.json({ config });
     } catch (err) {
       handleError(res, err);
@@ -651,7 +657,12 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/slack/rules', (req, res) => {
     try {
-      const rule = svc.slackService.upsertRemoteRule(req.body);
+      const body = req.body ?? {};
+      if (!body.scope_type || !body.scope_id || !body.scope_label) {
+        res.status(400).json({ error: '缺少必需字段：scope_type、scope_id、scope_label' });
+        return;
+      }
+      const rule = svc.slackService.upsertRemoteRule(body);
       res.status(201).json({ rule });
     } catch (err) {
       handleError(res, err);
@@ -660,11 +671,27 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/slack/scan', async (req, res) => {
     try {
+      const messages = req.body?.messages;
+      if (messages !== undefined && !Array.isArray(messages)) {
+        res.status(400).json({ error: 'messages 必须为数组' });
+        return;
+      }
+      // If caller triggers scan with no explicit messages (e.g. "立即扫描 Slack" button),
+      // run autonomous Slack MCP scan when Codex live provider is available.
+      if (!messages || messages.length === 0) {
+        const result = await svc.slackService.triggerLiveOrEmptyScan({
+          trigger_type: req.body?.trigger_type ?? 'manual',
+          board_id: req.body?.board_id,
+          project_id: req.body?.project_id,
+        });
+        res.json(result);
+        return;
+      }
       const result = await svc.slackService.ingestCollectorBatch({
-        trigger_type: req.body.trigger_type ?? 'manual',
-        messages: req.body.messages ?? [],
-        board_id: req.body.board_id,
-        project_id: req.body.project_id,
+        trigger_type: req.body?.trigger_type ?? 'manual',
+        messages,
+        board_id: req.body?.board_id,
+        project_id: req.body?.project_id,
       });
       res.json(result);
     } catch (err) {

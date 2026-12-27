@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { WorkbenchDatabase } from '../db/database.js';
 import type {
   ActorType,
@@ -47,11 +48,13 @@ export interface CardQueryOptions {
   createdBefore?: string;
 }
 
-export class CardService {
+export class CardService extends EventEmitter {
   constructor(
     private readonly wbDb: WorkbenchDatabase,
     private readonly boardService: BoardService
-  ) {}
+  ) {
+    super();
+  }
 
   public createCard(input: {
     title: string;
@@ -179,7 +182,9 @@ export class CardService {
     });
 
     if (deduplicatedCard) return deduplicatedCard;
-    return { card: this.getCard(id)!, event: createdEvent, deduplicated: false };
+    const createdCard = this.getCard(id)!;
+    this.emit('card_updated', createdCard);
+    return { card: createdCard, event: createdEvent, deduplicated: false };
   }
 
   public getCard(id: string, includeDeleted = false): Card | null {
@@ -553,7 +558,7 @@ export class CardService {
     const canceledAt = targetStatus === 'canceled' ? now : existing.canceled_at;
     const cancelReason = targetStatus === 'canceled' ? (options.reason ?? null) : existing.cancel_reason;
     const processedAt = existing.processed_at;
-    const unread = false;
+    const unread = actorType === 'user' ? false : targetStatus === 'pending_review' || targetStatus === 'blocked' ? true : existing.unread;
 
     let eventType: CardEventType = 'status_changed';
     if (targetStatus === 'blocked') eventType = 'blocked';
@@ -637,7 +642,9 @@ export class CardService {
       }
     });
 
-    return { card: this.getCard(cardId)!, event: createdEvent, deduplicated: false };
+    const transitioned = this.getCard(cardId)!;
+    this.emit('card_updated', transitioned);
+    return { card: transitioned, event: createdEvent, deduplicated: false };
   }
 
   /**
@@ -668,11 +675,13 @@ export class CardService {
     }
 
     const now = nowUtcIso();
-    const nextSeq = existing.last_event_sequence + 1;
-    const nextVersion = existing.version + 1;
-
     let evt!: CardEvent;
     this.wbDb.transaction(() => {
+      const latest = this.getCard(cardId);
+      if (!latest) throw new Error(`卡片不存在：${cardId}`);
+      const nextSeq = latest.last_event_sequence + 1;
+      const nextVersion = latest.version + 1;
+
       this.wbDb.db
         .prepare(
           `UPDATE cards SET comment_count = comment_count + 1, last_event_sequence = ?, version = ?, updated_at = ?
@@ -693,13 +702,15 @@ export class CardService {
         related_object: options?.related_object ?? null,
         idempotency_key: options?.idempotency_key ?? null,
         correlation_id: null,
-        card_version_before: existing.version,
+        card_version_before: latest.version,
         card_version_after: nextVersion,
         created_at: now,
       });
     });
 
-    return { card: this.getCard(cardId)!, event: evt };
+    const updatedCard = this.getCard(cardId)!;
+    this.emit('card_updated', updatedCard);
+    return { card: updatedCard, event: evt };
   }
 
   public addSourceRef(
@@ -716,11 +727,14 @@ export class CardService {
       id: `src-${crypto.randomBytes(4).toString('hex')}`,
       added_at: now,
     };
-    const nextSources = [...existing.source_refs, ref];
-    const nextSeq = existing.last_event_sequence + 1;
-    const nextVersion = existing.version + 1;
 
     this.wbDb.transaction(() => {
+      const latest = this.getCard(cardId);
+      if (!latest) throw new Error(`卡片不存在：${cardId}`);
+      const nextSources = [...latest.source_refs, ref];
+      const nextSeq = latest.last_event_sequence + 1;
+      const nextVersion = latest.version + 1;
+
       this.wbDb.db
         .prepare(
           `UPDATE cards SET source_refs_json = ?, last_event_sequence = ?, version = ?, updated_at = ? WHERE id = ?`
@@ -740,13 +754,15 @@ export class CardService {
         related_object: null,
         idempotency_key: null,
         correlation_id: null,
-        card_version_before: existing.version,
+        card_version_before: latest.version,
         card_version_after: nextVersion,
         created_at: now,
       });
     });
 
-    return this.getCard(cardId)!;
+    const updatedCard = this.getCard(cardId)!;
+    this.emit('card_updated', updatedCard);
+    return updatedCard;
   }
 
   public archiveCard(cardId: string, archive: boolean): Card {
@@ -782,7 +798,9 @@ export class CardService {
       });
     });
 
-    return this.getCard(cardId)!;
+    const archivedCard = this.getCard(cardId)!;
+    this.emit('card_updated', archivedCard);
+    return archivedCard;
   }
 
   public softDeleteCard(cardId: string, reason: string, actor = '我'): void {

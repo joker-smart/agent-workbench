@@ -320,6 +320,8 @@ export interface SlackScanConfig {
   user_handle: string;
   user_display_name: string;
   custom_sensitive_patterns: string[];
+  auto_pr_review?: boolean;
+  auto_reply_slack_on_pr_issues?: boolean;
 }
 
 export interface Attachment {
