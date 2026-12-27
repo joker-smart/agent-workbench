@@ -128,6 +128,13 @@ export function validateStatusTransition(
           }
           return { allowed: true, requiresConfirmation: false };
         }
+        if (options.actorType !== 'user') {
+          return {
+            allowed: false,
+            requiresConfirmation: true,
+            reason: '仅用户本人（或经授权且具备完成证据的 Agent）可将待验收卡片标记为已完成',
+          };
+        }
         return { allowed: true, requiresConfirmation: true };
       }
       if (to === 'in_progress') {
@@ -174,7 +181,7 @@ export function parseNaturalLanguageStatusIntent(
     };
   }
 
-  if (/(不要完成|先别关闭|别关闭|先不要完成|暂不完成|不要关|还没完成|不算完成)/i.test(text)) {
+  if (/(不要完成|不要标记完成|别标记完成|先别关闭|别关闭|先不要完成|先不完成|暂不完成|不要关|不要通过验收|别通过验收|先别验收|还没完成|还没好|不算完成)/i.test(text)) {
     return {
       raw_text: rawText,
       intent: 'negated_complete',

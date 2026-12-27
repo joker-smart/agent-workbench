@@ -218,6 +218,11 @@ export class CodexAppServerProvider extends EventEmitter {
   }
 
   private readonly activeTurnCleanupByThread = new Map<string, () => void>();
+  private readonly directTurnThreads = new Set<string>();
+
+  public isThreadClaimedByDirectTurn(threadId: string): boolean {
+    return Boolean(threadId) && this.directTurnThreads.has(threadId);
+  }
 
   public async interruptTurn(threadId: string, turnId?: string): Promise<void> {
     if (this.capabilities.mode !== 'live' || !this.proc) return;
@@ -516,6 +521,7 @@ export class CodexAppServerProvider extends EventEmitter {
         turnOutcome = 'exited';
         doneResolve();
       };
+      this.directTurnThreads.add(activeThreadId);
       this.on('notification', onNotif);
       this.on('server_request', onServerRequest);
       this.once('exit', onTurnExit);
@@ -554,6 +560,7 @@ export class CodexAppServerProvider extends EventEmitter {
         };
       } finally {
         if (turnTimer) clearTimeout(turnTimer);
+        this.directTurnThreads.delete(activeThreadId);
         this.off('notification', onNotif);
         this.off('server_request', onServerRequest);
         this.off('exit', onTurnExit);
@@ -776,6 +783,8 @@ export function permissionModeToApprovalPolicy(mode: PermissionMode): string {
       return 'on-request';
     case 'external_write':
       return 'untrusted';
+    default:
+      return 'untrusted';
   }
 }
 
@@ -788,6 +797,8 @@ export function permissionModeToSandboxPolicy(mode: PermissionMode): string {
       return 'workspace-write';
     case 'external_write':
       return 'workspace-write';
+    default:
+      return 'read-only';
   }
 }
 

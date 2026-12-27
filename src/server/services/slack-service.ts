@@ -110,7 +110,7 @@ const VAGUE_TITLE_REGEX = /^(跟进进展|进展同步|Slack消息|频道消息|
  */
 export class SlackService {
   private schedulerTimer: NodeJS.Timeout | null = null;
-  private lastScheduledMinuteKey: string | null = null;
+  private lastScheduledAtMs = 0;
   private scanInFlight = false;
 
   constructor(
@@ -153,6 +153,13 @@ export class SlackService {
       }
       patch = { ...patch, interval_minutes: Math.floor(n) };
     }
+    if (
+      patch.custom_sensitive_patterns !== undefined &&
+      (!Array.isArray(patch.custom_sensitive_patterns) ||
+        !patch.custom_sensitive_patterns.every((p) => typeof p === 'string'))
+    ) {
+      throw new Error('custom_sensitive_patterns 必须为字符串数组');
+    }
     const next = { ...this.getScanConfig(), ...patch };
     this.wbDb.db
       .prepare('INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)')
@@ -183,6 +190,9 @@ export class SlackService {
     allow_remote_api: boolean;
     reason?: string;
   }): SlackRemoteRule {
+    if (typeof input.allow_remote_api !== 'boolean') {
+      throw new Error('allow_remote_api 必须为布尔值');
+    }
     const now = nowUtcIso();
     const id = `srule-${crypto.randomBytes(4).toString('hex')}`;
     this.wbDb.db
@@ -229,7 +239,7 @@ export class SlackService {
     const mentionTargets = [cfg.user_handle, cfg.user_display_name]
       .map((s) => (s ?? '').trim())
       .filter(Boolean)
-      .map((s) => `@${escapeRegExp(s)}`);
+      .map((s) => `(?:^|[\\s,，:：(（])@${escapeRegExp(s)}(?=$|[\\s,，。.:：)）!！?？])`);
     const textMentionsUser =
       Boolean(msg.mentions_user) ||
       (mentionTargets.length > 0 && new RegExp(mentionTargets.join('|'), 'i').test(trimmed));
@@ -439,8 +449,20 @@ export class SlackService {
       return String(a?.message_ts ?? '').localeCompare(String(b?.message_ts ?? ''));
     });
 
+    let batchErrorMessage: string | null = null;
+    try {
     for (const rawMsg of orderedMessages) {
-      if (!rawMsg || typeof rawMsg !== 'object' || typeof rawMsg.text !== 'string') {
+      if (
+        !rawMsg ||
+        typeof rawMsg !== 'object' ||
+        typeof rawMsg.text !== 'string' ||
+        typeof rawMsg.workspace_id !== 'string' ||
+        !rawMsg.workspace_id.trim() ||
+        typeof rawMsg.channel_id !== 'string' ||
+        !rawMsg.channel_id.trim() ||
+        typeof rawMsg.message_ts !== 'string' ||
+        !rawMsg.message_ts.trim()
+      ) {
         failed++;
         continue;
       }
@@ -527,7 +549,8 @@ export class SlackService {
           processingStatus: 'queued_local',
         });
         queuedLocalCount++;
-        safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
+        // Do NOT advance checkpoint past a queued_local message so it is never permanently lost
+        failedChannels.add(chKey);
         continue;
       }
 
@@ -588,23 +611,34 @@ export class SlackService {
         .prepare('SELECT card_id FROM source_messages WHERE dedupe_key = ? AND card_id IS NOT NULL LIMIT 1')
         .get(baseThreadKey) as { card_id: string } | undefined;
 
+      const activeBoardCards = this.cardService.listCards({
+        boardId,
+        status: ['planned', 'in_progress', 'pending_review', 'blocked'],
+      });
+      const activeBoardCardIds = new Set(activeBoardCards.map((c) => c.id));
+
       for (let idx = 0; idx < keptItems.length; idx++) {
         const item = keptItems[idx];
-        const detectedPrUrl = item.pr_url ?? extractPrUrl(redaction.redacted_text) ?? extractPrUrl(item.summary);
+        // Security (H8): Only accept pr_url if it actually appeared in the message text (never trust fabricated LLM URLs)
+        const textPrUrl = extractPrUrl(redaction.redacted_text);
+        const detectedPrUrl =
+          item.pr_url && redaction.redacted_text.includes(item.pr_url) ? item.pr_url : textPrUrl;
         const isPrReview =
           item.item_type === 'pr_review' ||
           (Boolean(detectedPrUrl) && PR_REVIEW_INTENT_REGEX.test(`${item.title} ${item.summary} ${redaction.redacted_text}`));
 
+        // Security (H8): Only accept LLM-suggested existing_card_id if it belongs to active cards in this board
+        const validatedExistingCardId =
+          item.existing_card_id && activeBoardCardIds.has(item.existing_card_id) ? item.existing_card_id : null;
+
         // Also try matching existing open card by PR URL across threads/channels
         const existingPrCard =
-          !item.existing_card_id && detectedPrUrl
-            ? this.cardService
-                .listCards({ boardId, status: ['planned', 'in_progress', 'pending_review', 'blocked'] })
-                .find((c) => c.source_refs.some((s) => s.url === detectedPrUrl))
+          !validatedExistingCardId && detectedPrUrl
+            ? activeBoardCards.find((c) => c.source_refs.some((s) => s.url === detectedPrUrl))
             : undefined;
 
         const targetCardId =
-          item.existing_card_id ??
+          validatedExistingCardId ??
           existingPrCard?.id ??
           (keptItems.length === 1 ? existingThreadRow?.card_id : null);
 
@@ -654,8 +688,11 @@ export class SlackService {
             });
           }
         } else {
-          const inferredPriority =
-            item.priority ?? inferPriorityFromContent(`${item.title} ${item.summary}`, item.item_type);
+          const validPriorities = new Set<Priority>(['P0', 'P1', 'P2', 'P3']);
+          const inferredPriority: Priority =
+            item.priority && validPriorities.has(item.priority)
+              ? item.priority
+              : inferPriorityFromContent(`${item.title} ${item.summary}`, item.item_type);
           const sourceRefs: SourceRef[] = [
             {
               id: `src-slack-${crypto.randomBytes(3).toString('hex')}`,
@@ -786,28 +823,34 @@ export class SlackService {
 
       safeAdvance(msg.workspace_id, msg.channel_id, msg.message_ts);
     }
-
-    const finishedAt = nowUtcIso();
-    this.wbDb.db
-      .prepare(
-        `UPDATE slack_scan_runs SET
-          status = ?, finished_at = ?, prefilter_passed_count = ?, deduped_count = ?,
-          model_judged_count = ?, cards_created_count = ?, cards_updated_count = ?,
-          skipped_count = ?, failed_count = ?
-         WHERE scan_run_id = ?`
-      )
-      .run(
-        failed > 0 ? 'completed_with_errors' : 'succeeded',
-        finishedAt,
-        prefilterPassed,
-        deduped,
-        modelJudged,
-        cardsCreated,
-        cardsUpdated,
-        skipped,
-        failed,
-        scanRunId
-      );
+    } catch (err) {
+      failed++;
+      batchErrorMessage = (err as Error).message;
+      throw err;
+    } finally {
+      const finishedAt = nowUtcIso();
+      this.wbDb.db
+        .prepare(
+          `UPDATE slack_scan_runs SET
+            status = ?, finished_at = ?, prefilter_passed_count = ?, deduped_count = ?,
+            model_judged_count = ?, cards_created_count = ?, cards_updated_count = ?,
+            skipped_count = ?, failed_count = ?, error_message = ?
+           WHERE scan_run_id = ?`
+        )
+        .run(
+          batchErrorMessage ? 'failed' : failed > 0 ? 'completed_with_errors' : 'succeeded',
+          finishedAt,
+          prefilterPassed,
+          deduped,
+          modelJudged,
+          cardsCreated,
+          cardsUpdated,
+          skipped,
+          failed,
+          batchErrorMessage,
+          scanRunId
+        );
+    }
 
     return {
       scan_run_id: scanRunId,
@@ -853,25 +896,26 @@ export class SlackService {
       };
     }
 
-    if (this.codexProvider && this.codexProvider.getCapabilities().mode !== 'live') {
-      try {
-        await this.codexProvider.ensureConnected(process.cwd());
-      } catch {
-        // stay in fallback mode if Codex CLI is unavailable
-      }
-    }
-
-    if (this.codexProvider?.getCapabilities().mode !== 'live') {
-      return this.ingestCollectorBatch({
-        trigger_type: input?.trigger_type ?? 'manual',
-        messages: [],
-        board_id: input?.board_id,
-        project_id: input?.project_id,
-      });
-    }
-
+    // Acquire scanInFlight synchronously before any await to prevent TOCTOU races
     this.scanInFlight = true;
     try {
+      if (this.codexProvider && this.codexProvider.getCapabilities().mode !== 'live') {
+        try {
+          await this.codexProvider.ensureConnected(process.cwd());
+        } catch {
+          // stay in fallback mode if Codex CLI is unavailable
+        }
+      }
+
+      if (this.codexProvider?.getCapabilities().mode !== 'live') {
+        return await this.ingestCollectorBatch({
+          trigger_type: input?.trigger_type ?? 'manual',
+          messages: [],
+          board_id: input?.board_id,
+          project_id: input?.project_id,
+        });
+      }
+
       const fetchedMessages = await this.fetchNewMessagesViaSlackMcp();
       return await this.ingestCollectorBatch({
         trigger_type: input?.trigger_type ?? 'manual',
@@ -1475,11 +1519,9 @@ export class SlackService {
         if (!cfg.enabled) return;
         const now = new Date();
         if (!isWithinScheduleWindow(now, cfg.window_start, cfg.window_end, cfg.timezone)) return;
-        const { hour, minute, dateKey } = getMinutesInTimeZone(now, cfg.timezone);
-        const totalMinutes = hour * 60 + minute;
-        if (totalMinutes % Math.max(1, cfg.interval_minutes) !== 0) return;
-        if (this.lastScheduledMinuteKey === dateKey) return;
-        this.lastScheduledMinuteKey = dateKey;
+        const intervalMs = Math.max(1, cfg.interval_minutes) * 60_000;
+        if (this.lastScheduledAtMs > 0 && now.getTime() - this.lastScheduledAtMs < intervalMs) return;
+        this.lastScheduledAtMs = now.getTime();
 
         void this.triggerLiveOrEmptyScan({ trigger_type: 'scheduled' }).catch(() => {
           // scheduler errors are recorded inside slack_scan_runs / never crash process
@@ -1676,8 +1718,12 @@ function extractJsonFromModelReply<T>(text: string): T | null {
   }
 }
 
-const SLACK_WRITE_TOOL_REGEX = /(post|send|reply|update|delete|create|invite|kick|archive|reaction|pin|set_)/i;
+const SLACK_READ_TOOL_ALLOWLIST = /(search|list|get|read|history|replies|info|users|channels|conversations|thread)/i;
+const SLACK_WRITE_TOOL_ALLOWLIST = /(post_message|send_message|reply|add_reaction)/i;
+const SLACK_FORBIDDEN_TOOL_REGEX = /(delete|remove|kick|ban|archive|invite|create_channel|set_topic|set_purpose|upload|admin)/i;
 const SHELL_CHAINING_REGEX = /(&&|\|\||;|\||\$\(|`|>|<|\n|\r)/;
+const DANGEROUS_CLI_FLAGS_REGEX =
+  /(?:^|\s)(?:--output(?:=|\s|$)|-o(?:\s|$)|--no-index\b|--web\b|-w\b|--ext-diff\b|--textconv\b|--exec(?:=|\s|$)|-c(?:\s|$))/i;
 const SAFE_PR_CLI_REGEX =
   /^(?:gh\s+pr\s+(?:view|diff|checks|status|list)\b|glab\s+mr\s+(?:view|diff|list)\b|git\s+(?:diff|log|show|status|rev-parse|branch\s+--show-current)\b)/i;
 
@@ -1696,11 +1742,11 @@ export function isSafeSlackMcpApproval(
   const isSlackMcp =
     (method.includes('mcp') || Boolean(server)) &&
     (server.includes('slack') || tool.includes('slack'));
-  if (!isSlackMcp) return false;
-  if (!options.allowWrite && SLACK_WRITE_TOOL_REGEX.test(tool)) {
-    return false;
+  if (!isSlackMcp || !tool || SLACK_FORBIDDEN_TOOL_REGEX.test(tool)) return false;
+  if (options.allowWrite) {
+    return SLACK_WRITE_TOOL_ALLOWLIST.test(tool) || SLACK_READ_TOOL_ALLOWLIST.test(tool);
   }
-  return true;
+  return SLACK_READ_TOOL_ALLOWLIST.test(tool) && !SLACK_WRITE_TOOL_ALLOWLIST.test(tool);
 }
 
 export function isSafeReadOnlyReviewApproval(req: { method: string; params: Record<string, unknown> }): boolean {
@@ -1714,7 +1760,7 @@ export function isSafeReadOnlyReviewApproval(req: { method: string; params: Reco
       ? params.command.map(String).join(' ')
       : String(params.command ?? params.cmd ?? '');
     const cmd = cmdRaw.trim();
-    if (!cmd || SHELL_CHAINING_REGEX.test(cmd)) return false;
+    if (!cmd || SHELL_CHAINING_REGEX.test(cmd) || DANGEROUS_CLI_FLAGS_REGEX.test(cmd)) return false;
     return SAFE_PR_CLI_REGEX.test(cmd);
   }
   return false;

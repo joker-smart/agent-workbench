@@ -65,6 +65,10 @@ export class SessionService extends EventEmitter {
         const threadId = String(
           req.params?.threadId ?? (req.params?.turn as Record<string, unknown>)?.threadId ?? ''
         );
+        // Never hijack server_requests belonging to direct background turns (e.g. Slack MCP scan / PR review)
+        if (this.codexProvider.isThreadClaimedByDirectTurn(threadId)) {
+          return;
+        }
         const matchingSession = this.findSessionByThreadId(threadId);
         if (!matchingSession || matchingSession.session_kind !== 'work') {
           // If no matching work session found (including read-only sub-sessions), decline safely so app-server doesn't hang
@@ -128,11 +132,6 @@ export class SessionService extends EventEmitter {
         .prepare('SELECT * FROM agent_sessions WHERE provider_thread_id = ? LIMIT 1')
         .get(threadId) as Record<string, unknown> | undefined;
       if (row) return rowToSession(row);
-    }
-    // Only fall back when there is a single unambiguous active live stream
-    if (this.liveStreams.size === 1) {
-      const firstActiveId = this.liveStreams.keys().next().value;
-      return firstActiveId ? this.getSession(firstActiveId) : null;
     }
     return null;
   }
@@ -259,14 +258,29 @@ export class SessionService extends EventEmitter {
     const card = this.cardService.getCard(input.cardId);
     if (!card) throw new Error(`卡片不存在：${input.cardId}`);
 
-    // Sec 7.1: Check for existing primary work session -> resume instead of duplicating
+    // Sec 7.1: Check for existing active primary work session -> resume instead of duplicating
     const existingWork = this.wbDb.db
-      .prepare("SELECT * FROM agent_sessions WHERE card_id = ? AND session_kind = 'work' AND status != 'closed' LIMIT 1")
+      .prepare(
+        "SELECT * FROM agent_sessions WHERE card_id = ? AND session_kind = 'work' AND status NOT IN ('closed', 'unrecoverable') AND archived = 0 LIMIT 1"
+      )
       .get(input.cardId) as Record<string, unknown> | undefined;
 
     if (existingWork) {
       const session = rowToSession(existingWork);
       const snapshot = this.getSnapshot(session.task_context_snapshot_id!) ?? this.createSnapshot(card, session);
+      const board = this.boardService.getBoard(card.board_id);
+      if (card.status === 'planned' && board?.auto_transitions.auto_in_progress_on_agent_start !== false) {
+        try {
+          this.cardService.transitionStatus(card.id, 'in_progress', {
+            actor_type: 'agent',
+            actor_name: 'Codex',
+            source: `session:${session.id}`,
+            reason: '恢复工作会话，自动进入进行中',
+          });
+        } catch {
+          // ignore if transition not allowed
+        }
+      }
       return { session, snapshot, reused: true };
     }
 
@@ -312,7 +326,9 @@ export class SessionService extends EventEmitter {
       baseBranch = wt.baseBranch;
       baseCommitSha = wt.baseCommitSha;
       cwd = wt.worktreePath;
-      createdWorktreeRepo = wt.repoPath;
+      if (!wt.reused) {
+        createdWorktreeRepo = wt.repoPath;
+      }
 
       this.cardService.appendSystemEvent(card.id, 'worktree_created', {
         actor_type: 'system',
@@ -445,6 +461,9 @@ export class SessionService extends EventEmitter {
     if (!card) throw new Error(`卡片不存在：${input.cardId}`);
 
     const kind = input.sessionKind ?? 'question';
+    if (kind !== 'question' && kind !== 'review' && kind !== 'verify') {
+      throw new Error(`非法的子会话类型：${String(kind)}（仅允许 question / review / verify）`);
+    }
     if (input.parentSessionId) {
       const parent = this.getSession(input.parentSessionId);
       if (parent && parent.session_kind !== 'work') {
@@ -844,6 +863,11 @@ export class SessionService extends EventEmitter {
       throw new Error('只读问题/评审会话不得改变主卡片状态');
     }
 
+    const evt = this.appendSessionEvent(sessionId, 'status_change', {
+      action: 'report_completion',
+      summary: evidence.summary,
+    });
+
     this.cardService.appendSystemEvent(session.card_id, 'session_finished', {
       actor_type: 'agent',
       actor_name: 'Codex',
@@ -858,7 +882,7 @@ export class SessionService extends EventEmitter {
       reason: evidence.summary,
       completion_evidence: evidence,
       explicit_user_action: false,
-      idempotency_key: `agent_complete:${sessionId}:${session.last_event_sequence}`,
+      idempotency_key: `agent_complete:${sessionId}:${evt.sequence}`,
     });
 
     this.updateSessionStatus(sessionId, 'waiting_user');
@@ -1005,7 +1029,13 @@ export class SessionService extends EventEmitter {
 
     if (input.sessionId) {
       const sess = this.getSession(input.sessionId);
-      if (sess && sess.session_kind !== 'work') {
+      if (!sess) {
+        throw new Error(`会话不存在：${input.sessionId}`);
+      }
+      if (sess.card_id !== input.cardId) {
+        throw new Error('会话与目标卡片不匹配，禁止跨卡片授权');
+      }
+      if (sess.session_kind !== 'work') {
         throw new Error('只读问题会话不得获得写操作或外部操作授权');
       }
     }
@@ -1084,7 +1114,7 @@ export class SessionService extends EventEmitter {
         a.action_category === params.actionCategory &&
         !a.revoked_at &&
         (!a.expires_at || a.expires_at > now) &&
-        (!a.worktree_path || !params.worktreePath || a.worktree_path === params.worktreePath)
+        (!a.worktree_path || (Boolean(params.worktreePath) && a.worktree_path === params.worktreePath))
     );
 
     if (auths.length === 0) {

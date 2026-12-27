@@ -62,6 +62,37 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
     next();
   });
 
+  // Host & Origin guard to prevent DNS rebinding and cross-site CSRF against localhost API
+  app.use('/api', (req, res, next) => {
+    if (!config.allowLan) {
+      const rawHost = String(req.headers.host ?? '').trim().toLowerCase();
+      if (rawHost) {
+        const hostname = rawHost.startsWith('[')
+          ? rawHost.slice(0, rawHost.indexOf(']') + 1)
+          : rawHost.split(':')[0];
+        if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '[::1]') {
+          res.status(403).json({ error: '禁止非本机 Host 访问本地工作台 API' });
+          return;
+        }
+      }
+      const origin = req.headers.origin;
+      if (origin && typeof origin === 'string') {
+        try {
+          const parsedOrigin = new URL(origin);
+          const oh = parsedOrigin.hostname.toLowerCase();
+          if (oh !== '127.0.0.1' && oh !== 'localhost' && oh !== '::1' && oh !== '[::1]') {
+            res.status(403).json({ error: '禁止跨站 Origin 访问本地工作台 API' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: '非法 Origin 请求头' });
+          return;
+        }
+      }
+    }
+    next();
+  });
+
   app.use('/api', createApiRouter(services));
 
   // Serve built frontend in production if dist/web exists (module-relative first, cwd fallback)
@@ -119,6 +150,10 @@ if (isDirectRun) {
   // Reconcile sessions whose card is already 'done' to 'completed'
   services.wbDb.db.exec(
     "UPDATE agent_sessions SET status = 'completed' WHERE status IN ('waiting_user', 'idle') AND card_id IN (SELECT id FROM cards WHERE status = 'done' AND deleted_at IS NULL);"
+  );
+  // Reconcile stale 'running' Slack scan runs left over from a previous crash/restart
+  services.wbDb.db.exec(
+    "UPDATE slack_scan_runs SET status = 'failed', finished_at = COALESCE(finished_at, started_at), error_message = COALESCE(error_message, '服务重启中断') WHERE status = 'running';"
   );
   services.slackService.startScheduler();
   services.codexProvider.connectAndProbe().catch(() => {

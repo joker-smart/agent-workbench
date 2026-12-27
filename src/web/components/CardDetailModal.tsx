@@ -124,8 +124,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       if (!input?.trim()) return;
       reason = input.trim();
     } else if (nextStatus === 'canceled') {
-      const input = window.prompt('请输入取消原因：') ?? '用户手动取消';
-      reason = input;
+      const input = window.prompt('请输入取消原因：');
+      if (input === null) return;
+      reason = input.trim() || '用户手动取消';
     }
     try {
       await api.transitionCard(card.id, {
@@ -181,7 +182,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   };
 
   const handleOpenOrStartClick = async () => {
-    const existing = sessions.find((s) => s.status !== 'closed');
+    const existing =
+      sessions.find((s) => s.session_kind === 'work' && s.status !== 'closed' && !s.archived) ??
+      sessions.find((s) => s.status !== 'closed' && !s.archived);
     if (existing) {
       onSelectSession(existing);
       onClose();
@@ -419,7 +422,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   if (file) handleFileUpload(file);
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault();
                     handleAddComment();
                   }

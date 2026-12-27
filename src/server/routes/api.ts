@@ -211,7 +211,13 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   router.post('/cards/:id/transition', (req, res) => {
     try {
       const result = svc.cardService.transitionStatus(req.params.id, req.body.target_status, {
-        ...req.body,
+        actor_type: 'user',
+        actor_name: typeof req.body?.actor_name === 'string' && req.body.actor_name.trim() ? req.body.actor_name : '我',
+        source: typeof req.body?.source === 'string' ? req.body.source : 'web_ui',
+        reason: req.body?.reason ?? null,
+        expected_version: req.body?.expected_version,
+        explicit_user_action: req.body?.explicit_user_action ?? true,
+        completion_evidence: req.body?.completion_evidence ?? null,
         idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
       });
       broadcast('card_updated', result.card);
@@ -410,6 +416,11 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/cards/:id/sessions/start', async (req, res) => {
     try {
+      const allowedModes = new Set(['read_only', 'local_analysis', 'local_edit', 'external_write']);
+      if (req.body.permission_mode !== undefined && !allowedModes.has(req.body.permission_mode)) {
+        res.status(400).json({ error: `非法的 permission_mode：${String(req.body.permission_mode)}` });
+        return;
+      }
       const result = await svc.sessionService.startWorkSession({
         cardId: req.params.id,
         repoPath: req.body.repo_path,
@@ -433,9 +444,14 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/cards/:id/sessions/question', async (req, res) => {
     try {
+      const kind = req.body.session_kind ?? 'question';
+      if (kind !== 'question' && kind !== 'review' && kind !== 'verify') {
+        res.status(400).json({ error: `子会话仅允许 question / review / verify，不允许：${String(kind)}` });
+        return;
+      }
       const session = await svc.sessionService.createQuestionSession({
         cardId: req.params.id,
-        sessionKind: req.body.session_kind ?? 'question',
+        sessionKind: kind,
         parentSessionId: req.body.parent_session_id,
         modelId: req.body.model_id,
         reasoningEffort: req.body.reasoning_effort,
@@ -614,8 +630,12 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.patch('/worktree-policy', (req, res) => {
     try {
+      if (typeof req.body?.require_worktree_on_edit !== 'boolean') {
+        res.status(400).json({ error: 'require_worktree_on_edit 必须为布尔值' });
+        return;
+      }
       const policy = svc.boardService.updateWorktreePolicy({
-        require_worktree_on_edit: Boolean(req.body?.require_worktree_on_edit),
+        require_worktree_on_edit: req.body.require_worktree_on_edit,
       });
       res.json(policy);
     } catch (err) {
@@ -660,6 +680,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       const body = req.body ?? {};
       if (!body.scope_type || !body.scope_id || !body.scope_label) {
         res.status(400).json({ error: '缺少必需字段：scope_type、scope_id、scope_label' });
+        return;
+      }
+      if (typeof body.allow_remote_api !== 'boolean') {
+        res.status(400).json({ error: 'allow_remote_api 必须为布尔值' });
         return;
       }
       const rule = svc.slackService.upsertRemoteRule(body);

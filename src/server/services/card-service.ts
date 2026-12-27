@@ -321,6 +321,12 @@ export class CardService extends EventEmitter {
     return this.wbDb.transaction(() => {
       const existing = this.getCard(cardId);
       if (!existing) throw new Error(`卡片不存在：${cardId}`);
+      if (patch.labels !== undefined && (!Array.isArray(patch.labels) || !patch.labels.every((l) => typeof l === 'string'))) {
+        throw new Error('labels 必须为字符串数组');
+      }
+      if (patch.priority !== undefined && patch.priority !== null && !['P0', 'P1', 'P2', 'P3'].includes(patch.priority)) {
+        throw new Error(`非法的优先级：${String(patch.priority)}`);
+      }
 
       // Check idempotency_key before expected_version so retries with both headers deduplicate cleanly
       if (patch.idempotency_key) {
@@ -522,17 +528,26 @@ export class CardService extends EventEmitter {
 
     const board = this.boardService.getBoard(existing.board_id);
     const actorType = options.actor_type ?? 'user';
-    const hasEvidence = Boolean(options.completion_evidence) || this.hasCompletionEvidence(cardId);
+    const explicitUserAction = options.explicit_user_action ?? actorType === 'user';
+    const hasEvidence = Boolean(options.completion_evidence) || this.hasCompletionEvidence(existing);
 
     const validation = validateStatusTransition(existing.status, targetStatus, {
       actorType,
       hasCompletionEvidence: hasEvidence,
       allowAgentAcceptReview: board?.auto_transitions.allow_agent_accept_review ?? false,
-      explicitUserAction: options.explicit_user_action ?? actorType === 'user',
+      explicitUserAction,
     });
 
     if (!validation.allowed) {
       throw new Error(validation.reason ?? `非法状态转换：${existing.status} -> ${targetStatus}`);
+    }
+    const isSensitiveTransition =
+      targetStatus === 'done' ||
+      targetStatus === 'canceled' ||
+      existing.status === 'done' ||
+      existing.status === 'canceled';
+    if (validation.requiresConfirmation && isSensitiveTransition && (actorType !== 'user' || !explicitUserAction)) {
+      throw new Error(validation.reason ?? `状态转换 ${existing.status} -> ${targetStatus} 需要用户明确确认`);
     }
 
     if (targetStatus === 'blocked' && !options.reason?.trim()) {
@@ -542,6 +557,7 @@ export class CardService extends EventEmitter {
     const now = nowUtcIso();
     const nextVersion = existing.version + 1;
     const nextSeq = existing.last_event_sequence + 1;
+    const isReopening = (existing.status === 'done' || existing.status === 'canceled') && targetStatus === 'planned';
 
     // Determine timestamp columns to update per Sec 17.2
     const plannedAt = targetStatus === 'planned' ? now : existing.planned_at;
@@ -552,11 +568,11 @@ export class CardService extends EventEmitter {
       targetStatus === 'in_progress' && existing.status === 'blocked' ? now : existing.last_resumed_at;
     const blockedAt = targetStatus === 'blocked' ? now : existing.blocked_at;
     const blockedReason = targetStatus === 'blocked' ? (options.reason ?? null) : null;
-    const reviewRequestedAt = targetStatus === 'pending_review' ? now : existing.review_requested_at;
-    const completedAt = targetStatus === 'done' ? now : existing.completed_at;
-    const acceptedAt = targetStatus === 'done' ? now : existing.accepted_at;
-    const canceledAt = targetStatus === 'canceled' ? now : existing.canceled_at;
-    const cancelReason = targetStatus === 'canceled' ? (options.reason ?? null) : existing.cancel_reason;
+    const reviewRequestedAt = targetStatus === 'pending_review' ? now : isReopening ? null : existing.review_requested_at;
+    const completedAt = targetStatus === 'done' ? now : isReopening ? null : existing.completed_at;
+    const acceptedAt = targetStatus === 'done' ? now : isReopening ? null : existing.accepted_at;
+    const canceledAt = targetStatus === 'canceled' ? now : isReopening ? null : existing.canceled_at;
+    const cancelReason = targetStatus === 'canceled' ? (options.reason ?? null) : isReopening ? null : existing.cancel_reason;
     const processedAt = existing.processed_at;
     const unread = actorType === 'user' ? false : targetStatus === 'pending_review' || targetStatus === 'blocked' ? true : existing.unread;
 
@@ -901,16 +917,24 @@ export class CardService extends EventEmitter {
     return { summary, items: payload };
   }
 
-  private hasCompletionEvidence(cardId: string): boolean {
+  private hasCompletionEvidence(card: Card): boolean {
+    const reopenRow = this.wbDb.db
+      .prepare(
+        `SELECT MAX(sequence) as seq FROM card_events
+         WHERE card_id = ? AND event_type = 'reopened'`
+      )
+      .get(card.id) as { seq: number | null } | undefined;
+    const minSeq = reopenRow?.seq ?? 0;
+
     const row = this.wbDb.db
       .prepare(
         `SELECT 1 FROM card_events
-         WHERE card_id = ? AND (
+         WHERE card_id = ? AND sequence > ? AND (
            (event_type = 'status_changed' AND new_value_json = '"pending_review"' AND related_object_json IS NOT NULL)
            OR event_type = 'session_finished'
          ) LIMIT 1`
       )
-      .get(cardId);
+      .get(card.id, minSeq);
     return Boolean(row);
   }
 

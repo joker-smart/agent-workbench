@@ -10,6 +10,7 @@ export interface WorktreeInfo {
   branchName: string;
   worktreePath: string;
   hasUncommittedChanges: boolean;
+  reused?: boolean;
 }
 
 /**
@@ -128,6 +129,7 @@ export class WorktreeService {
         branchName,
         worktreePath: safeWorktree,
         hasUncommittedChanges: false,
+        reused: true,
       };
     }
 
