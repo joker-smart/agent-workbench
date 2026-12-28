@@ -14,6 +14,8 @@ import type {
   SessionEvent,
   SlackRemoteRule,
   SlackScanConfig,
+  UsageModelRow,
+  UsageSnapshot,
 } from '@shared/types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -218,4 +220,49 @@ export const api = {
   // Backups
   getBackups: () => request<{ backups: Array<{ backupDir: string; manifest: Record<string, unknown> }> }>('/api/backups'),
   createBackup: () => request<{ backupDir: string; manifest: Record<string, unknown> }>('/api/backups', { method: 'POST' }),
+
+  // API Usage Dashboard
+  getUsageKeys: (signal?: AbortSignal) =>
+    usageRequest<{ keys: number[] }>('/api/usage/keys', { method: 'GET', signal }),
+  getUsageSnapshot: (keyId: number, signal?: AbortSignal) =>
+    usageRequest<UsageSnapshot>(`/api/usage/keys/${keyId}`, { method: 'GET', signal }),
+  syncUsageKey: (key: string, signal?: AbortSignal) =>
+    usageRequest<UsageSnapshot>('/api/usage/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}` },
+      signal,
+    }),
+  syncSavedUsageKey: (keyId: number, signal?: AbortSignal) =>
+    usageRequest<UsageSnapshot>(`/api/usage/keys/${keyId}/sync`, { method: 'POST', signal }),
+  getUsageModels: (keyId: number, startDate: string, endDate: string, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ start_date: startDate, end_date: endDate });
+    return usageRequest<{ models: UsageModelRow[] }>(`/api/usage/keys/${keyId}/models?${qs.toString()}`, {
+      method: 'GET',
+      signal,
+    });
+  },
 };
+
+function formatUsageHttpError(status: number): string {
+  if (status === 401) return '认证失败（401），请检查 Key。';
+  if (status === 403) return '访问被拒绝（403），请检查 Key 权限或接口访问策略。';
+  if (status === 429) return '请求过于频繁（429），请稍后重试。';
+  return `查询失败（HTTP ${status}）。`;
+}
+
+async function usageRequest<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    cache: 'no-store',
+    credentials: 'omit',
+    redirect: 'error',
+    ...options,
+    headers: {
+      Accept: 'application/json',
+      ...(options?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    throw new Error(formatUsageHttpError(res.status));
+  }
+  return (await res.json()) as T;
+}

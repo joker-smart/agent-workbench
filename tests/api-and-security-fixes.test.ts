@@ -47,6 +47,46 @@ afterEach(async () => {
 });
 
 describe('HTTP API Routes, Security Guards & Error Handling', () => {
+  it('creates independent writable sessions only on explicit request and reuses a retried start', async () => {
+    const { baseUrl, services, dir } = await startServer();
+    const { card } = services.cardService.createCard({ title: '同卡多会话', status: 'planned' });
+    const start = (options = {}) => fetch(`${baseUrl}/api/cards/${card.id}/sessions/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ skip_worktree: true, permission_mode: 'local_edit', ...options }),
+    });
+    const first = (await (await start()).json()).session;
+    expect((await start({ create_new: 'false' })).status).toBe(400);
+    expect((await (await start()).json()).session.id).toBe(first.id);
+
+    const options = { create_new: true, idempotency_key: 'another', repo_paths: [dir] };
+    const response = await start(options);
+    expect(response.status).toBe(201);
+    const { session: second, snapshot } = await response.json();
+    expect(second).toMatchObject({ card_id: card.id, session_kind: 'work', permission_mode: 'local_edit' });
+    expect(second.id).not.toBe(first.id);
+    expect(second.provider_thread_id).not.toBe(first.provider_thread_id);
+    expect(snapshot.id).not.toBe(first.task_context_snapshot_id);
+    expect(snapshot.repository_path).toBe(fs.realpathSync(dir));
+    expect(snapshot.user_requirements).toContain(`task/${card.id.toLowerCase()}-${second.id}`);
+    expect((await (await start()).json()).session.id).toBe(second.id);
+    const service = services.sessionService;
+    service.updateSessionControl(first.id, 'pin');
+    expect((await (await start()).json()).session.id).toBe(first.id);
+    const retry = await start(options);
+    expect(retry.status).toBe(200);
+    expect((await retry.json()).session.id).toBe(second.id);
+    expect(services.cardService.getCard(card.id)?.session_refs).toEqual([first.id, second.id]);
+    expect(service.listSessions({ cardId: card.id })).toHaveLength(2);
+
+    const grant = { cardId: card.id, actionCategory: 'local_file_edit' as const };
+    service.grantAuthorization({ ...grant, sessionId: first.id, targetPaths: [dir] });
+    expect(service.verifyAuthorization({ ...grant, sessionId: second.id }).allowed).toBe(false);
+    await service.sendMessage(first.id, { text: '第一条会话的消息' });
+    expect(service.getSessionEvents(first.id).some((event) => event.event_type === 'user_message')).toBe(true);
+    expect(service.getSessionEvents(second.id)).toEqual([]);
+  });
+
   it('enforces fail-closed LAN auth (503 when key unset, 401 on wrong key, 200 on valid key)', async () => {
     const noKey = await startServer({ allowLan: true, lanAccessKey: null });
     const r503 = await fetch(`${noKey.baseUrl}/api/projects`);

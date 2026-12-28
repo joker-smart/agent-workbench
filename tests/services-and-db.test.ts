@@ -105,7 +105,8 @@ describe('Time, State Machine & CLI Parsing', () => {
 
     // Additional transitions & NL intents
     expect(validateStatusTransition('planned', 'blocked', { actorType: 'user', explicitUserAction: true }).allowed).toBe(true);
-    expect(validateStatusTransition('planned', 'done', { actorType: 'user', explicitUserAction: true }).allowed).toBe(false);
+    expect(validateStatusTransition('planned', 'done', { actorType: 'user', explicitUserAction: true }).allowed).toBe(true);
+    expect(validateStatusTransition('planned', 'done', { actorType: 'agent' }).allowed).toBe(false);
     expect(validateStatusTransition('blocked', 'in_progress', { actorType: 'user' }).allowed).toBe(true);
     expect(validateStatusTransition('blocked', 'planned', { actorType: 'user', explicitUserAction: true }).allowed).toBe(true);
     expect(validateStatusTransition('pending_review', 'in_progress', { actorType: 'user' }).allowed).toBe(true);

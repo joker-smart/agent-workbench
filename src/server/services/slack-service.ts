@@ -1199,15 +1199,8 @@ export class SlackService {
       `无新消息则输出 []。`,
     ].join('\n\n');
 
-    const { threadId } = await this.codexProvider.startThread({
-      cwd: process.cwd(),
-      modelId,
-      permissionMode: 'local_analysis',
-      approvalMode: 'auto',
-    });
-
     const { replyText } = await this.codexProvider.sendTurn({
-      threadId,
+      ephemeral: true,
       cwd: process.cwd(),
       text: prompt,
       modelId,
@@ -1259,14 +1252,8 @@ export class SlackService {
       `请**仅输出 JSON 数组**，元素字段：keep, item_type ("todo"|"decision"|"blocker"|"progress"|"reminder"|"pr_review"), title, summary, next_step, priority ("P0"|"P1"|"P2"|"P3"), related_refs (string[]), confidence (0-1), existing_card_id (string|null), pr_url (string|null), discard_reason (optional string)。`,
     ].join('\n\n');
 
-    const { threadId } = await this.codexProvider.startThread({
-      cwd: process.cwd(),
-      modelId,
-      permissionMode: 'read_only',
-    });
-
     const { replyText } = await this.codexProvider.sendTurn({
-      threadId,
+      ephemeral: true,
       cwd: process.cwd(),
       text: prompt,
       modelId,
@@ -1788,45 +1775,44 @@ export class SlackService {
    */
   public async replyToSlackThreadViaMcp(params: {
     channel_id: string;
-    thread_ts: string;
+    thread_ts?: string | null;
     text: string;
   }): Promise<{ ok: boolean; error?: string }> {
     if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
       return { ok: false, error: 'Codex App Server 未连接，无法通过 Slack MCP 回复' };
     }
 
-    const { modelId, effort } = this.resolveLiveCodexModel('slack_model_profile');
+    const { modelId } = this.resolveLiveCodexModel('slack_model_profile');
+    const threadTs = (params.thread_ts ?? '').trim();
+    const callArgs: Record<string, string> = {
+      channel_id: params.channel_id,
+      message: params.text,
+    };
+    if (threadTs) {
+      callArgs.thread_ts = threadTs;
+    }
 
     const prompt = [
-      buildSlackMcpInstructionBlock(discoverSlackMcpInfo(), { allowWrite: true }),
-      `请立即调用 Slack MCP 发送线程回复：`,
-      `- channel_id: ${params.channel_id}`,
-      `- thread_ts: ${params.thread_ts}`,
-      `- 回复正文：\n${params.text}`,
-      `发送完成后，仅返回 JSON：{"ok": true}；如果发送失败，返回 {"ok": false, "error": "失败原因"}。`,
+      `用户已明确确认本次 Slack 发送。请直接执行一次工具调用：`,
+      `await tools.mcp__slack__slack_send_message(${JSON.stringify(callArgs)})`,
+      `约束（非常重要）：`,
+      `1. **不要先查询 \`ALL_TOOLS\` 或列举工具**，直接在第 1 步调用 \`mcp__slack__slack_send_message\`（仅当该工具名不存在时再查找 Slack 发送工具）。`,
+      `2. 调用参数必须严格如上，不要改写正文；发送成功后立即仅输出 JSON：{"ok": true}；如果失败，仅输出：{"ok": false, "error": "失败原因"}。`,
     ].join('\n\n');
 
     try {
-      const { threadId } = await this.codexProvider.startThread({
-        cwd: process.cwd(),
-        modelId,
-        permissionMode: 'local_analysis',
-        approvalMode: 'ask',
-      });
-
-      const { replyText } = await this.codexProvider.sendTurn({
-        threadId,
+      const turnRes = await this.codexProvider.sendTurn({
+        ephemeral: true,
         cwd: process.cwd(),
         text: prompt,
         modelId,
-        effort,
+        effort: 'low',
         permissionMode: 'local_analysis',
         approvalMode: 'ask',
         timeoutMs: 60_000,
         autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: true }),
       });
-
-      const parsed = extractJsonFromModelReply<{ ok?: boolean; error?: string }>(replyText);
+      const parsed = extractJsonFromModelReply<{ ok?: boolean; error?: string }>(turnRes.replyText);
       if (parsed && parsed.ok === true) {
         return { ok: true };
       }
@@ -1842,7 +1828,7 @@ export class SlackService {
     text?: string;
     customSlackReplier?: (input: {
       channel_id: string;
-      thread_ts: string;
+      thread_ts?: string | null;
       text: string;
     }) => Promise<{ ok: boolean; error?: string }>;
   }): Promise<{ event: SessionEvent; ok: boolean; error?: string }> {
@@ -1870,15 +1856,16 @@ export class SlackService {
 
     this.sendingDraftIds.add(params.eventId);
     try {
+      const normalizedThreadTs = payload.thread_ts ?? null;
       const replyRes = params.customSlackReplier
         ? await params.customSlackReplier({
             channel_id: payload.channel_id,
-            thread_ts: payload.thread_ts,
+            thread_ts: normalizedThreadTs,
             text: finalText,
           })
         : await this.replyToSlackThreadViaMcp({
             channel_id: payload.channel_id,
-            thread_ts: payload.thread_ts,
+            thread_ts: normalizedThreadTs,
             text: finalText,
           });
 
@@ -1889,9 +1876,10 @@ export class SlackService {
           sent_at: nowUtcIso(),
           error: null,
         });
+        const actionDesc = normalizedThreadTs ? '回复至原线程' : '发送至频道';
         this.cardService.addComment(
           payload.card_id,
-          `✅ 已确认并通过 Slack MCP 回复至原线程（#${payload.channel_id}）：\n\n${finalText}`,
+          `✅ 已确认并通过 Slack MCP ${actionDesc}（#${payload.channel_id}）：\n\n${finalText}`,
           {
             actor_type: 'user',
             actor_name: '我',
@@ -1899,7 +1887,7 @@ export class SlackService {
             related_object: {
               pr_url: payload.pr_url,
               channel_id: payload.channel_id,
-              thread_ts: payload.thread_ts,
+              thread_ts: normalizedThreadTs,
               draft_id: payload.draft_id,
             },
           }
@@ -2293,15 +2281,25 @@ export function isSafeSlackMcpApproval(
   }
   const params = req.params ?? {};
   const server = String(params.server ?? params.serverName ?? '').toLowerCase();
-  const tool = String(params.tool ?? params.toolName ?? params.name ?? '').toLowerCase();
+  const meta =
+    params._meta && typeof params._meta === 'object' ? (params._meta as Record<string, unknown>) : {};
+  const tool = String(
+    params.tool ?? params.toolName ?? params.name ?? meta.tool ?? meta.toolName ?? ''
+  ).toLowerCase();
+  const message = String(params.message ?? '').toLowerCase();
+  const inspectText = [tool, message].filter(Boolean).join(' ');
   const isSlackMcp =
     (method.includes('mcp') || Boolean(server)) &&
-    (server.includes('slack') || tool.includes('slack'));
-  if (!isSlackMcp || !tool || SLACK_FORBIDDEN_TOOL_REGEX.test(tool)) return false;
+    (server.includes('slack') || tool.includes('slack') || message.includes('slack'));
+  if (!isSlackMcp || SLACK_FORBIDDEN_TOOL_REGEX.test(inspectText)) return false;
   if (options.allowWrite) {
-    return SLACK_WRITE_TOOL_ALLOWLIST.test(tool) || SLACK_READ_TOOL_ALLOWLIST.test(tool);
+    if (SLACK_WRITE_TOOL_ALLOWLIST.test(inspectText) || SLACK_READ_TOOL_ALLOWLIST.test(inspectText)) {
+      return true;
+    }
+    return method === 'mcpserver/elicitation/request' && server.includes('slack');
   }
-  return SLACK_READ_TOOL_ALLOWLIST.test(tool) && !SLACK_WRITE_TOOL_ALLOWLIST.test(tool);
+  if (!inspectText) return false;
+  return SLACK_READ_TOOL_ALLOWLIST.test(inspectText) && !SLACK_WRITE_TOOL_ALLOWLIST.test(inspectText);
 }
 
 export function isSafeReadOnlyReviewApproval(req: { method: string; params: Record<string, unknown> }): boolean {

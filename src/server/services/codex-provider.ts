@@ -184,6 +184,7 @@ export class CodexAppServerProvider extends EventEmitter {
     modelId: string;
     permissionMode: PermissionMode;
     approvalMode?: ApprovalMode;
+    ephemeral?: boolean;
   }): Promise<{ threadId: string; providerSessionId: string }> {
     const approvalPolicy = resolveApprovalPolicy(params.permissionMode, params.approvalMode);
     const sandboxPolicy = resolveSandboxPolicy(params.permissionMode, params.approvalMode);
@@ -194,9 +195,10 @@ export class CodexAppServerProvider extends EventEmitter {
         model: params.modelId,
         approvalPolicy,
         sandbox: sandboxPolicy,
+        ...(params.ephemeral ? { ephemeral: true } : {}),
       })) as { thread?: { id: string } };
       const threadId = res?.thread?.id ?? `thr-${Date.now()}`;
-      this.loadedThreads.add(threadId);
+      if (!params.ephemeral) this.loadedThreads.add(threadId);
       return { threadId, providerSessionId: threadId };
     }
 
@@ -467,8 +469,7 @@ export class CodexAppServerProvider extends EventEmitter {
     }
   }
 
-  public async sendTurn(params: {
-    threadId: string;
+  public async sendTurn(params: ({ threadId: string; ephemeral?: false } | { ephemeral: true; threadId?: never }) & {
     cwd?: string;
     text: string;
     contextPrefix?: string;
@@ -493,23 +494,23 @@ export class CodexAppServerProvider extends EventEmitter {
     }
 
     if (this.capabilities.mode === 'live' && this.proc) {
-      let activeThreadId = params.threadId;
+      const cwd = params.cwd ?? process.cwd();
+      let activeThreadId: string;
       let newThreadId: string | undefined;
-
-      // Ensure thread is loaded in the current app-server process (handles server restarts seamlessly)
-      if (!this.loadedThreads.has(activeThreadId)) {
-        const resumed = await this.resumeThread(activeThreadId, params.cwd ?? process.cwd());
-        if (!resumed.ok) {
-          // Thread never persisted to disk (e.g. restarted before first turn) -> start fresh thread
-          const started = await this.startThread({
-            cwd: params.cwd ?? process.cwd(),
-            modelId: params.modelId,
-            permissionMode: params.permissionMode,
-            approvalMode: params.approvalMode,
-          });
-          activeThreadId = started.threadId;
-          newThreadId = started.threadId;
-        }
+      // Only persistent threads can be resumed after an app-server restart.
+      if (!params.ephemeral &&
+          (this.loadedThreads.has(params.threadId) || (await this.resumeThread(params.threadId, cwd)).ok)) {
+        activeThreadId = params.threadId;
+      } else {
+        const started = await this.startThread({
+          cwd,
+          modelId: params.modelId,
+          permissionMode: params.permissionMode,
+          approvalMode: params.approvalMode,
+          ephemeral: params.ephemeral,
+        });
+        activeThreadId = started.threadId;
+        if (!params.ephemeral) newThreadId = started.threadId;
       }
 
       // Collect streamed agent message deltas until turn/completed; prefer the final completed agentMessage item
@@ -605,6 +606,12 @@ export class CodexAppServerProvider extends EventEmitter {
         this.off('notification', onNotif);
         this.off('server_request', onServerRequest);
         this.off('exit', onTurnExit);
+        if (params.ephemeral && this.proc) {
+          // Cleanup failures must not overwrite the turn result or its original error.
+          await this.sendRpc('thread/unsubscribe', { threadId: activeThreadId }).catch(() => {
+            console.warn('Codex 临时会话取消订阅失败');
+          });
+        }
       }
     }
 

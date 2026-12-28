@@ -12,6 +12,7 @@ import { CodexAppServerProvider } from './services/codex-provider.js';
 import { KeychainService } from './services/keychain.js';
 import { SessionService } from './services/session-service.js';
 import { SlackService } from './services/slack-service.js';
+import { UsageService } from './services/usage-service.js';
 import { WebhookService } from './services/webhook-service.js';
 import { WorktreeService } from './services/worktree-service.js';
 import { createApiRouter, WorkbenchServices } from './routes/api.js';
@@ -30,6 +31,7 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   const codexProvider = new CodexAppServerProvider();
   const sessionService = new SessionService(wbDb, cardService, boardService, worktreeService, codexProvider);
   const slackService = new SlackService(wbDb, cardService, boardService, keychain, codexProvider, sessionService);
+  const usageService = new UsageService(wbDb);
   const webhookService = new WebhookService(wbDb, config);
 
   const services: WorkbenchServices = {
@@ -42,6 +44,7 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
     codexProvider,
     sessionService,
     slackService,
+    usageService,
     webhookService,
   };
 

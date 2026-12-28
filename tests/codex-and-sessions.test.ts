@@ -13,6 +13,8 @@ import {
   resolveSandboxPolicy,
 } from '../src/server/services/codex-provider.js';
 import { PathSecurityError } from '../src/server/config.js';
+import { extractSlackReplyDraftsFromAgentReply } from '../src/server/services/session-service.js';
+import type { SlackReplyDraftPayload } from '../src/shared/types.js';
 
 const tempDirs: string[] = [];
 const openDbs: Array<{ close: () => void }> = [];
@@ -577,5 +579,142 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     expect(services.sessionService.getSession(work.id)?.status).toBe('waiting_user');
 
     respondSpy.mockRestore();
+  });
+
+  it('extracts slack-reply-draft blocks from interactive session replies and resolves Slack thread target from card', async () => {
+    // 1. Pure parser tests
+    const parsed = extractSlackReplyDraftsFromAgentReply(
+      '准备在 Kevin 的原 Slack 线程回复：\n\n```slack-reply-draft\n{"recipient_name":"Kevin","text":"Kevin, PR #942 已经 Approve 了。"}\n```\n\n请确认发送。'
+    );
+    expect(parsed.drafts).toHaveLength(1);
+    expect(parsed.drafts[0].text).toBe('Kevin, PR #942 已经 Approve 了。');
+    expect(parsed.drafts[0].recipient_name).toBe('Kevin');
+    expect(parsed.cleanedText).not.toContain('slack-reply-draft');
+    expect(parsed.cleanedText).toContain('准备在 Kevin 的原 Slack 线程回复：');
+
+    // Malformed JSON stays untouched in cleanedText
+    const bad = extractSlackReplyDraftsFromAgentReply('说明：\n```slack-reply-draft\n{not json}\n```');
+    expect(bad.drafts).toHaveLength(0);
+    expect(bad.cleanedText).toContain('{not json}');
+
+    // 2. Integration: sendMessage on Slack-sourced card injects thread target & converts reply block into interactive draft card
+    const { services } = createEnv();
+    const { card } = services.cardService.createCard({
+      title: 'Review Ownership 建表 PR #942',
+      source_refs: [
+        {
+          id: 'src-slack-1',
+          source_system: 'slack',
+          label: 'Slack #C05RGFB29AT',
+          url: 'https://mesitis.slack.com/archives/C05RGFB29AT/p1798443652325539',
+          external_id: 'default/C05RGFB29AT/1798443652.325539',
+          added_at: new Date().toISOString(),
+        },
+      ],
+    });
+    services.wbDb.db
+      .prepare(
+        `INSERT INTO source_messages (
+          id, provider, workspace_id, channel_id, message_ts, thread_root_ts, permalink,
+          summary, relevance_decision, card_id, dedupe_key, processing_status, created_at, updated_at
+        ) VALUES (?, 'slack', 'default', 'C05RGFB29AT', '1798443652.325539', '1798443652.325539', ?, 'PR 942', 'created_card', ?, 'slack:d:C05RGFB29AT:1798443652.325539', 'processed', ?, ?)`
+      )
+      .run(
+        'smsg-942',
+        'https://mesitis.slack.com/archives/C05RGFB29AT/p1798443652325539',
+        card.id,
+        new Date().toISOString(),
+        new Date().toISOString()
+      );
+
+    const { session: work, snapshot } = await services.sessionService.startWorkSession({
+      cardId: card.id,
+      leaseOwner: 'window-1',
+    });
+    expect(snapshot.user_requirements).toContain('channel_id=C05RGFB29AT, thread_ts=1798443652.325539');
+    expect(snapshot.user_requirements).toContain('slack-reply-draft');
+
+    const sendTurnSpy = vi.spyOn(services.codexProvider, 'sendTurn').mockResolvedValue({
+      turnId: 'turn-draft-1',
+      replyText:
+        '已拟好回复，点击卡片确认发送：\n```slack-reply-draft\n{"recipient_name":"Kevin","text":"Kevin, PR #942 已经 Approve 了。"}\n```',
+    });
+
+    await services.sessionService.sendMessage(work.id, {
+      text: '我已经 approve 了，slack 回复一下',
+      leaseOwner: 'window-1',
+    });
+    sendTurnSpy.mockRestore();
+
+    const events = services.sessionService.getSessionEvents(work.id);
+    const agentMsg = events.find((e) => e.event_type === 'agent_message')!;
+    expect(String(agentMsg.payload.text)).not.toContain('slack-reply-draft');
+    const draftEvt = events.find((e) => e.event_type === 'slack_reply_draft')!;
+    expect(draftEvt).toBeTruthy();
+    const draftPayload = draftEvt.payload as unknown as SlackReplyDraftPayload;
+    expect(draftPayload.status).toBe('pending');
+    expect(draftPayload.channel_id).toBe('C05RGFB29AT');
+    expect(draftPayload.thread_ts).toBe('1798443652.325539');
+    expect(draftPayload.permalink).toBe('https://mesitis.slack.com/archives/C05RGFB29AT/p1798443652325539');
+    expect(draftPayload.text).toBe('Kevin, PR #942 已经 Approve 了。');
+
+    // Confirm sends once to the exact Slack thread
+    const sent: Array<{ channel_id: string; thread_ts?: string | null; text: string }> = [];
+    const res = await services.slackService.confirmSlackReplyDraft({
+      sessionId: work.id,
+      eventId: draftEvt.id,
+      customSlackReplier: async (input) => {
+        sent.push(input);
+        return { ok: true };
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(sent).toEqual([
+      {
+        channel_id: 'C05RGFB29AT',
+        thread_ts: '1798443652.325539',
+        text: 'Kevin, PR #942 已经 Approve 了。',
+      },
+    ]);
+
+    // 3. Top-level channel post WITHOUT thread_ts to a DIFFERENT channel must NOT inherit card's old thread_ts or permalink
+    const sendTurnSpy2 = vi.spyOn(services.codexProvider, 'sendTurn').mockResolvedValue({
+      turnId: 'turn-draft-2',
+      replyText:
+        '已拟好频道消息：\n```slack-reply-draft\n{"channel_id":"C-OTHER-CHAN","recipient_name":"#frankfurt","text":"<@U1> <@U2> 帮忙 review PR #1050"}\n```',
+    });
+    await services.sessionService.sendMessage(work.id, {
+      text: '帮我发到法兰克福频道',
+      leaseOwner: 'window-1',
+    });
+    sendTurnSpy2.mockRestore();
+
+    const eventsAfter = services.sessionService.getSessionEvents(work.id);
+    const channelDraftEvt = eventsAfter
+      .filter((e) => e.event_type === 'slack_reply_draft')
+      .find((e) => e.payload.channel_id === 'C-OTHER-CHAN')!;
+    expect(channelDraftEvt).toBeTruthy();
+    const channelDraftPayload = channelDraftEvt.payload as unknown as SlackReplyDraftPayload;
+    expect(channelDraftPayload.channel_id).toBe('C-OTHER-CHAN');
+    expect(channelDraftPayload.thread_ts).toBeNull();
+    expect(channelDraftPayload.permalink).toBeNull();
+
+    const channelSent: Array<{ channel_id: string; thread_ts?: string | null; text: string }> = [];
+    const confirmChannelRes = await services.slackService.confirmSlackReplyDraft({
+      sessionId: work.id,
+      eventId: channelDraftEvt.id,
+      customSlackReplier: async (input) => {
+        channelSent.push(input);
+        return { ok: true };
+      },
+    });
+    expect(confirmChannelRes.ok).toBe(true);
+    expect(channelSent).toEqual([
+      {
+        channel_id: 'C-OTHER-CHAN',
+        thread_ts: null,
+        text: '<@U1> <@U2> 帮忙 review PR #1050',
+      },
+    ]);
   });
 });

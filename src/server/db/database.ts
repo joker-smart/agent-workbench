@@ -9,7 +9,7 @@ import { DEFAULT_AUTO_TRANSITIONS, DEFAULT_BOARD_COLUMNS } from '../../shared/st
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export class WorkbenchDatabase {
   public readonly db: DatabaseSync;
@@ -103,7 +103,7 @@ export class WorkbenchDatabase {
         .prepare(
           'INSERT OR REPLACE INTO schema_migrations (version, name, applied_at, checksum) VALUES (?, ?, ?, ?)'
         )
-        .run(CURRENT_SCHEMA_VERSION, 'v3_session_pin_archive', nowUtcIso(), checksum);
+        .run(CURRENT_SCHEMA_VERSION, 'v4_api_usage_snapshots', nowUtcIso(), checksum);
       this.db.exec('COMMIT;');
     } catch (err) {
       try {

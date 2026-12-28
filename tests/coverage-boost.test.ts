@@ -234,7 +234,7 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
 
     const wbDb = new WorkbenchDatabase(dbPath, backupsDir);
     openDbs.push(wbDb);
-    expect(wbDb.getSchemaVersion()).toBe(3);
+    expect(wbDb.getSchemaVersion()).toBe(4);
 
     const migratedCard = wbDb.db.prepare("SELECT status FROM cards WHERE id = 'CARD-V1'").get() as { status: string };
     expect(migratedCard.status).toBe('planned');
@@ -242,7 +242,7 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='knowledge_notes'")
       .get();
     expect(legacyTable).toBeUndefined();
-    expect(fs.readdirSync(backupsDir).some((f) => f.startsWith('pre-migration-v1-to-v3-'))).toBe(true);
+    expect(fs.readdirSync(backupsDir).some((f) => f.startsWith('pre-migration-v1-to-v4-'))).toBe(true);
   });
 
   it('covers Slack pre-filter edge cases, full redaction patterns, remote API rules & mocked LLM summarizer', async () => {

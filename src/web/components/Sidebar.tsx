@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  BarChart3,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -13,8 +14,9 @@ import {
 } from 'lucide-react';
 import type { AgentSession, Card } from '@shared/types';
 import { formatDisplayTime } from '@shared/time';
+import { sessionNumber } from '../session-label';
 
-export type ActivePage = 'board' | 'settings';
+export type ActivePage = 'board' | 'usage' | 'settings';
 
 interface SidebarProps {
   activePage: ActivePage;
@@ -171,6 +173,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
           {formatDisplayTime(sess.last_message_at ?? sess.created_at, { shortToday: true })}
+          {sessionNumber(card, sess.id)}
         </div>
       </div>
     );
@@ -195,6 +198,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="nav-item-left">
               <LayoutGrid size={16} />
               <span>任务看板</span>
+            </span>
+          </button>
+          <button
+            className={`nav-item ${activePage === 'usage' ? 'active' : ''}`}
+            onClick={() => onSelectPage('usage')}
+          >
+            <span className="nav-item-left">
+              <BarChart3 size={16} />
+              <span>API 用量</span>
             </span>
           </button>
           <button

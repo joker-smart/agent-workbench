@@ -73,6 +73,9 @@ export function validateStatusTransition(
       if (to === 'blocked' && options.explicitUserAction && options.actorType === 'user') {
         return { allowed: true, requiresConfirmation: false };
       }
+      if (to === 'done' && options.explicitUserAction && options.actorType === 'user') {
+        return { allowed: true, requiresConfirmation: true };
+      }
       return { allowed: false, requiresConfirmation: true, reason: `非法状态转换：${from} -> ${to}` };
 
     case 'in_progress':
@@ -106,6 +109,9 @@ export function validateStatusTransition(
       }
       if (to === 'planned' && options.explicitUserAction && options.actorType === 'user') {
         return { allowed: true, requiresConfirmation: false };
+      }
+      if (to === 'done' && options.explicitUserAction && options.actorType === 'user') {
+        return { allowed: true, requiresConfirmation: true };
       }
       return { allowed: false, requiresConfirmation: true, reason: `非法状态转换：${from} -> ${to}` };
 

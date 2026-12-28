@@ -338,3 +338,10 @@ CREATE TABLE IF NOT EXISTS app_settings (
   value_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS api_usage_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  api_key TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL,
+  fetched_at TEXT NOT NULL
+);

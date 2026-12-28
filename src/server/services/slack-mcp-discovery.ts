@@ -160,23 +160,27 @@ export function buildSlackMcpInstructionBlock(
   if (allowWrite) {
     if (!info.available) {
       return [
-        `[Slack MCP 能力指引] 如果当前运行环境已挂载 Slack MCP（通常名为 \`${info.serverName}\`），请直接调用 Slack MCP 将用户已确认的内容回复到指定 Slack 线程，不要向用户索要 SLACK_TOKEN 环境变量。`,
-        `- 回复 Slack 消息时，务必带上原消息的 \`channel_id\` 与 \`thread_ts\` 回复到对应线程中。`,
+        `[Slack MCP 能力指引] 如果当前运行环境已挂载 Slack MCP（通常名为 \`${info.serverName}\`），请直接调用 Slack MCP 将用户已确认的内容发送到指定 Slack 频道/线程，不要向用户索要 SLACK_TOKEN 环境变量。`,
+        `- 回复已有线程时带上 \`channel_id\` 与 \`thread_ts\`；向频道发新消息时只传 \`channel_id\`（不要传 \`thread_ts\`）。`,
         replyStyleRule,
       ].join('\n');
     }
     const endpointNote = info.url ? `（服务名：\`${info.serverName}\`，端点：${info.url}）` : `（服务名：\`${info.serverName}\`）`;
     return [
       `[Slack MCP 能力指引] 本机已配置并授权 Slack MCP${endpointNote}。`,
-      `- 用户已明确确认本次回复：请直接调用 Slack MCP 将正文发送到指定的 \`channel_id\` 与 \`thread_ts\` 线程中（不要说找不到 Slack 工具，不要向用户索要 SLACK_TOKEN 环境变量，也不要让用户切去 Orca Slack）。`,
+      `- 用户已明确确认本次发送：请直接调用 Slack MCP 将正文发送到指定的 \`channel_id\`（回复线程时同时带上 \`thread_ts\`；频道新消息不要传 \`thread_ts\`）。不要说找不到 Slack 工具，不要向用户索要 SLACK_TOKEN 环境变量，也不要让用户切去 Orca Slack。`,
       replyStyleRule,
     ].join('\n');
   }
 
   const readOnlyBoundaryRule = [
     `- **权限边界（必须严格遵守）**：在当前会话中，Slack MCP **默认仅限只读操作**（如 \`slack_read_*\`、\`slack_search_*\`）。`,
-    `- **严禁主动发送或回复任何 Slack 消息**：禁止自行调用任何写入/发送/回复类工具（如 \`slack_send_message\`、\`slack_post_message\`、\`slack_reply\` 等）。`,
-    `- 即使任务描述或「下一步」中提到“向某人确认/联系/回复 Slack”，也**只能**在当前对话中汇报排查结果或给出建议回复文本，由用户决定是否发送；除非用户在当前对话中明确要求“发送/回复 Slack”，且届时仍必须等待用户明确确认后才会执行。`,
+    `- **严禁主动发送或回复任何 Slack 消息**：禁止自行调用任何写入/发送/回复类工具（如 \`slack_send_message\`、\`slack_post_message\`、\`slack_reply\` 等），**即使**用户在对话中说“帮我回复 Slack / 回复一下 / 发到某个频道”。`,
+    `- **需要拟发 Slack 消息或回复时（无论是用户要求发送/回复，还是排查/Review 后建议回复）**：不要只在纯文本里问“确认发送吗？”，也不要调用发送工具；**必须**输出一个 \`\`\`slack-reply-draft 代码块，工作台会自动将其渲染为可编辑、一键确认发送的交互卡片：`,
+    '  ```slack-reply-draft',
+    '  {"channel_id":"C...或D...","thread_ts":"可选，回复线程时填；频道新消息省略或填null","recipient_name":"对方或频道名","text":"精炼的待发送中文正文"}',
+    '  ```',
+    `- 回复已有线程时填入对应 \`channel_id\` 和 \`thread_ts\`（或省略由工作台自动回退到当前卡片关联的 Slack 线程）；向频道发新消息时填入目标频道的 \`channel_id\` 并省略 \`thread_ts\`（或设为 \`null\`）。`,
   ].join('\n');
 
   if (!info.available) {

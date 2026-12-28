@@ -242,9 +242,9 @@ export interface SessionEvent {
 export interface SlackReplyDraftPayload {
   draft_id: string;
   card_id: string;
-  pr_url: string;
+  pr_url?: string | null;
   channel_id: string;
-  thread_ts: string;
+  thread_ts?: string | null;
   permalink?: string | null;
   recipient_name?: string;
   text: string;
@@ -389,4 +389,49 @@ export interface NaturalLanguageIntentResult {
   target_status: CoreStatus | null;
   extracted_reason: string | null;
   explanation: string;
+}
+
+export interface UsageMetricsRow {
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cache_creation_tokens?: number;
+  total_tokens: number;
+  cost: number | null;
+  actual_cost: number;
+  account_cost: number | null;
+}
+
+export interface UsageDailyRow extends UsageMetricsRow {
+  date: string;
+}
+
+export interface UsageModelRow extends UsageMetricsRow {
+  model: string;
+}
+
+export interface UsagePayload {
+  unit: string;
+  planName?: string | null;
+  isValid?: boolean | null;
+  mode?: string | null;
+  balance?: number | null;
+  remaining?: number | null;
+  usage: {
+    total: UsageMetricsRow;
+    today: UsageMetricsRow | null;
+    average_duration_ms?: number | null;
+    rpm?: number | null;
+    tpm?: number | null;
+  };
+  daily_usage: UsageDailyRow[];
+  model_stats: UsageModelRow[];
+}
+
+export interface UsageSnapshot {
+  id: number;
+  usage: UsagePayload;
+  fetched_at: string;
 }

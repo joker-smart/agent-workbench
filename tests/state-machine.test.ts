@@ -54,6 +54,15 @@ describe('State Transition Matrix (Sec 17.3)', () => {
     expect(validateStatusTransition('done', 'planned', { actorType: 'user', explicitUserAction: true }).allowed).toBe(true);
     expect(validateStatusTransition('canceled', 'planned', { actorType: 'user', explicitUserAction: true }).allowed).toBe(true);
   });
+
+  it('allows explicit user action to close planned/blocked directly to done, while forbidding agent or non-explicit transitions', () => {
+    expect(validateStatusTransition('planned', 'done', { actorType: 'user', explicitUserAction: true }).allowed).toBe(true);
+    expect(validateStatusTransition('blocked', 'done', { actorType: 'user', explicitUserAction: true }).allowed).toBe(true);
+    expect(validateStatusTransition('planned', 'done', { actorType: 'user', explicitUserAction: false }).allowed).toBe(false);
+    expect(validateStatusTransition('blocked', 'done', { actorType: 'user', explicitUserAction: false }).allowed).toBe(false);
+    expect(validateStatusTransition('planned', 'done', { actorType: 'agent' }).allowed).toBe(false);
+    expect(validateStatusTransition('blocked', 'done', { actorType: 'agent' }).allowed).toBe(false);
+  });
 });
 
 describe('Natural Language Status Intent Parser (Sec 17.3 & 20 #18)', () => {

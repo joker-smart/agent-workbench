@@ -11,6 +11,7 @@ import { CardService, VersionConflictError } from '../services/card-service.js';
 import { CodexAppServerProvider } from '../services/codex-provider.js';
 import { SessionService } from '../services/session-service.js';
 import { SlackService } from '../services/slack-service.js';
+import { UsageService, UsageServiceError } from '../services/usage-service.js';
 import { WebhookService } from '../services/webhook-service.js';
 import { WorktreeService } from '../services/worktree-service.js';
 import { nowUtcIso } from '../../shared/time.js';
@@ -29,6 +30,7 @@ export interface WorkbenchServices {
   codexProvider: CodexAppServerProvider;
   sessionService: SessionService;
   slackService: SlackService;
+  usageService: UsageService;
   webhookService: WebhookService;
 }
 
@@ -427,6 +429,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/cards/:id/sessions/start', async (req, res) => {
     try {
+      if (req.body.create_new !== undefined && typeof req.body.create_new !== 'boolean') {
+        res.status(400).json({ error: 'create_new 必须是布尔值' });
+        return;
+      }
       const allowedModes = new Set(['read_only', 'local_analysis', 'local_edit', 'external_write']);
       if (req.body.permission_mode !== undefined && !allowedModes.has(req.body.permission_mode)) {
         res.status(400).json({ error: `非法的 permission_mode：${String(req.body.permission_mode)}` });
@@ -434,6 +440,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       }
       const result = await svc.sessionService.startWorkSession({
         cardId: req.params.id,
+        createNew: req.body.create_new,
         repoPath: req.body.repo_path,
         repoPaths: req.body.repo_paths,
         baseBranch: req.body.base_branch,
@@ -790,6 +797,84 @@ export function createApiRouter(svc: WorkbenchServices): Router {
     }
   });
 
+  // --- API Usage Dashboard ---
+  const parseUsageKeyId = (raw: string): number | null => {
+    if (!/^[1-9][0-9]{0,17}$/.test(raw)) return null;
+    const id = Number(raw);
+    return Number.isSafeInteger(id) ? id : null;
+  };
+
+  router.use('/usage', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  router.get('/usage/keys', (_req, res) => {
+    try {
+      res.json({ keys: svc.usageService.listKeyIds() });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/usage/keys/:id', (req, res) => {
+    const keyId = parseUsageKeyId(req.params.id);
+    if (keyId === null) {
+      res.status(404).json({ error: 'Saved key not found' });
+      return;
+    }
+    try {
+      const snapshot = svc.usageService.getSnapshot(keyId);
+      if (!snapshot) {
+        res.status(404).json({ error: 'Saved key not found' });
+        return;
+      }
+      res.json(snapshot);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/usage/sync', async (req, res) => {
+    try {
+      const authHeader = String(req.header('authorization') ?? '');
+      const snapshot = await svc.usageService.syncWithAuthHeader(authHeader);
+      res.json(snapshot);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/usage/keys/:id/sync', async (req, res) => {
+    const keyId = parseUsageKeyId(req.params.id);
+    if (keyId === null) {
+      res.status(404).json({ error: 'Saved key not found' });
+      return;
+    }
+    try {
+      const snapshot = await svc.usageService.syncSavedKey(keyId);
+      res.json(snapshot);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/usage/keys/:id/models', async (req, res) => {
+    const keyId = parseUsageKeyId(req.params.id);
+    if (keyId === null) {
+      res.status(404).json({ error: 'Saved key not found' });
+      return;
+    }
+    const startDate = typeof req.query.start_date === 'string' ? req.query.start_date : '';
+    const endDate = typeof req.query.end_date === 'string' ? req.query.end_date : '';
+    try {
+      const models = await svc.usageService.fetchModelsForRange(keyId, startDate, endDate);
+      res.json({ models });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
   // --- Signed Webhooks (Sec 10.2 & 19.4) ---
   router.post('/webhooks/:source', async (req, res) => {
     try {
@@ -828,6 +913,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 }
 
 function handleError(res: Response, err: unknown): void {
+  if (err instanceof UsageServiceError) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
   if (err instanceof VersionConflictError) {
     res.status(409).json({
       error: err.message,

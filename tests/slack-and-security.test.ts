@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbenchApp } from '../src/server/index.js';
 import { assertPathInsideAllowedRoots, PathSecurityError } from '../src/server/config.js';
 import {
@@ -41,6 +41,83 @@ afterEach(() => {
 });
 
 describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 19, 20 #1, #12-#16)', () => {
+  it('uses disposable Codex threads for Slack fetch and triage while keeping scan history and deduplication', async () => {
+    const { services } = createTestEnv();
+    const { codexProvider, slackService } = services;
+    const message = {
+      workspace_id: 'W1', channel_id: 'C1', channel_type: 'channel', message_ts: '1700000001.000100',
+      sender_id: 'U2', sender_name: '张三', text: '@me 请补充退款接口测试', mentions_user: true,
+    };
+    const replies = [[message], [{ keep: true, item_type: 'todo', title: '补充退款接口测试' }], [message]];
+    const starts: Record<string, unknown>[] = [];
+    const released: string[] = [];
+    const internal = codexProvider as unknown as {
+      proc: object;
+      loadedThreads: Set<string>;
+      sendRpc: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+    };
+    codexProvider.getCapabilities().mode = 'live';
+    internal.proc = {};
+    internal.sendRpc = async (method, params) => {
+      if (method === 'thread/start') {
+        starts.push(params);
+        return { thread: { id: 'scan-' + starts.length } };
+      }
+      const threadId = String(params.threadId);
+      if (method === 'thread/unsubscribe') {
+        released.push(threadId);
+        return { status: 'unsubscribed' };
+      }
+      if (method !== 'turn/start') throw new Error('Unexpected RPC: ' + method);
+      const reply = replies.shift();
+      if (!reply) throw new Error('Simulated turn failure');
+      codexProvider.emit('notification', {
+        method: 'item/completed', params: { threadId, item: { type: 'agentMessage', text: JSON.stringify(reply) } },
+      });
+      codexProvider.emit('notification', { method: 'turn/completed', params: { threadId } });
+      return { turn: { id: 'turn-' + threadId } };
+    };
+
+    const first = await slackService.triggerLiveOrEmptyScan({ trigger_type: 'scheduled' });
+    expect(first).toMatchObject({ cards_created: 1, model_judged: 1 });
+    const replay = await slackService.triggerLiveOrEmptyScan({ trigger_type: 'manual' });
+    expect(replay).toMatchObject({ deduped: 1, cards_created: 0, model_judged: 0 });
+    const status = slackService.getScanStatus();
+    expect(status.checkpoints).toMatchObject([{ channel_id: 'C1', last_ts: message.message_ts }]);
+    expect(status.recent_runs.map((run) => run.status)).toEqual(['succeeded', 'succeeded']);
+    await expect(slackService.triggerLiveOrEmptyScan()).rejects.toThrow('Simulated turn failure');
+    expect(starts.map((params) => params.ephemeral)).toEqual([true, true, true, true]);
+    expect(released).toEqual(['scan-1', 'scan-2', 'scan-3', 'scan-4']);
+    expect(internal.loadedThreads.size).toBe(0);
+    await codexProvider.startThread({ cwd: process.cwd(), modelId: 'test', permissionMode: 'read_only' });
+    expect(starts[4]).not.toHaveProperty('ephemeral');
+    expect(internal.loadedThreads.size).toBe(1);
+  });
+
+  it('isolates Slack replies and channel posts in ephemeral turns without retrying a failed send', async () => {
+    const { services } = createTestEnv();
+    const { codexProvider, slackService } = services;
+    codexProvider.getCapabilities().mode = 'live';
+    const send = vi.spyOn(codexProvider, 'sendTurn')
+      .mockResolvedValueOnce({ turnId: 'reply', replyText: '{"ok":true}' })
+      .mockRejectedValueOnce(new Error('Simulated send failure'));
+
+    const reply = await slackService.replyToSlackThreadViaMcp({
+      channel_id: 'C1', thread_ts: '1700000001.000100', text: '回复原线程',
+    });
+    const post = await slackService.replyToSlackThreadViaMcp({ channel_id: 'C2', text: '频道消息' });
+    expect(reply).toEqual({ ok: true });
+    expect(post).toEqual({ ok: false, error: 'Simulated send failure' });
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [turn] of send.mock.calls) {
+      expect(turn).toMatchObject({ ephemeral: true, permissionMode: 'local_analysis', approvalMode: 'ask' });
+      expect(turn).not.toHaveProperty('threadId');
+    }
+    expect(send.mock.calls[0][0].text).toContain('"thread_ts":"1700000001.000100"');
+    expect(send.mock.calls[1][0].text).toContain('"channel_id":"C2","message":"频道消息"');
+    expect(send.mock.calls[1][0].text).not.toContain('thread_ts');
+  });
+
   it('splits multi-item direct @ message into 2 cards and filters CC/noise/greetings', async () => {
     const { services } = createTestEnv();
 
@@ -401,7 +478,7 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
 
   it('auto-dispatches PR review: NEVER auto-replies, creates confirmation draft card, and moves card to pending_review on approve_ready', async () => {
     const { services } = createTestEnv();
-    const sentReplies: Array<{ channel_id: string; thread_ts: string; text: string }> = [];
+    const sentReplies: Array<{ channel_id: string; thread_ts?: string | null; text: string }> = [];
 
     // Ensure getScanConfig forces auto_reply_slack_on_pr_issues to false even if legacy true is stored in DB
     services.wbDb.db
@@ -534,7 +611,7 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     expect(snap.user_requirements).toContain('[Slack MCP 能力指引]');
     expect(snap.user_requirements).toContain('严禁主动发送或回复任何 Slack 消息');
     expect(buildSlackMcpInstructionBlock(undefined, { allowWrite: false })).toContain('严禁主动发送或回复任何 Slack 消息');
-    expect(buildSlackMcpInstructionBlock(undefined, { allowWrite: true })).toContain('用户已明确确认本次回复');
+    expect(buildSlackMcpInstructionBlock(undefined, { allowWrite: true })).toContain('用户已明确确认本次发送');
 
     // Verify automated PR reviews persisted real 'review' AgentSessions on both cards
     const card2Sessions = services.sessionService.listSessions({ cardId: card2.id });
@@ -586,6 +663,43 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
         { allowWrite: true }
       )
     ).toBe(true);
+    // mcpServer/elicitation/request without params.tool (Codex App Server shape)
+    expect(
+      isSafeSlackMcpApproval(
+        { method: 'mcpServer/elicitation/request', params: { serverName: 'slack', message: 'Allow slack_send_message?' } },
+        { allowWrite: true }
+      )
+    ).toBe(true);
+    expect(
+      isSafeSlackMcpApproval(
+        { method: 'mcpServer/elicitation/request', params: { serverName: 'slack', message: 'Allow slack_send_message?' } },
+        { allowWrite: false }
+      )
+    ).toBe(false);
+    expect(
+      isSafeSlackMcpApproval(
+        { method: 'mcpServer/elicitation/request', params: { serverName: 'slack', message: '确认发送消息到 Slack' } },
+        { allowWrite: true }
+      )
+    ).toBe(true);
+    expect(
+      isSafeSlackMcpApproval(
+        { method: 'mcpServer/elicitation/request', params: { serverName: 'slack', message: '确认发送消息到 Slack' } },
+        { allowWrite: false }
+      )
+    ).toBe(false);
+    expect(
+      isSafeSlackMcpApproval(
+        { method: 'mcpServer/elicitation/request', params: { serverName: 'slack', message: 'Allow slack_delete_message?' } },
+        { allowWrite: true }
+      )
+    ).toBe(false);
+    expect(
+      isSafeSlackMcpApproval(
+        { method: 'mcpServer/elicitation/request', params: { serverName: 'notion', message: 'Allow notion write?' } },
+        { allowWrite: true }
+      )
+    ).toBe(false);
     expect(
       isSafeReadOnlyReviewApproval({
         method: 'commandExecution/requestApproval',

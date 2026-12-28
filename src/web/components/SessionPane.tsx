@@ -22,6 +22,7 @@ import type {
 } from '@shared/types';
 import { formatDisplayTime } from '@shared/time';
 import { api } from '../api/client';
+import { sessionNumber } from '../session-label';
 import { MarkdownView } from './MarkdownView';
 
 interface SessionPaneProps {
@@ -447,6 +448,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             >
               {card?.title ?? session.card_id}
             </span>
+            {sessionNumber(card, session.id)}
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
@@ -589,14 +591,19 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                   : status === 'failed'
                     ? 'var(--color-danger)'
                     : '#92400E';
+            const isThreadReply = Boolean(draftPayload.thread_ts);
             const statusLabel =
               status === 'sent'
-                ? '✅ 已回复 Slack'
+                ? isThreadReply
+                  ? '✅ 已回复 Slack'
+                  : '✅ 已发送 Slack 消息'
                 : status === 'dismissed'
                   ? '已暂不回复'
                   : status === 'failed'
-                    ? '⚠️ Slack 回复发送失败'
-                    : '待确认回复 Slack';
+                    ? '⚠️ Slack 发送失败'
+                    : isThreadReply
+                      ? '待确认回复 Slack'
+                      : '待确认发送 Slack 消息';
 
             return (
               <div
@@ -710,7 +717,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                         }
                       }}
                     >
-                      {busy ? '发送中...' : status === 'failed' ? '重试发送 Slack' : '一键确认回复 Slack'}
+                      {busy
+                        ? '发送中...'
+                        : status === 'failed'
+                          ? '重试发送 Slack'
+                          : isThreadReply
+                            ? '一键确认回复 Slack'
+                            : '一键确认发送 Slack'}
                     </button>
                     <button
                       type="button"
@@ -896,7 +909,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             )}
             {liveStream?.reply && (
               <div className="msg-agent-text">
-                <MarkdownView content={formatAgentMessageForDisplay(liveStream.reply)} />
+                <MarkdownView content={formatAgentMessageForDisplay(liveStream.reply, true)} />
               </div>
             )}
           </div>
@@ -1111,7 +1124,17 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   );
 };
 
-function formatAgentMessageForDisplay(raw: string): string {
+function formatAgentMessageForDisplay(raw: string, isStreaming = false): string {
+  // Replace complete or in-progress ```slack-reply-draft fenced blocks ONLY during live streaming
+  // so raw JSON never flashes before SessionService persists the interactive card.
+  if (isStreaming && /```slack-reply-draft/i.test(raw)) {
+    raw = raw
+      .replace(/```slack-reply-draft[\s\S]*?```/gi, '\n\n_正在生成 Slack 回复确认卡片..._\n\n')
+      .replace(/```slack-reply-draft[\s\S]*$/i, '\n\n_正在生成 Slack 回复确认卡片..._')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
   const verdictIdx = raw.indexOf('"verdict"');
   if (verdictIdx < 0) return raw;
 

@@ -28,6 +28,26 @@ afterEach(() => {
 });
 
 describe('Agent Sessions & Parallel Worktrees (Sec 18 & 20 #3, #4, #8, #9, #17)', () => {
+  it('keeps concurrent explicit sessions on one card in distinct worktrees and deduplicates retries', async () => {
+    const { rootDir, repoDir } = createGitRepoInTemp();
+    const { services } = createWorkbenchApp({ dataDir: path.join(rootDir, 'data'), allowedRoots: [rootDir] });
+    try {
+      const { card } = services.cardService.createCard({ title: '同卡并行', status: 'planned' });
+      const start = (idempotencyKey: string) => services.sessionService.startWorkSession({
+        cardId: card.id, repoPath: repoDir, permissionMode: 'local_edit', createNew: true, idempotencyKey,
+      });
+      const [first, second, retry] = await Promise.all([start('first'), start('second'), start('second')]);
+      expect(first.session.worktree_path).not.toBe(second.session.worktree_path);
+      expect(first.session.branch).not.toBe(second.session.branch);
+      expect(second.snapshot.user_requirements).toContain(second.session.branch);
+      expect(retry.session.id).toBe(second.session.id);
+      expect(retry.reused).toBe(true);
+      expect(services.cardService.getCard(card.id)?.session_refs).toEqual([first.session.id, second.session.id]);
+    } finally {
+      services.wbDb.close();
+    }
+  });
+
   it('creates isolated worktrees for two concurrent tasks on the same repo without overwriting each other', async () => {
     const { rootDir, repoDir } = createGitRepoInTemp();
     const { services } = createWorkbenchApp({ dataDir: path.join(rootDir, 'data'), allowedRoots: [rootDir] });

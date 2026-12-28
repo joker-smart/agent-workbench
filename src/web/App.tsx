@@ -7,6 +7,7 @@ import { SessionPane } from './components/SessionPane';
 import { CardDetailModal } from './components/CardDetailModal';
 import { NewCardModal } from './components/NewCardModal';
 import { SettingsView } from './components/SettingsView';
+import { UsageView } from './components/UsageView';
 
 export const App: React.FC = () => {
   const [activePage, setActivePage] = useState<ActivePage>('board');
@@ -205,6 +206,8 @@ export const App: React.FC = () => {
             onMoveCard={handleMoveCard}
           />
         )}
+
+        {activePage === 'usage' && <UsageView />}
 
         {activePage === 'settings' && <SettingsView board={currentBoard} onBoardUpdated={refreshData} />}
       </main>

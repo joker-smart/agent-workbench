@@ -9,6 +9,7 @@ import {
   GitBranch,
   Paperclip,
   Play,
+  Plus,
   Send,
   Trash2,
   X,
@@ -25,6 +26,7 @@ import type {
 } from '@shared/types';
 import { formatDisplayTime } from '@shared/time';
 import { api } from '../api/client';
+import { sessionNumber } from '../session-label';
 import { MarkdownView } from './MarkdownView';
 
 interface CardDetailModalProps {
@@ -44,6 +46,14 @@ const STATUS_LABELS: Record<CoreStatus, string> = {
   canceled: '已取消',
 };
 
+function getEditableDescription(card: Card): string {
+  const summary = card.summary.trim();
+  const description = card.description.trim();
+  if (!summary || summary === description) return description || summary;
+  if (!description) return summary;
+  return `${summary}\n\n${description}`;
+}
+
 export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   cardId,
   capabilities,
@@ -60,12 +70,21 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [timelineDesc, setTimelineDesc] = useState(true);
   const [sourcesExpanded, setSourcesExpanded] = useState(false);
   const [startingPrReview, setStartingPrReview] = useState(false);
-  const [showStartConfirm, setShowStartConfirm] = useState(false);
+  const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
+  const [startRequest, setStartRequest] = useState<{ create_new: boolean; idempotency_key?: string } | null>(null);
+  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [startingSession, setStartingSession] = useState(false);
+  const [editingContent, setEditingContent] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftDescription, setDraftDescription] = useState('');
+  const [savingContent, setSavingContent] = useState(false);
   const [allRepos, setAllRepos] = useState<RepoIndexEntry[]>([]);
   const [selectedRepoPaths, setSelectedRepoPaths] = useState<string[]>([]);
   const [matchedMap, setMatchedMap] = useState<Map<string, string[]>>(new Map());
   const [statusError, setStatusError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const sessionActionsRef = useRef<HTMLDivElement>(null);
+  const sessionToggleRef = useRef<HTMLButtonElement>(null);
 
   const loadSeqRef = useRef(0);
 
@@ -93,7 +112,12 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     setAttachments([]);
     setCommentText('');
     setEventFilter('');
-    setShowStartConfirm(false);
+    setSessionMenuOpen(false);
+    setStartRequest(null);
+    setEditingContent(false);
+    setDraftTitle('');
+    setDraftDescription('');
+    setSavingContent(false);
     setStatusError(null);
     if (cardId) {
       loadDetail(cardId);
@@ -106,17 +130,42 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   useEffect(() => {
     if (!cardId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
+      if (e.key !== 'Escape') return;
+      if (sessionMenuOpen) {
+        setSessionMenuOpen(false);
+        sessionToggleRef.current?.focus();
+      } else {
+        onCloseRef.current();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cardId]);
+  }, [cardId, sessionMenuOpen]);
+
+  useEffect(() => {
+    if (!sessionMenuOpen) return;
+    const dismiss = (event: Event) => {
+      if (!sessionActionsRef.current?.contains(event.target as Node)) setSessionMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('focusin', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('focusin', dismiss);
+    };
+  }, [sessionMenuOpen]);
 
   useEffect(() => {
     if (cardId && card) {
       panelRef.current?.focus();
     }
   }, [cardId, Boolean(card)]);
+
+  useEffect(() => {
+    if (!card || editingContent) return;
+    setDraftTitle(card.title);
+    setDraftDescription(getEditableDescription(card));
+  }, [card, editingContent]);
 
   if (!cardId || !card) return null;
 
@@ -161,6 +210,54 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     }
   };
 
+  const handleStartContentEdit = () => {
+    setDraftTitle(card.title);
+    setDraftDescription(getEditableDescription(card));
+    setStatusError(null);
+    setEditingContent(true);
+  };
+
+  const handleSaveContent = async () => {
+    if (savingContent) return false;
+    const title = draftTitle.trim();
+    if (!title) {
+      setStatusError('任务标题不能为空');
+      return false;
+    }
+    const description = draftDescription.trim();
+    if (title === card.title.trim() && !card.summary.trim() && description === card.description.trim()) {
+      setEditingContent(false);
+      return true;
+    }
+    setStatusError(null);
+    setSavingContent(true);
+    try {
+      await api.updateCard(card.id, {
+        title,
+        summary: '',
+        description,
+        expected_version: card.version,
+      });
+      setEditingContent(false);
+      await loadDetail();
+      onRefreshBoard();
+      return true;
+    } catch (err) {
+      setStatusError((err as Error).message);
+      return false;
+    } finally {
+      setSavingContent(false);
+    }
+  };
+
+  const handleCloseDetail = async () => {
+    if (editingContent) {
+      const saved = await handleSaveContent();
+      if (!saved) return;
+    }
+    onClose();
+  };
+
   const handleAddComment = async () => {
     if (!commentText.trim()) return;
     await api.addComment(card.id, commentText.trim());
@@ -170,22 +267,27 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   };
 
   const handleStartSession = async () => {
+    if (!startRequest || loadingRepos || startingSession) return;
+    setStartingSession(true);
     setStatusError(null);
     try {
       const savedApproval = window.localStorage.getItem('workbench:approval_mode') || 'full';
       const res = await api.startWorkSession(card.id, {
+        ...startRequest,
         repo_paths: selectedRepoPaths,
         skip_worktree: true,
         permission_mode: 'local_edit',
         approval_mode: savedApproval,
       });
-      setShowStartConfirm(false);
+      setStartRequest(null);
       await loadDetail();
       onRefreshBoard();
       onSelectSession(res.session);
       onClose();
     } catch (err) {
       setStatusError((err as Error).message);
+    } finally {
+      setStartingSession(false);
     }
   };
 
@@ -210,16 +312,16 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     }
   };
 
-  const handleOpenOrStartClick = async () => {
-    const existing =
-      sessions.find((s) => s.session_kind === 'work' && s.status !== 'closed' && !s.archived) ??
-      sessions.find((s) => s.status !== 'closed' && !s.archived);
-    if (existing) {
-      onSelectSession(existing);
-      onClose();
-      return;
-    }
-    setShowStartConfirm(true);
+  const availableSessions = sessions.filter((s) => s.status !== 'closed' && !s.archived);
+  const existingSession = availableSessions.find((s) => s.session_kind === 'work') ?? availableSessions[0];
+
+  const showRepoPicker = async (createNew: boolean) => {
+    setSessionMenuOpen(false);
+    setStatusError(null);
+    setStartRequest(createNew ? { create_new: true, idempotency_key: crypto.randomUUID() } : { create_new: false });
+    setLoadingRepos(true);
+    setAllRepos([]);
+    setSelectedRepoPaths([]);
     try {
       const [idxRes, matchRes] = await Promise.all([
         api.getRepoIndex(),
@@ -243,6 +345,18 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     } catch {
       setAllRepos([]);
       setSelectedRepoPaths([]);
+    } finally {
+      setLoadingRepos(false);
+    }
+  };
+
+  const handleOpenOrStartClick = () => {
+    setSessionMenuOpen(false);
+    if (existingSession) {
+      onSelectSession(existingSession);
+      onClose();
+    } else {
+      void showRepoPicker(false);
     }
   };
 
@@ -265,13 +379,32 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`任务详情 ${card.title}`}>
-      <div className="detail-panel" ref={panelRef} tabIndex={-1}>
+      <div
+        className="detail-panel"
+        ref={panelRef}
+        tabIndex={-1}
+        onMouseLeave={editingContent ? handleSaveContent : undefined}
+      >
         <div className="detail-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
             <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{card.id}</span>
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {card.title}
-            </h2>
+            {editingContent ? (
+              <input
+                className="input-control"
+                aria-label="任务标题"
+                value={draftTitle}
+                onChange={(e) => setDraftTitle(e.target.value)}
+                style={{ width: 'min(900px, 55vw)', minWidth: 420, flex: '0 1 900px', fontSize: 18, fontWeight: 600 }}
+              />
+            ) : (
+              <h2
+                title="双击编辑任务"
+                onDoubleClick={handleStartContentEdit}
+                style={{ margin: 0, fontSize: 18, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'text' }}
+              >
+                {card.title}
+              </h2>
+            )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {card.status === 'pending_review' && (
@@ -292,11 +425,33 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 <span>{startingPrReview ? '启动审核中...' : '开始审核 PR'}</span>
               </button>
             )}
-            <button className="btn-dark" style={{ minHeight: 36 }} onClick={handleOpenOrStartClick}>
-              <Play size={15} />
-              <span>{sessions.some((s) => s.status !== 'closed') ? '打开会话' : '启动会话'}</span>
-            </button>
-            <button className="icon-btn" aria-label="关闭任务详情" onClick={onClose}>
+            <div className="card-session-actions" ref={sessionActionsRef}>
+              <button className="btn-dark" disabled={startingSession} onClick={handleOpenOrStartClick}>
+                <Play size={15} />
+                {existingSession ? '打开会话' : '启动会话'}
+              </button>
+              {existingSession && (
+                <button
+                  ref={sessionToggleRef}
+                  className="btn-dark"
+                  aria-label="更多会话操作"
+                  aria-expanded={sessionMenuOpen}
+                  disabled={startingSession}
+                  onClick={() => setSessionMenuOpen((open) => !open)}
+                >
+                  <ChevronDown size={16} />
+                </button>
+              )}
+              {sessionMenuOpen && (
+                <div className="card-session-menu">
+                  <button onClick={() => showRepoPicker(true)}>
+                    <Plus size={16} />
+                    新建会话
+                  </button>
+                </div>
+              )}
+            </div>
+            <button className="icon-btn" aria-label="关闭任务详情" onClick={handleCloseDetail}>
               <X size={20} />
             </button>
           </div>
@@ -308,20 +463,21 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           </div>
         )}
 
-        {showStartConfirm && (
+        {startRequest && (
           <div style={{ padding: '16px 24px', background: 'var(--color-primary-soft)', borderBottom: '1px solid var(--color-border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
               <div>
-                <div style={{ fontWeight: 600 }}>选择本次会话关联的仓库（支持多选）</div>
+                <div style={{ fontWeight: 600 }}>选择{startRequest.create_new ? '新会话' : '本次会话'}关联的仓库（支持多选）</div>
                 <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 2 }}>
                   已按任务内容智能勾选关联仓库；可随时增减，也可全部不选直接开聊。Worktree 策略由设置中的内置提示词统一控制。
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button className="btn-primary" onClick={handleStartSession}>
-                  确认启动{selectedRepoPaths.length > 0 ? ` (${selectedRepoPaths.length})` : ''}
+                <button className="btn-primary" disabled={loadingRepos || startingSession} onClick={handleStartSession}>
+                  {loadingRepos ? '加载仓库中…' : startingSession ? '启动中…' : '确认启动'}
+                  {selectedRepoPaths.length > 0 ? ` (${selectedRepoPaths.length})` : ''}
                 </button>
-                <button className="btn-secondary" onClick={() => setShowStartConfirm(false)}>取消</button>
+                <button className="btn-secondary" disabled={startingSession} onClick={() => setStartRequest(null)}>取消</button>
               </div>
             </div>
 
@@ -366,9 +522,24 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           {/* Left: Description, Sources, Append-Only Timeline & Composer */}
           <div className="detail-main">
             <div className="detail-scroll">
-              <div>
+              <div
+                onDoubleClick={editingContent ? undefined : handleStartContentEdit}
+                title={editingContent ? undefined : '双击编辑任务'}
+                style={{ cursor: editingContent ? undefined : 'text' }}
+              >
                 <div className="rail-field-label">任务描述与摘要</div>
-                {card.description || card.summary ? (
+                {editingContent ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <textarea
+                      className="composer-textarea"
+                      aria-label="任务描述"
+                      placeholder="补充背景、范围、完成标准或链接..."
+                      value={draftDescription}
+                      onChange={(e) => setDraftDescription(e.target.value)}
+                      style={{ minHeight: 220 }}
+                    />
+                  </div>
+                ) : card.description || card.summary ? (
                   <MarkdownView content={card.description || card.summary} />
                 ) : (
                   <div style={{ fontSize: 14, color: 'var(--color-text-tertiary)' }}>暂无详细描述</div>
@@ -562,7 +733,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-                      <strong>Codex 会话</strong>
+                      <strong>Codex 会话{sessionNumber(card, s.id)}</strong>
                       <span>{s.status}</span>
                     </div>
                     {s.branch && (
