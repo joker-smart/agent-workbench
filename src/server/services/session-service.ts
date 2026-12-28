@@ -11,13 +11,14 @@ import type {
   SessionEvent,
   SessionKind,
   SessionStatus,
+  SlackReplyDraftPayload,
   TaskContextSnapshot,
 } from '../../shared/types.js';
 import { parseNaturalLanguageStatusIntent } from '../../shared/state-machine.js';
 import { nowUtcIso } from '../../shared/time.js';
 import { BoardService } from './board-service.js';
 import { CardService } from './card-service.js';
-import { CodexAppServerProvider } from './codex-provider.js';
+import { buildServerRequestApprovalResult, CodexAppServerProvider } from './codex-provider.js';
 import { WorktreeService } from './worktree-service.js';
 import { buildSlackMcpInstructionBlock } from './slack-mcp-discovery.js';
 import { assertPathInsideAllowedRoots } from '../config.js';
@@ -42,6 +43,7 @@ export interface LiveStreamState {
   reply: string;
   pending_approval: PendingApproval | null;
   started_at: string;
+  approval_mode?: ApprovalMode;
 }
 
 export class SessionService extends EventEmitter {
@@ -70,29 +72,58 @@ export class SessionService extends EventEmitter {
           return;
         }
         const matchingSession = this.findSessionByThreadId(threadId);
-        if (!matchingSession || matchingSession.session_kind !== 'work') {
-          // If no matching work session found (including read-only sub-sessions), decline safely so app-server doesn't hang
-          this.codexProvider.respondToServerRequest(req.requestId, { decision: 'decline' });
+        const isFileEditRequest = req.method.includes('fileChange') || req.method.includes('Patch');
+        const canSurfaceApproval =
+          Boolean(matchingSession) &&
+          (matchingSession!.session_kind === 'work' ||
+            (matchingSession!.session_kind === 'review' && !isFileEditRequest));
+        if (!canSurfaceApproval || !matchingSession) {
+          // If no matching approvable session found (including read-only question sub-sessions), decline safely so app-server doesn't hang
+          this.codexProvider.respondToServerRequest(
+            req.requestId,
+            buildServerRequestApprovalResult(req.method, 'decline')
+          );
           return;
         }
 
         const cmd = String(
-          req.params?.command ??
+          req.params?.message ??
+            req.params?.command ??
             (req.params?.parsedCmd as Record<string, unknown>)?.command ??
             req.params?.reason ??
             req.method
         );
+        const isMcpApproval =
+          req.method === 'mcpServer/elicitation/request' ||
+          req.method.toLowerCase().includes('mcp');
+        const serverName = String(req.params?.serverName ?? req.params?.server ?? 'mcp');
+        const toolName = String(req.params?.toolName ?? req.params?.tool ?? req.params?.name ?? '');
+        const isSlackMcp =
+          isMcpApproval &&
+          (serverName.toLowerCase().includes('slack') || toolName.toLowerCase().includes('slack'));
+
         const approval: PendingApproval = {
           request_id: req.requestId,
           method: req.method,
-          title: req.method.includes('fileChange') || req.method.includes('Patch')
-            ? 'Codex 请求修改文件'
-            : 'Codex 请求执行命令',
+          title: isSlackMcp
+            ? `确认执行 Slack MCP 操作${toolName ? `（${toolName}）` : ''}`
+            : isMcpApproval
+              ? `MCP 工具请求确认（${serverName}）`
+              : req.method.includes('fileChange') || req.method.includes('Patch')
+                ? 'Codex 请求修改文件'
+                : 'Codex 请求执行命令',
           detail: cmd,
           created_at: nowUtcIso(),
         };
 
         const st = this.liveStreams.get(matchingSession.id);
+        if (st?.approval_mode === 'full' && !isMcpApproval) {
+          this.codexProvider.respondToServerRequest(
+            req.requestId,
+            buildServerRequestApprovalResult(req.method, 'accept')
+          );
+          return;
+        }
         if (st) {
           st.pending_approval = approval;
         }
@@ -110,14 +141,17 @@ export class SessionService extends EventEmitter {
   public respondToApproval(sessionId: string, requestId: number | string, decision: 'accept' | 'decline'): AgentSession {
     const session = this.getSession(sessionId);
     if (!session) throw new Error(`会话不存在：${sessionId}`);
-    if (session.session_kind !== 'work') {
+    if (session.session_kind !== 'work' && session.session_kind !== 'review') {
       throw new Error('只读子会话不允许执行审批操作');
     }
     const st = this.liveStreams.get(sessionId);
     if (!st?.pending_approval || String(st.pending_approval.request_id) !== String(requestId)) {
       throw new Error(`无效或已过期的审批请求 ID：${requestId}`);
     }
-    this.codexProvider.respondToServerRequest(requestId, { decision });
+    this.codexProvider.respondToServerRequest(
+      requestId,
+      buildServerRequestApprovalResult(st.pending_approval.method, decision)
+    );
     st.pending_approval = null;
     this.updateSessionStatus(sessionId, 'running');
     this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
@@ -144,6 +178,14 @@ export class SessionService extends EventEmitter {
     const session = this.getSession(sessionId);
     if (!session) throw new Error(`会话不存在：${sessionId}`);
     const live = this.liveStreams.get(sessionId);
+    if (live?.pending_approval) {
+      this.codexProvider.respondToServerRequest(
+        live.pending_approval.request_id,
+        buildServerRequestApprovalResult(live.pending_approval.method, 'decline')
+      );
+      live.pending_approval = null;
+      this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
+    }
     await this.codexProvider.interruptTurn(session.provider_thread_id ?? session.id, live?.turn_id);
     this.liveStreams.delete(sessionId);
     this.updateSessionStatus(sessionId, 'idle');
@@ -290,7 +332,12 @@ export class SessionService extends EventEmitter {
     const reasoningEffort =
       input.reasoningEffort ?? String(codexProfile?.reasoning_params?.reasoning_effort ?? 'medium');
 
-    const allowedRoots = this.worktreeService.getAllowedRoots();
+    const homeDir = path.resolve(os.homedir());
+    const configuredRepoRoots = this.boardService
+      .getRepoIndex()
+      .map((r) => path.resolve(r.path.trim()))
+      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
 
     const selectedRepos = Array.from(
       new Set([
@@ -570,7 +617,12 @@ export class SessionService extends EventEmitter {
     }
 
     // Enforce allowedRoots on image paths & validate skill paths (P0 path-escape protection)
-    const allowedRoots = this.worktreeService.getAllowedRoots();
+    const homeDir = path.resolve(os.homedir());
+    const configuredRepoRoots = this.boardService
+      .getRepoIndex()
+      .map((r) => path.resolve(r.path.trim()))
+      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
     const safeImages = (input.images ?? []).map((imgPath) => assertPathInsideAllowedRoots(imgPath, allowedRoots));
     const advertisedSkillPaths = new Set(
       this.codexProvider
@@ -610,7 +662,7 @@ export class SessionService extends EventEmitter {
     let intentResult: ReturnType<typeof parseNaturalLanguageStatusIntent> | null = null;
     let statusChangedTo: string | null = null;
 
-    if (session.session_kind === 'work') {
+    if (session.session_kind === 'work' || session.session_kind === 'review') {
       intentResult = parseNaturalLanguageStatusIntent(input.text, card.status);
       if (intentResult.intent !== 'none' && intentResult.intent !== 'read_only' && intentResult.intent !== 'negated_complete') {
         this.cardService.appendSystemEvent(card.id, 'intent_detected', {
@@ -659,6 +711,27 @@ export class SessionService extends EventEmitter {
           this.appendSessionEvent(sessionId, 'intent_suggestion', { ...intentResult });
         }
       }
+
+      // Auto-resume blocked card to in_progress when user sends a follow-up instruction in work/review session
+      if (
+        !statusChangedTo &&
+        card.status === 'blocked' &&
+        intentResult.intent !== 'block' &&
+        intentResult.intent !== 'read_only'
+      ) {
+        try {
+          this.cardService.transitionStatus(card.id, 'in_progress', {
+            actor_type: 'user',
+            actor_name: '我',
+            source: `session:${sessionId}`,
+            reason: '用户在会话中继续推进任务，自动从阻塞中恢复为进行中',
+            explicit_user_action: true,
+          });
+          statusChangedTo = 'in_progress';
+        } catch {
+          // ignore
+        }
+      }
     }
 
     this.updateSessionStatus(sessionId, 'running', {
@@ -676,18 +749,47 @@ export class SessionService extends EventEmitter {
 
     // Live streaming mode (non-blocking HTTP + real-time SSE + steer/interrupt support)
     if (caps.mode === 'live') {
-      const wasRunning = this.liveStreams.has(sessionId);
-      const streamState: LiveStreamState = {
-        session_id: sessionId,
-        turn_id: '',
-        reasoning: '',
-        tools: [],
-        reply: '',
-        pending_approval: null,
-        started_at: nowUtcIso(),
+      const prevStream = this.liveStreams.get(sessionId);
+      const wasRunning = Boolean(prevStream);
+      const hadPendingApproval = Boolean(prevStream?.pending_approval);
+      const effectiveApprovalMode: ApprovalMode | undefined =
+        session.session_kind === 'work' || session.session_kind === 'review'
+          ? (input.approvalMode ?? 'full')
+          : undefined;
+
+      if (prevStream?.pending_approval) {
+        this.codexProvider.respondToServerRequest(
+          prevStream.pending_approval.request_id,
+          buildServerRequestApprovalResult(prevStream.pending_approval.method, 'decline')
+        );
+        prevStream.pending_approval = null;
+        this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
+        await this.codexProvider.interruptTurn(session.provider_thread_id ?? session.id, prevStream.turn_id || undefined);
+      }
+
+      let newTurnStarted = false;
+      const resetLiveStream = (): LiveStreamState => {
+        newTurnStarted = true;
+        const next: LiveStreamState = {
+          session_id: sessionId,
+          turn_id: '',
+          reasoning: '',
+          tools: [],
+          reply: '',
+          pending_approval: null,
+          started_at: nowUtcIso(),
+          approval_mode: effectiveApprovalMode,
+        };
+        this.liveStreams.set(sessionId, next);
+        this.emit('session_stream', { session_id: sessionId, kind: 'started', state: next });
+        return next;
       };
-      this.liveStreams.set(sessionId, streamState);
-      this.emit('session_stream', { session_id: sessionId, kind: 'started', state: streamState });
+
+      if (!wasRunning || hadPendingApproval) {
+        resetLiveStream();
+      } else if (prevStream) {
+        prevStream.approval_mode = effectiveApprovalMode;
+      }
 
       try {
         const startRes = await this.codexProvider.startTurnStreaming({
@@ -697,11 +799,19 @@ export class SessionService extends EventEmitter {
           contextPrefix,
           modelId,
           effort: input.reasoningEffort ?? session.reasoning_effort ?? 'medium',
-          permissionMode: session.session_kind === 'work' ? session.permission_mode : 'read_only',
-          approvalMode: session.session_kind === 'work' ? input.approvalMode : undefined,
+          permissionMode:
+            session.session_kind === 'work' || session.session_kind === 'review'
+              ? session.permission_mode
+              : 'read_only',
+          approvalMode: effectiveApprovalMode,
           skills: safeSkills,
           images: safeImages,
-          steerIfRunning: wasRunning,
+          steerIfRunning: wasRunning && !hadPendingApproval,
+          onNewTurnStarted: () => {
+            if (wasRunning && !hadPendingApproval) {
+              resetLiveStream();
+            }
+          },
           onReasoningDelta: (delta) => {
             const st = this.liveStreams.get(sessionId);
             if (st) {
@@ -734,22 +844,6 @@ export class SessionService extends EventEmitter {
               model_id: modelId,
               session_kind: session.session_kind,
             });
-            if (session.session_kind !== 'work' && finalText.trim()) {
-              try {
-                this.cardService.addComment(
-                  session.card_id,
-                  `[${session.session_kind} 会话结论]\n${finalText.slice(0, 1200)}`,
-                  {
-                    actor_type: 'agent',
-                    actor_name: `Agent (${session.session_kind})`,
-                    source: 'agent_session',
-                    related_object: { session_id: sessionId, session_kind: session.session_kind },
-                  }
-                );
-              } catch {
-                // ignore if card deleted
-              }
-            }
             const currentSess = this.getSession(sessionId);
             if (currentSess && currentSess.status !== 'closed' && currentSess.status !== 'paused') {
               this.updateSessionStatus(sessionId, 'idle');
@@ -769,7 +863,10 @@ export class SessionService extends EventEmitter {
           },
         });
 
-        streamState.turn_id = startRes.turnId;
+        if (!startRes.steered) {
+          const cur = this.liveStreams.get(sessionId);
+          if (cur) cur.turn_id = startRes.turnId;
+        }
         const finalThreadId = startRes.newThreadId ?? activeThreadKey;
         this.contextInjectedThreads.add(finalThreadId);
         if (startRes.newThreadId) {
@@ -786,10 +883,12 @@ export class SessionService extends EventEmitter {
           statusChangedTo,
         };
       } catch (err) {
-        this.liveStreams.delete(sessionId);
-        this.updateSessionStatus(sessionId, 'idle', { failureReason: (err as Error).message });
-        this.emit('session_stream', { session_id: sessionId, kind: 'error', error: (err as Error).message });
-        this.emit('session_updated', this.getSession(sessionId)!);
+        if (newTurnStarted || !wasRunning || hadPendingApproval) {
+          this.liveStreams.delete(sessionId);
+          this.updateSessionStatus(sessionId, 'idle', { failureReason: (err as Error).message });
+          this.emit('session_stream', { session_id: sessionId, kind: 'error', error: (err as Error).message });
+          this.emit('session_updated', this.getSession(sessionId)!);
+        }
         throw err;
       }
     }
@@ -827,16 +926,6 @@ export class SessionService extends EventEmitter {
       model_id: modelId,
       session_kind: session.session_kind,
     });
-
-    // Sub-session outputs write back structured summary to card comments without multi-agent relay (Sec 7.1 & 18.3)
-    if (session.session_kind !== 'work') {
-      this.cardService.addComment(card.id, `[${session.session_kind} 只读子会话反馈] ${turnRes.replyText}`, {
-        actor_type: 'agent',
-        actor_name: `Codex (${session.session_kind})`,
-        source: `session:${sessionId}`,
-        related_object: { session_id: sessionId, event_id: agentEvent.id },
-      });
-    }
 
     this.updateSessionStatus(sessionId, 'idle');
     // Mark unread after agent finishes replying so sidebar notifies user
@@ -951,7 +1040,10 @@ export class SessionService extends EventEmitter {
     if (action === 'pause' || action === 'cancel' || action === 'close') {
       const live = this.liveStreams.get(sessionId);
       if (live?.pending_approval) {
-        this.codexProvider.respondToServerRequest(live.pending_approval.request_id, { decision: 'decline' });
+        this.codexProvider.respondToServerRequest(
+          live.pending_approval.request_id,
+          buildServerRequestApprovalResult(live.pending_approval.method, 'decline')
+        );
       }
       this.liveStreams.delete(sessionId);
       if (session.provider_thread_id) {
@@ -1281,26 +1373,59 @@ export class SessionService extends EventEmitter {
   }
 
   /**
-   * Persist an automated PR review as a real 'review' AgentSession bound to the card,
-   * so users can view the findings in the sidebar/card drawer and continue asking follow-up questions
-   * in the exact same Codex thread.
+   * Immediately create a live 'running' review AgentSession before automated PR review starts,
+   * so the sidebar & card drawer immediately show the running task and stream progress via SSE.
    */
-  public recordAutomatedReviewSession(params: {
+  public beginAutomatedReviewSession(params: {
     cardId: string;
     cwd: string;
     modelId: string;
     effort: string;
-    threadId: string | null;
     promptSummary: string;
-    reviewSummary: string;
-    verdict: string;
     prUrl: string;
   }): AgentSession {
     const card = this.cardService.getCard(params.cardId);
     if (!card) throw new Error(`卡片不存在：${params.cardId}`);
 
-    const sessionId = `sess-rev-${crypto.randomBytes(4).toString('hex')}`;
     const now = nowUtcIso();
+
+    // Reuse existing active 'review' session on the same card so re-reviews stay in ONE session thread
+    const existingRow = this.wbDb.db
+      .prepare(
+        "SELECT * FROM agent_sessions WHERE card_id = ? AND session_kind = 'review' AND status != 'closed' AND archived = 0 ORDER BY created_at DESC LIMIT 1"
+      )
+      .get(card.id) as Record<string, unknown> | undefined;
+
+    if (existingRow) {
+      const existing = rowToSession(existingRow);
+      this.wbDb.db
+        .prepare("UPDATE agent_sessions SET status = 'running', model_id = ?, reasoning_effort = ?, last_message_at = ?, last_seen_at = ? WHERE id = ?")
+        .run(params.modelId, params.effort, now, now, existing.id);
+
+      this.appendSessionEvent(existing.id, 'user_message', {
+        text: params.promptSummary,
+        pr_url: params.prUrl,
+        automated: true,
+      });
+
+      this.liveStreams.set(existing.id, {
+        session_id: existing.id,
+        turn_id: `rev-${Date.now()}`,
+        reasoning: '',
+        tools: [`自动 PR 复审: ${params.prUrl}`],
+        reply: '',
+        started_at: now,
+        pending_approval: null,
+        approval_mode: 'full',
+      });
+
+      const updated = this.getSession(existing.id)!;
+      this.emit('session_stream', { session_id: existing.id, kind: 'started', tools: [`自动 PR 复审: ${params.prUrl}`] });
+      this.emit('session_updated', updated);
+      return updated;
+    }
+
+    const sessionId = `sess-rev-${crypto.randomBytes(4).toString('hex')}`;
     const codexProfile = this.boardService.getModelProfileByKind('codex_provider_profile');
     const snapshot = this.createSnapshot(card, {
       cwd: params.cwd,
@@ -1317,14 +1442,12 @@ export class SessionService extends EventEmitter {
           model_profile_id, model_id, reasoning_effort, task_context_snapshot_id,
           context_snapshot_sequence, permission_mode, unread_count,
           last_message_at, last_seen_at, created_at
-        ) VALUES (?, ?, 'review', 'codex', ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 'local_analysis', 1, ?, ?, ?)`
+        ) VALUES (?, ?, 'review', 'codex', ?, 'running', NULL, NULL, ?, ?, ?, ?, ?, ?, 'local_analysis', 0, ?, ?, ?)`
       )
       .run(
         sessionId,
         card.id,
         params.cwd,
-        params.threadId,
-        params.threadId,
         this.codexProvider.getCapabilities().providerVersion,
         codexProfile?.id ?? null,
         params.modelId,
@@ -1341,22 +1464,194 @@ export class SessionService extends EventEmitter {
       pr_url: params.prUrl,
       automated: true,
     });
-    this.appendSessionEvent(sessionId, 'agent_message', {
-      text: params.reviewSummary,
-      verdict: params.verdict,
-      pr_url: params.prUrl,
-      model_id: params.modelId,
-      session_kind: 'review',
-    });
 
     const nextRefs = Array.from(new Set([...card.session_refs, sessionId]));
     this.wbDb.db
       .prepare('UPDATE cards SET session_refs_json = ?, updated_at = ? WHERE id = ?')
       .run(JSON.stringify(nextRefs), now, card.id);
 
+    this.liveStreams.set(sessionId, {
+      session_id: sessionId,
+      turn_id: `rev-${Date.now()}`,
+      reasoning: '',
+      tools: [`自动 PR Review: ${params.prUrl}`],
+      reply: '',
+      started_at: now,
+      pending_approval: null,
+    });
+
     const created = this.getSession(sessionId)!;
+    this.emit('session_stream', { session_id: sessionId, kind: 'started', tools: [`自动 PR Review: ${params.prUrl}`] });
     this.emit('session_updated', created);
+    const updatedCard = this.cardService.getCard(card.id);
+    if (updatedCard) {
+      this.cardService.emit('card_updated', updatedCard);
+    }
     return created;
+  }
+
+  public pushAutomatedReviewDelta(sessionId: string, delta: string): void {
+    const st = this.liveStreams.get(sessionId);
+    if (st) {
+      st.reply += delta;
+    }
+    this.emit('session_stream', { session_id: sessionId, kind: 'agent_delta', delta });
+  }
+
+  public finishAutomatedReviewSession(
+    sessionId: string,
+    params: {
+      threadId?: string | null;
+      reviewSummary?: string;
+      verdict?: string;
+      prUrl: string;
+      modelId: string;
+      error?: string;
+    }
+  ): void {
+    this.liveStreams.delete(sessionId);
+    const now = nowUtcIso();
+    if (params.threadId) {
+      this.wbDb.db
+        .prepare('UPDATE agent_sessions SET provider_thread_id = ?, provider_session_id = ? WHERE id = ?')
+        .run(params.threadId, params.threadId, sessionId);
+    }
+
+    if (params.error) {
+      this.appendSessionEvent(sessionId, 'error', { text: params.error, pr_url: params.prUrl });
+      this.updateSessionStatus(sessionId, 'idle', { failureReason: params.error });
+      this.emit('session_stream', { session_id: sessionId, kind: 'error', error: params.error });
+    } else {
+      this.appendSessionEvent(sessionId, 'agent_message', {
+        text: params.reviewSummary ?? '',
+        verdict: params.verdict ?? 'needs_human',
+        pr_url: params.prUrl,
+        model_id: params.modelId,
+        session_kind: 'review',
+      });
+      this.wbDb.db
+        .prepare("UPDATE agent_sessions SET status = 'idle', unread_count = unread_count + 1, last_message_at = ?, last_seen_at = ? WHERE id = ?")
+        .run(now, now, sessionId);
+      this.emit('session_stream', { session_id: sessionId, kind: 'done' });
+    }
+    const updated = this.getSession(sessionId);
+    if (updated) {
+      this.emit('session_updated', updated);
+    }
+  }
+
+  /**
+   * Persist an automated PR review as a real 'review' AgentSession bound to the card,
+   * so users can view the findings in the sidebar/card drawer and continue asking follow-up questions
+   * in the exact same Codex thread.
+   */
+  public recordAutomatedReviewSession(params: {
+    cardId: string;
+    cwd: string;
+    modelId: string;
+    effort: string;
+    threadId: string | null;
+    promptSummary: string;
+    reviewSummary: string;
+    verdict: string;
+    prUrl: string;
+  }): AgentSession {
+    const sess = this.beginAutomatedReviewSession(params);
+    this.finishAutomatedReviewSession(sess.id, {
+      threadId: params.threadId,
+      reviewSummary: params.reviewSummary,
+      verdict: params.verdict,
+      prUrl: params.prUrl,
+      modelId: params.modelId,
+    });
+    return this.getSession(sess.id)!;
+  }
+
+  public createSlackReplyDraftEvent(
+    sessionId: string,
+    input: {
+      cardId: string;
+      prUrl: string;
+      channelId: string;
+      threadTs: string;
+      permalink?: string | null;
+      recipientName?: string;
+      text: string;
+    }
+  ): SessionEvent {
+    const payload: SlackReplyDraftPayload = {
+      draft_id: `srd-${crypto.randomBytes(4).toString('hex')}`,
+      card_id: input.cardId,
+      pr_url: input.prUrl,
+      channel_id: input.channelId,
+      thread_ts: input.threadTs,
+      permalink: input.permalink ?? null,
+      recipient_name: input.recipientName,
+      text: input.text,
+      status: 'pending',
+      sent_at: null,
+      error: null,
+    };
+    const evt = this.appendSessionEvent(
+      sessionId,
+      'slack_reply_draft',
+      payload as unknown as Record<string, unknown>
+    );
+    this.wbDb.db
+      .prepare('UPDATE agent_sessions SET unread_count = unread_count + 1 WHERE id = ?')
+      .run(sessionId);
+    const updated = this.getSession(sessionId);
+    if (updated) {
+      this.emit('session_updated', updated);
+    }
+    return evt;
+  }
+
+  public getSlackReplyDraftEvent(
+    sessionId: string,
+    eventId: string
+  ): { event: SessionEvent; payload: SlackReplyDraftPayload } | null {
+    const row = this.wbDb.db
+      .prepare(
+        "SELECT * FROM session_events WHERE id = ? AND session_id = ? AND event_type = 'slack_reply_draft'"
+      )
+      .get(eventId, sessionId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const payload = JSON.parse(String(row.payload_json)) as SlackReplyDraftPayload;
+    const event: SessionEvent = {
+      id: String(row.id),
+      session_id: String(row.session_id),
+      sequence: Number(row.sequence),
+      event_type: row.event_type as SessionEvent['event_type'],
+      payload: payload as unknown as Record<string, unknown>,
+      created_at: String(row.created_at),
+    };
+    return { event, payload };
+  }
+
+  public updateSlackReplyDraftEvent(
+    sessionId: string,
+    eventId: string,
+    patch: Partial<SlackReplyDraftPayload>
+  ): SessionEvent {
+    const existing = this.getSlackReplyDraftEvent(sessionId, eventId);
+    if (!existing) {
+      throw new Error(`未找到 Slack 回复草稿事件：${eventId}`);
+    }
+    const merged: SlackReplyDraftPayload = { ...existing.payload, ...patch };
+    this.wbDb.db
+      .prepare('UPDATE session_events SET payload_json = ? WHERE id = ? AND session_id = ?')
+      .run(JSON.stringify(merged), eventId, sessionId);
+    const updatedEvent: SessionEvent = {
+      ...existing.event,
+      payload: merged as unknown as Record<string, unknown>,
+    };
+    this.emit('session_event_updated', updatedEvent);
+    const updatedSession = this.getSession(sessionId);
+    if (updatedSession) {
+      this.emit('session_updated', updatedSession);
+    }
+    return updatedEvent;
   }
 
   private appendSessionEvent(

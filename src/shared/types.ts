@@ -233,9 +233,24 @@ export interface SessionEvent {
     | 'terminal_output'
     | 'status_change'
     | 'intent_suggestion'
+    | 'slack_reply_draft'
     | 'error';
   payload: Record<string, unknown>;
   created_at: string;
+}
+
+export interface SlackReplyDraftPayload {
+  draft_id: string;
+  card_id: string;
+  pr_url: string;
+  channel_id: string;
+  thread_ts: string;
+  permalink?: string | null;
+  recipient_name?: string;
+  text: string;
+  status: 'pending' | 'sent' | 'dismissed' | 'failed';
+  sent_at?: string | null;
+  error?: string | null;
 }
 
 export interface TaskContextSnapshot {

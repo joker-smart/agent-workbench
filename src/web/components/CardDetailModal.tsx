@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowUpDown,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   GitBranch,
   Paperclip,
@@ -54,6 +57,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [commentText, setCommentText] = useState('');
   const [eventFilter, setEventFilter] = useState('');
+  const [timelineDesc, setTimelineDesc] = useState(true);
+  const [sourcesExpanded, setSourcesExpanded] = useState(false);
+  const [startingPrReview, setStartingPrReview] = useState(false);
   const [showStartConfirm, setShowStartConfirm] = useState(false);
   const [allRepos, setAllRepos] = useState<RepoIndexEntry[]>([]);
   const [selectedRepoPaths, setSelectedRepoPaths] = useState<string[]>([]);
@@ -114,7 +120,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
   if (!cardId || !card) return null;
 
-  const filteredEvents = eventFilter ? events.filter((e) => e.event_type === eventFilter) : events;
+  const filteredEvents = (eventFilter ? events.filter((e) => e.event_type === eventFilter) : events)
+    .slice()
+    .sort((a, b) => (timelineDesc ? b.sequence - a.sequence : a.sequence - b.sequence));
 
   const handleStatusChange = async (nextStatus: CoreStatus) => {
     setStatusError(null);
@@ -164,7 +172,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const handleStartSession = async () => {
     setStatusError(null);
     try {
-      const savedApproval = window.localStorage.getItem('workbench:approval_mode') || 'ask';
+      const savedApproval = window.localStorage.getItem('workbench:approval_mode') || 'full';
       const res = await api.startWorkSession(card.id, {
         repo_paths: selectedRepoPaths,
         skip_worktree: true,
@@ -178,6 +186,27 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       onClose();
     } catch (err) {
       setStatusError((err as Error).message);
+    }
+  };
+
+  const cardPrUrl = extractCardPrUrl(card);
+
+  const handleStartPrReview = async () => {
+    setStatusError(null);
+    setStartingPrReview(true);
+    try {
+      const res = await api.triggerCardPrReview(card.id);
+      onRefreshBoard();
+      if (res.session) {
+        onSelectSession(res.session);
+        onClose();
+      } else {
+        await loadDetail();
+      }
+    } catch (err) {
+      setStatusError((err as Error).message);
+    } finally {
+      setStartingPrReview(false);
     }
   };
 
@@ -249,6 +278,18 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
               <button className="btn-primary" onClick={() => handleStatusChange('done')}>
                 <CheckCircle2 size={16} />
                 验收通过
+              </button>
+            )}
+            {cardPrUrl && (
+              <button
+                className="btn-primary"
+                style={{ minHeight: 36 }}
+                disabled={startingPrReview}
+                onClick={handleStartPrReview}
+                title="自动拉取 PR Diff 并使用 PR Review Skill 开始审核"
+              >
+                <Play size={15} />
+                <span>{startingPrReview ? '启动审核中...' : '开始审核 PR'}</span>
               </button>
             )}
             <button className="btn-dark" style={{ minHeight: 36 }} onClick={handleOpenOrStartClick}>
@@ -334,60 +375,58 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 )}
               </div>
 
-              {card.source_refs.length > 0 && (
-                <div>
-                  <div className="rail-field-label">来源追溯 ({card.source_refs.length})</div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {card.source_refs.map((s) => (
-                      <div key={s.id} style={{ padding: '8px 12px', background: 'var(--color-surface-muted)', borderRadius: 8, border: '1px solid var(--color-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div>
-                          <span className="pill pill-muted" style={{ marginRight: 8 }}>{s.source_system}</span>
-                          <span style={{ fontWeight: 500 }}>{s.label}</span>
-                          {s.summary && <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 4 }}>{s.summary}</div>}
-                        </div>
-                        {s.url && isSafeHttpUrl(s.url) && (
-                          <a href={s.url} target="_blank" rel="noreferrer noopener" style={{ color: 'var(--color-primary)', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
-                            打开来源 <ExternalLink size={12} />
-                          </a>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               {/* Append-only Event Timeline */}
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8 }}>
                   <div className="rail-field-label" style={{ margin: 0 }}>追加式事件时间线 ({filteredEvents.length})</div>
-                  <select className="select-control" style={{ height: 28, fontSize: 12 }} value={eventFilter} onChange={(e) => setEventFilter(e.target.value)}>
-                    <option value="">全部事件</option>
-                    <option value="status_changed">状态流转</option>
-                    <option value="comment_added">评论与进展</option>
-                    <option value="session_bound">会话绑定</option>
-                    <option value="worktree_created">工作树</option>
-                    <option value="blocked">阻塞</option>
-                    <option value="completed">完成验收</option>
-                  </select>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: 28, padding: '0 8px', fontSize: 12, gap: 4 }}
+                      onClick={() => setTimelineDesc((v) => !v)}
+                      title="切换时间线排序"
+                    >
+                      <ArrowUpDown size={12} />
+                      <span>{timelineDesc ? '最新在前' : '最早在前'}</span>
+                    </button>
+                    <select className="select-control" style={{ height: 28, fontSize: 12 }} value={eventFilter} onChange={(e) => setEventFilter(e.target.value)}>
+                      <option value="">全部事件</option>
+                      <option value="status_changed">状态流转</option>
+                      <option value="comment_added">评论与进展</option>
+                      <option value="session_bound">会话绑定</option>
+                      <option value="worktree_created">工作树</option>
+                      <option value="blocked">阻塞</option>
+                      <option value="completed">完成验收</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  {filteredEvents.map((ev) => (
-                    <div key={ev.event_id} className="timeline-item">
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--color-text-tertiary)' }}>
-                        <span className="mono">#{ev.sequence}</span>
-                        <span className="pill pill-muted">{ev.event_type}</span>
-                        <span>{ev.actor_name}</span>
-                        <span>·</span>
-                        <span>{formatDisplayTime(ev.created_at)}</span>
+                  {filteredEvents.map((ev) => {
+                    const commentBody =
+                      typeof (ev.new_value as Record<string, unknown> | null)?.body === 'string'
+                        ? String((ev.new_value as Record<string, unknown>).body)
+                        : null;
+                    return (
+                      <div key={ev.event_id} className="timeline-item">
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                          <span className="mono">#{ev.sequence}</span>
+                          <span className="pill pill-muted">{EVENT_TYPE_LABELS[ev.event_type] ?? ev.event_type}</span>
+                          <span>{ev.actor_name}</span>
+                          <span>·</span>
+                          <span>{formatDisplayTime(ev.created_at)}</span>
+                        </div>
+                        <div style={{ color: 'var(--color-text)', marginTop: 4 }}>
+                          {commentBody ? (
+                            <MarkdownView content={commentBody} />
+                          ) : (
+                            <div style={{ whiteSpace: 'pre-wrap' }}>{formatTimelineEventBody(ev)}</div>
+                          )}
+                        </div>
                       </div>
-                      <div style={{ color: 'var(--color-text)', marginTop: 2, whiteSpace: 'pre-wrap' }}>
-                        {typeof (ev.new_value as Record<string, unknown> | null)?.body === 'string'
-                          ? String((ev.new_value as Record<string, unknown>).body)
-                          : ev.reason || `${ev.old_value ? `${JSON.stringify(ev.old_value)} → ` : ''}${JSON.stringify(ev.new_value)}`}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -536,6 +575,77 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
               )}
             </div>
 
+            {/* Collapsible Sources in Right Rail */}
+            {card.source_refs.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: 12 }}>
+                <button
+                  type="button"
+                  onClick={() => setSourcesExpanded((v) => !v)}
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    cursor: 'pointer',
+                    color: 'inherit',
+                  }}
+                >
+                  <span className="rail-field-label" style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    {sourcesExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    来源追溯 ({card.source_refs.length})
+                  </span>
+                  <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                    {sourcesExpanded ? '收起' : '展开'}
+                  </span>
+                </button>
+                {sourcesExpanded && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                    {card.source_refs.map((s) => (
+                      <div
+                        key={s.id}
+                        style={{
+                          padding: '8px 10px',
+                          background: 'var(--color-surface-muted)',
+                          borderRadius: 8,
+                          border: '1px solid var(--color-border)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <span className="pill pill-muted">{s.source_system}</span>
+                            <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {s.label}
+                            </span>
+                          </div>
+                          {s.url && isSafeHttpUrl(s.url) && (
+                            <a
+                              href={s.url}
+                              target="_blank"
+                              rel="noreferrer noopener"
+                              style={{ color: 'var(--color-primary)', display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, flexShrink: 0 }}
+                            >
+                              打开 <ExternalLink size={11} />
+                            </a>
+                          )}
+                        </div>
+                        {s.summary && (
+                          <div style={{ fontSize: 11, color: 'var(--color-text-secondary)', wordBreak: 'break-word' }}>
+                            {s.summary}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Attachments */}
             {attachments.length > 0 && (
               <div>
@@ -579,6 +689,139 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     </div>
   );
 };
+
+const EVENT_TYPE_LABELS: Record<string, string> = {
+  created: '创建任务',
+  status_changed: '状态流转',
+  comment_added: '评论进展',
+  blocked: '阻塞',
+  resumed: '恢复进行中',
+  completed: '验收完成',
+  canceled: '已取消',
+  reopened: '重新打开',
+  priority_changed: '优先级变更',
+  title_changed: '修改标题',
+  description_changed: '修改描述',
+  source_added: '新增来源',
+  session_bound: '绑定会话',
+  session_started: '启动会话',
+  session_finished: '会话完成',
+  worktree_created: '创建工作树',
+  authorization_granted: '授予权限',
+  archived: '归档',
+  unarchived: '取消归档',
+  intent_detected: '识别意图',
+  conflict_detected: '冲突提醒',
+};
+
+const SHORT_STATUS_LABELS: Record<string, string> = {
+  planned: '已计划',
+  in_progress: '进行中',
+  pending_review: '待验收',
+  blocked: '阻塞中',
+  done: '已完成',
+  canceled: '已取消',
+};
+
+function formatStatusLabel(val: unknown): string {
+  if (typeof val !== 'string') return String(val ?? '无');
+  return SHORT_STATUS_LABELS[val] ?? val;
+}
+
+function formatTimelineEventBody(ev: CardEvent): string {
+  if (ev.reason && ev.reason.trim()) {
+    if (
+      (ev.event_type === 'status_changed' ||
+        ev.event_type === 'blocked' ||
+        ev.event_type === 'resumed' ||
+        ev.event_type === 'completed' ||
+        ev.event_type === 'canceled' ||
+        ev.event_type === 'reopened') &&
+      typeof ev.old_value === 'string' &&
+      typeof ev.new_value === 'string'
+    ) {
+      return `${formatStatusLabel(ev.old_value)} → ${formatStatusLabel(ev.new_value)}（${ev.reason.trim()}）`;
+    }
+    return ev.reason.trim();
+  }
+
+  const nv = ev.new_value as Record<string, unknown> | string | null | undefined;
+  const ov = ev.old_value as Record<string, unknown> | string | null | undefined;
+
+  if (ev.event_type === 'created' && nv && typeof nv === 'object') {
+    const parts: string[] = [];
+    if (nv.title) parts.push(`创建任务「${String(nv.title)}」`);
+    if (nv.status) parts.push(`初始状态：${formatStatusLabel(nv.status)}`);
+    if (nv.priority) parts.push(`优先级：${String(nv.priority)}`);
+    return parts.join(' · ') || '创建了任务';
+  }
+
+  if (
+    ev.event_type === 'status_changed' ||
+    ev.event_type === 'blocked' ||
+    ev.event_type === 'resumed' ||
+    ev.event_type === 'completed' ||
+    ev.event_type === 'canceled' ||
+    ev.event_type === 'reopened'
+  ) {
+    if (typeof ov === 'string' && typeof nv === 'string') {
+      return `状态变更：${formatStatusLabel(ov)} → ${formatStatusLabel(nv)}`;
+    }
+    if (typeof nv === 'string') {
+      return `进入状态：${formatStatusLabel(nv)}`;
+    }
+  }
+
+  if (ev.event_type === 'priority_changed') {
+    return `优先级：${ov ? String(ov) : '无'} → ${nv ? String(nv) : '无'}`;
+  }
+
+  if (ev.event_type === 'title_changed') {
+    return `标题修改为「${String(nv ?? '')}」`;
+  }
+
+  if (ev.event_type === 'description_changed') {
+    return '更新了任务描述';
+  }
+
+  if (ev.event_type === 'source_added' && nv && typeof nv === 'object') {
+    const label = nv.label ? String(nv.label) : '来源链接';
+    const url = nv.url ? ` (${String(nv.url)})` : '';
+    return `关联来源：${label}${url}`;
+  }
+
+  if (ev.event_type === 'worktree_created' && nv && typeof nv === 'object') {
+    return `创建工作树分支 ${String(nv.branch ?? '')}${nv.base_branch ? `（基于 ${String(nv.base_branch)}）` : ''}`;
+  }
+
+  if (ev.event_type === 'session_bound' && nv && typeof nv === 'object') {
+    return `已绑定 Codex 会话${nv.model_id ? `（${String(nv.model_id)}）` : ''}`;
+  }
+
+  if (ev.event_type === 'session_finished' && nv && typeof nv === 'object') {
+    return nv.summary ? `会话完成：${String(nv.summary)}` : 'Agent 会话已完成';
+  }
+
+  if (ev.event_type === 'intent_detected' && nv && typeof nv === 'object') {
+    return `识别到指令意图：${String(nv.raw_text ?? nv.intent ?? '')}`;
+  }
+
+  if (ev.event_type === 'archived') return '任务已归档';
+  if (ev.event_type === 'unarchived') return '任务已取消归档';
+
+  if (typeof nv === 'string') return nv;
+  if (nv && typeof nv === 'object' && typeof nv.summary === 'string') return nv.summary;
+  return '已记录事件更新';
+}
+
+function extractCardPrUrl(card: Card): string | null {
+  const re = /https?:\/\/[^\s<>|)]+(?:\/pull\/\d+|\/-\/merge_requests\/\d+)/i;
+  for (const s of card.source_refs) {
+    if (s.url && re.test(s.url)) return s.url;
+  }
+  const m = `${card.title}\n${card.description}\n${card.summary}`.match(re);
+  return m ? m[0] : null;
+}
 
 function isSafeHttpUrl(raw: string): boolean {
   try {

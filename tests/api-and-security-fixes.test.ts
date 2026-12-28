@@ -239,6 +239,38 @@ describe('HTTP API Routes, Security Guards & Error Handling', () => {
     expect((await fetch(`${srv.baseUrl}/api/backups`)).status).toBe(200);
     expect((await fetch(`${srv.baseUrl}/api/backups/restore`, { method: 'POST', ...j({ backup_dir: bkData.backupDir }) })).status).toBe(200);
 
+    // Slack reply draft confirm validation & dismiss route
+    const draftEvt = srv.services.sessionService.createSlackReplyDraftEvent(session.id, {
+      cardId: card.id,
+      prUrl: 'https://github.com/org/repo/pull/999',
+      channelId: 'C-API',
+      threadTs: '1700009999.000100',
+      text: '待确认回复内容',
+    });
+    expect(
+      (
+        await fetch(`${srv.baseUrl}/api/sessions/${session.id}/slack-reply-drafts/${draftEvt.id}/confirm`, {
+          method: 'POST',
+          ...j({ text: '   ' }),
+        })
+      ).status
+    ).toBe(400);
+    const dismissRes = await fetch(
+      `${srv.baseUrl}/api/sessions/${session.id}/slack-reply-drafts/${draftEvt.id}/dismiss`,
+      { method: 'POST', ...j({}) }
+    );
+    expect(dismissRes.status).toBe(200);
+    const dismissData = (await dismissRes.json()) as { event: { payload: { status: string } } };
+    expect(dismissData.event.payload.status).toBe('dismissed');
+    expect(
+      (
+        await fetch(`${srv.baseUrl}/api/sessions/${session.id}/slack-reply-drafts/${draftEvt.id}/confirm`, {
+          method: 'POST',
+          ...j({ text: '尝试发送已取消的草稿' }),
+        })
+      ).status
+    ).toBe(400);
+
     // Delete card & project
     expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}`, { method: 'DELETE', ...j({ reason: 'cleanup' }) })).status).toBe(200);
     expect((await fetch(`${srv.baseUrl}/api/projects/${project.id}`, { method: 'DELETE', ...j({ reason: 'cleanup' }) })).status).toBe(200);

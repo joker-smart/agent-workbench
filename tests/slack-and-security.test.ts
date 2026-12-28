@@ -4,7 +4,13 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createWorkbenchApp } from '../src/server/index.js';
 import { assertPathInsideAllowedRoots, PathSecurityError } from '../src/server/config.js';
-import { isSafeReadOnlyReviewApproval, isSafeSlackMcpApproval } from '../src/server/services/slack-service.js';
+import {
+  buildCardContextForTriage,
+  isSafeReadOnlyReviewApproval,
+  isSafeSlackMcpApproval,
+} from '../src/server/services/slack-service.js';
+import { buildSlackMcpInstructionBlock } from '../src/server/services/slack-mcp-discovery.js';
+import type { SlackReplyDraftPayload } from '../src/shared/types.js';
 
 const tempDirs: string[] = [];
 const openDbs: Array<{ close: () => void }> = [];
@@ -393,11 +399,17 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     services.wbDb.close();
   });
 
-  it('auto-dispatches PR review: replies via Slack MCP on issues and moves card to pending_review with PR link on approve_ready', async () => {
+  it('auto-dispatches PR review: NEVER auto-replies, creates confirmation draft card, and moves card to pending_review on approve_ready', async () => {
     const { services } = createTestEnv();
     const sentReplies: Array<{ channel_id: string; thread_ts: string; text: string }> = [];
 
-    // Case 1: PR has issues -> Agent replies to Slack thread & moves card to blocked
+    // Ensure getScanConfig forces auto_reply_slack_on_pr_issues to false even if legacy true is stored in DB
+    services.wbDb.db
+      .prepare('INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .run('slack_scan_config', JSON.stringify({ auto_reply_slack_on_pr_issues: true }), new Date().toISOString());
+    expect(services.slackService.getScanConfig().auto_reply_slack_on_pr_issues).toBe(false);
+
+    // Case 1: PR has issues -> NO auto-reply sent; creates pending slack_reply_draft card in review session & moves card to blocked
     const prIssuesUrl = 'https://github.com/org/repo/pull/412';
     const res1 = await services.slackService.ingestCollectorBatch({
       messages: [
@@ -427,15 +439,62 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     });
 
     expect(res1.pr_reviews_triggered).toBe(1);
-    expect(res1.slack_replies_sent).toBe(1);
+    expect(res1.slack_replies_sent).toBe(0);
+    expect(sentReplies).toHaveLength(0);
+    const card1 = services.cardService.getCard(res1.created_card_ids[0])!;
+    expect(card1.status).toBe('blocked');
+    expect(card1.unread).toBe(true);
+    expect(card1.source_refs.some((s) => s.url === prIssuesUrl)).toBe(true);
+
+    // Verify review session contains a pending slack_reply_draft event
+    const card1Sessions = services.sessionService.listSessions({ cardId: card1.id });
+    const card1ReviewSession = card1Sessions.find((s) => s.session_kind === 'review')!;
+    expect(card1ReviewSession).toBeTruthy();
+    const card1Events = services.sessionService.getSessionEvents(card1ReviewSession.id);
+    const draftEvent = card1Events.find((e) => e.event_type === 'slack_reply_draft')!;
+    expect(draftEvent).toBeTruthy();
+    const draftPayload = draftEvent.payload as unknown as SlackReplyDraftPayload;
+    expect(draftPayload.status).toBe('pending');
+    expect(draftPayload.channel_id).toBe('C-PR');
+    expect(draftPayload.thread_ts).toBe('1700000400.000100');
+    expect(draftPayload.pr_url).toBe(prIssuesUrl);
+    expect(draftPayload.text).toContain('src/auth.ts:42');
+
+    // Confirming with edited text invokes replier once, marks sent, and adds card audit comment
+    const confirm1 = await services.slackService.confirmSlackReplyDraft({
+      sessionId: card1ReviewSession.id,
+      eventId: draftEvent.id,
+      text: 'src/auth.ts:42 未判空，需要补一下。',
+      customSlackReplier: async (payload) => {
+        sentReplies.push(payload);
+        return { ok: true };
+      },
+    });
+    expect(confirm1.ok).toBe(true);
+    expect((confirm1.event.payload as unknown as SlackReplyDraftPayload).status).toBe('sent');
     expect(sentReplies).toHaveLength(1);
     expect(sentReplies[0].channel_id).toBe('C-PR');
     expect(sentReplies[0].thread_ts).toBe('1700000400.000100');
-    const card1 = services.cardService.getCard(res1.created_card_ids[0])!;
-    expect(card1.status).toBe('blocked');
-    expect(card1.source_refs.some((s) => s.url === prIssuesUrl)).toBe(true);
+    expect(sentReplies[0].text).toBe('src/auth.ts:42 未判空，需要补一下。');
+    expect(
+      services.cardService
+        .getEvents(card1.id)
+        .some((e) => e.event_type === 'comment_added' && e.source === 'slack_reply_confirm')
+    ).toBe(true);
 
-    // Case 2: PR passes review -> moves card to pending_review ('待验收') with PR link for user approval, no rejection reply sent
+    // Second confirm is idempotent and does NOT send again
+    const confirm2 = await services.slackService.confirmSlackReplyDraft({
+      sessionId: card1ReviewSession.id,
+      eventId: draftEvent.id,
+      customSlackReplier: async (payload) => {
+        sentReplies.push(payload);
+        return { ok: true };
+      },
+    });
+    expect(confirm2.ok).toBe(true);
+    expect(sentReplies).toHaveLength(1);
+
+    // Case 2: PR passes review -> moves card to pending_review ('待验收') with PR link for user approval, no reply sent
     const prPassUrl = 'https://github.com/org/repo/pull/413';
     const res2 = await services.slackService.ingestCollectorBatch({
       messages: [
@@ -469,16 +528,38 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     expect(card2.status).toBe('pending_review');
     expect(card2.source_refs.some((s) => s.url === prPassUrl)).toBe(true);
 
-    // Verify Slack MCP instruction block is injected into Agent session snapshots
+    // Verify Slack MCP instruction block defaults to read-only prohibition and only allows write when explicitly enabled
     const started = await services.sessionService.startWorkSession({ cardId: card2.id });
     const snap = services.sessionService.getSnapshot(started.session.task_context_snapshot_id!)!;
     expect(snap.user_requirements).toContain('[Slack MCP 能力指引]');
+    expect(snap.user_requirements).toContain('严禁主动发送或回复任何 Slack 消息');
+    expect(buildSlackMcpInstructionBlock(undefined, { allowWrite: false })).toContain('严禁主动发送或回复任何 Slack 消息');
+    expect(buildSlackMcpInstructionBlock(undefined, { allowWrite: true })).toContain('用户已明确确认本次回复');
 
     // Verify automated PR reviews persisted real 'review' AgentSessions on both cards
-    const card1Sessions = services.sessionService.listSessions({ cardId: card1.id });
-    expect(card1Sessions.some((s) => s.session_kind === 'review')).toBe(true);
     const card2Sessions = services.sessionService.listSessions({ cardId: card2.id });
     expect(card2Sessions.some((s) => s.session_kind === 'review')).toBe(true);
+
+    // Verify dismissSlackReplyDraft marks dismissed and blocks subsequent confirm
+    const dismissedDraft = services.sessionService.createSlackReplyDraftEvent(card1ReviewSession.id, {
+      cardId: card1.id,
+      prUrl: prIssuesUrl,
+      channelId: 'C-PR',
+      threadTs: '1700000400.000100',
+      text: '待取消草稿',
+    });
+    const dismissed = services.slackService.dismissSlackReplyDraft({
+      sessionId: card1ReviewSession.id,
+      eventId: dismissedDraft.id,
+    });
+    expect((dismissed.payload as unknown as SlackReplyDraftPayload).status).toBe('dismissed');
+    await expect(
+      services.slackService.confirmSlackReplyDraft({
+        sessionId: card1ReviewSession.id,
+        eventId: dismissedDraft.id,
+        customSlackReplier: async () => ({ ok: true }),
+      })
+    ).rejects.toThrow(/已取消/);
 
     services.wbDb.close();
   });
@@ -553,8 +634,17 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
       customSlackReplier: async () => ({ ok: true }),
     });
     const loopCardId = firstPass.created_card_ids[0];
+    expect(firstPass.slack_replies_sent).toBe(0);
     expect(emittedCardIds).toContain(loopCardId);
     expect(services.cardService.getCard(loopCardId)!.status).toBe('blocked');
+    const loopReviewSession = services.sessionService
+      .listSessions({ cardId: loopCardId })
+      .find((s) => s.session_kind === 'review')!;
+    expect(
+      services.sessionService
+        .getSessionEvents(loopReviewSession.id)
+        .some((e) => e.event_type === 'slack_reply_draft' && e.payload.status === 'pending')
+    ).toBe(true);
 
     // Author replies in same thread WITHOUT repeating PR URL -> re-review runs and transitions blocked -> in_progress -> pending_review
     const secondPass = await services.slackService.ingestCollectorBatch({
@@ -626,6 +716,220 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     expect(revBatch.failed).toBe(1);
     const checkpoints = services.slackService.getScanStatus().checkpoints as Array<{ channel_id: string }>;
     expect(checkpoints.find((c) => c.channel_id === 'C-REV')).toBeUndefined();
+
+    services.wbDb.close();
+  });
+
+  it('aggregates DM burst messages with forwarded/attachment text, deduplicates replay, and enriches card context', async () => {
+    const { services } = createTestEnv();
+
+    // 1. preFilterMessage preserves forwarded_text / attachments_summary and still skips truly empty messages
+    expect(
+      services.slackService.preFilterMessage({
+        workspace_id: 'W1',
+        channel_id: 'D-SIMON',
+        channel_type: 'dm',
+        message_ts: '1700003001.000100',
+        sender_id: 'U-SIMON',
+        sender_name: 'Simon',
+        text: '',
+        forwarded_text: 'Gateway 502 告警：api-gateway 响应超时',
+      }).passed
+    ).toBe(true);
+    expect(
+      services.slackService.preFilterMessage({
+        workspace_id: 'W1',
+        channel_id: 'D-SIMON',
+        channel_type: 'dm',
+        message_ts: '1700003002.000100',
+        sender_id: 'U-SIMON',
+        sender_name: 'Simon',
+        text: '   ',
+        forwarded_text: '   ',
+        attachments_summary: '',
+      }).skip_reason
+    ).toBe('empty_content');
+
+    // 2. DM burst aggregation: 3 consecutive messages within 5s -> 1 model call with combined text
+    const capturedTexts: string[] = [];
+    const burstMessages = [
+      {
+        workspace_id: 'W1',
+        channel_id: 'D-SIMON',
+        channel_type: 'dm' as const,
+        message_ts: '1700003100.000100',
+        sender_id: 'U-SIMON',
+        sender_name: 'Simon',
+        text: '',
+        forwarded_text: 'Gateway 502 告警：api-gateway 响应超时',
+      },
+      {
+        workspace_id: 'W1',
+        channel_id: 'D-SIMON',
+        channel_type: 'dm' as const,
+        message_ts: '1700003102.000100',
+        sender_id: 'U-SIMON',
+        sender_name: 'Simon',
+        text: '帮忙排查一下',
+      },
+      {
+        workspace_id: 'W1',
+        channel_id: 'D-SIMON',
+        channel_type: 'dm' as const,
+        message_ts: '1700003105.000100',
+        sender_id: 'U-SIMON',
+        sender_name: 'Simon',
+        text: '刚复现的',
+        attachments_summary: '图片: gateway-error.png',
+      },
+    ];
+
+    const burstRes = await services.slackService.ingestCollectorBatch({
+      messages: burstMessages,
+      customSummarizer: async (redactedText) => {
+        capturedTexts.push(redactedText);
+        return [
+          {
+            keep: true,
+            item_type: 'blocker',
+            title: '排查 Gateway 502 超时告警',
+            summary: 'Simon 转发 Gateway 502 告警并附截图请求协助排查。',
+            next_step: '查看 api-gateway 错误日志',
+            priority: 'P1',
+            related_refs: ['gateway'],
+            confidence: 0.92,
+          },
+        ];
+      },
+    });
+
+    expect(burstRes.model_judged).toBe(1);
+    expect(burstRes.prefilter_passed).toBe(3);
+    expect(burstRes.cards_created).toBe(1);
+    expect(capturedTexts).toHaveLength(1);
+    expect(capturedTexts[0]).toContain('[转发消息] Gateway 502 告警：api-gateway 响应超时');
+    expect(capturedTexts[0]).toContain('帮忙排查一下');
+    expect(capturedTexts[0]).toContain('刚复现的');
+    expect(capturedTexts[0]).toContain('[附件] 图片: gateway-error.png');
+
+    // Verify replaying all 3 messages deduplicates all 3 and creates 0 new cards
+    const replayRes = await services.slackService.ingestCollectorBatch({
+      messages: burstMessages,
+      customSummarizer: async () => {
+        throw new Error('should not be called on replay');
+      },
+    });
+    expect(replayRes.deduped).toBe(3);
+    expect(replayRes.cards_created).toBe(0);
+    expect(replayRes.model_judged).toBe(0);
+
+    // 3. Cross-DM messages > 120s apart are NOT burst-merged
+    const spacedTexts: string[] = [];
+    const spacedRes = await services.slackService.ingestCollectorBatch({
+      messages: [
+        {
+          workspace_id: 'W1',
+          channel_id: 'D-OTHER',
+          channel_type: 'dm',
+          message_ts: '1700004000.000100',
+          sender_id: 'U-OTHER',
+          sender_name: 'Alice',
+          text: '第一个独立问题',
+        },
+        {
+          workspace_id: 'W1',
+          channel_id: 'D-OTHER',
+          channel_type: 'dm',
+          message_ts: '1700004125.000100',
+          sender_id: 'U-OTHER',
+          sender_name: 'Alice',
+          text: '超过 120 秒后的第二个问题',
+        },
+      ],
+      customSummarizer: async (redactedText) => {
+        spacedTexts.push(redactedText);
+        return [
+          {
+            keep: true,
+            item_type: 'todo',
+            title: redactedText,
+            summary: redactedText,
+            next_step: '跟进',
+            related_refs: [],
+            confidence: 0.9,
+          },
+        ];
+      },
+    });
+    expect(spacedRes.model_judged).toBe(2);
+    expect(spacedRes.cards_created).toBe(2);
+    expect(spacedTexts).toEqual(['第一个独立问题', '超过 120 秒后的第二个问题']);
+
+    // 4. Non-DM top-level channel messages without thread_ts are NOT burst-merged
+    const channelRes = await services.slackService.ingestCollectorBatch({
+      messages: [
+        {
+          workspace_id: 'W1',
+          channel_id: 'C-TOP',
+          channel_type: 'channel',
+          message_ts: '1700005000.000100',
+          sender_id: 'U-BOB',
+          sender_name: 'Bob',
+          text: '@me 频道顶层任务一',
+          mentions_user: true,
+        },
+        {
+          workspace_id: 'W1',
+          channel_id: 'C-TOP',
+          channel_type: 'channel',
+          message_ts: '1700005002.000100',
+          sender_id: 'U-BOB',
+          sender_name: 'Bob',
+          text: '@me 频道顶层任务二',
+          mentions_user: true,
+        },
+      ],
+      customSummarizer: async (redactedText) => [
+        {
+          keep: true,
+          item_type: 'todo',
+          title: redactedText,
+          summary: redactedText,
+          next_step: '跟进',
+          related_refs: [],
+          confidence: 0.9,
+        },
+      ],
+    });
+    expect(channelRes.model_judged).toBe(2);
+    expect(channelRes.cards_created).toBe(2);
+
+    // 5. buildCardContextForTriage sorts by updated_at desc and includes priority, updated, title, summary
+    const olderCard = services.cardService.createCard({
+      title: '旧任务',
+      summary: '较早创建的任务摘要',
+      priority: 'P3',
+      status: 'planned',
+    }).card;
+    const newerCard = services.cardService.createCard({
+      title: 'Gateway 故障排查',
+      summary: 'Qihao 反馈 Gateway 疑似故障',
+      priority: 'P1',
+      status: 'in_progress',
+    }).card;
+    const context = buildCardContextForTriage([
+      { ...olderCard, updated_at: '2026-12-28T06:00:00.000Z' },
+      { ...newerCard, updated_at: '2026-12-28T06:28:14.611Z' },
+    ]);
+    const lines = context.split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain(`id=${newerCard.id}`);
+    expect(lines[0]).toContain('priority=P1');
+    expect(lines[0]).toContain('updated=2026-12-28T06:28:14.611Z');
+    expect(lines[0]).toContain('title=Gateway 故障排查');
+    expect(lines[0]).toContain('summary=Qihao 反馈 Gateway 疑似故障');
+    expect(lines[1]).toContain(`id=${olderCard.id}`);
+    expect(lines[1]).toContain('priority=P3');
 
     services.wbDb.close();
   });

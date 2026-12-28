@@ -79,6 +79,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ archive }),
     }),
+  triggerCardPrReview: (cardId: string) =>
+    request<{ card: Card; session: AgentSession | null; pr_url: string; skill_name: string | null }>(
+      `/api/cards/${cardId}/pr-review`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
   uploadAttachment: async (cardId: string, file: File, sessionId?: string): Promise<{ attachment: Attachment }> => {
     const form = new FormData();
     form.append('file', file);
@@ -130,6 +135,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ request_id: requestId, decision }),
     }),
+  confirmSlackReplyDraft: (sessionId: string, eventId: string, text?: string) =>
+    request<{ event: SessionEvent; ok: boolean; error?: string }>(
+      `/api/sessions/${sessionId}/slack-reply-drafts/${eventId}/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify(text !== undefined ? { text } : {}),
+      }
+    ),
+  dismissSlackReplyDraft: (sessionId: string, eventId: string) =>
+    request<{ event: SessionEvent }>(
+      `/api/sessions/${sessionId}/slack-reply-drafts/${eventId}/dismiss`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    ),
   sendSessionMessage: (sessionId: string, body: Record<string, unknown>) =>
     request<{
       session: AgentSession;

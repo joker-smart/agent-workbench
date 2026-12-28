@@ -1,15 +1,25 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   CheckCircle2,
+  ExternalLink,
   GitBranch,
   Loader2,
+  MessageSquareReply,
   Send,
   Square,
   Terminal,
   Wrench,
   X,
 } from 'lucide-react';
-import type { AgentSession, ApprovalMode, Card, ProviderCapabilities, SessionEvent } from '@shared/types';
+import type {
+  AgentSession,
+  ApprovalMode,
+  Card,
+  ProviderCapabilities,
+  SessionEvent,
+  SlackReplyDraftPayload,
+} from '@shared/types';
 import { formatDisplayTime } from '@shared/time';
 import { api } from '../api/client';
 import { MarkdownView } from './MarkdownView';
@@ -47,19 +57,38 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [effort, setEffort] = useState<string>(session?.reasoning_effort ?? 'medium');
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>(() => {
     const saved = window.localStorage.getItem('workbench:approval_mode');
-    return saved === 'ask' || saved === 'auto' || saved === 'full' ? saved : 'ask';
+    return saved === 'ask' || saved === 'auto' || saved === 'full' ? saved : 'full';
   });
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [skillQuery, setSkillQuery] = useState<string | null>(null);
   const [skillActiveIdx, setSkillActiveIdx] = useState(0);
   const [sending, setSending] = useState(false);
   const [approving, setApproving] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const [replyDraftEdits, setReplyDraftEdits] = useState<Record<string, string>>({});
+  const [replyDraftBusy, setReplyDraftBusy] = useState<Record<string, boolean>>({});
+  const [feedback, setFeedback] = useState<{ id: number; text: string; tone: 'info' | 'error' } | null>(null);
+  const showFeedback = (text: string, tone: 'info' | 'error' = 'info') => {
+    setFeedback({ id: Date.now() + Math.random(), text, tone });
+  };
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const shouldAutoScrollRef = useRef<boolean>(true);
+  const pendingInitialScrollRef = useRef<boolean>(false);
+  const [loadedSessionId, setLoadedSessionId] = useState<string | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const onRefreshAllRef = useRef(onRefreshAll);
   onRefreshAllRef.current = onRefreshAll;
   const activeSessionIdRef = useRef<string | null>(session?.id ?? null);
   activeSessionIdRef.current = session?.id ?? null;
+
+  useEffect(() => {
+    if (!feedback) return;
+    const duration = feedback.tone === 'error' ? 5000 : 3500;
+    const targetId = feedback.id;
+    const timer = window.setTimeout(() => {
+      setFeedback((prev) => (prev?.id === targetId ? null : prev));
+    }, duration);
+    return () => window.clearTimeout(timer);
+  }, [feedback?.id]);
 
   // Initialize modelId and effort only when switching sessions (never overwrite user selection on SSE refresh)
   useEffect(() => {
@@ -83,11 +112,17 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    setLoadedSessionId(null);
     setEvents([]);
     setLiveStream(null);
+    setShowScrollToBottom(false);
+    shouldAutoScrollRef.current = true;
+    pendingInitialScrollRef.current = Boolean(session);
     setFeedback(null);
     setSelectedSkills([]);
     setSkillQuery(null);
+    setReplyDraftEdits({});
+    setReplyDraftBusy({});
 
     if (!session) {
       return;
@@ -98,22 +133,23 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         if (!cancelled) onRefreshAllRef.current();
       }).catch(() => {});
     }
-    api.getSessionEvents(sid).then((res) => {
-      if (!cancelled) setEvents(res.events);
-    }).catch(() => {});
-    api.getLiveStream(sid).then((res) => {
-      if (cancelled) return;
-      if (res.stream) {
-        setLiveStream({
-          reasoning: res.stream.reasoning,
-          tools: res.stream.tools,
-          reply: res.stream.reply,
-          pending_approval: res.stream.pending_approval ?? null,
-        });
-      } else {
-        setLiveStream(null);
+    Promise.allSettled([api.getSessionEvents(sid), api.getLiveStream(sid)]).then(
+      ([eventsRes, streamRes]) => {
+        if (cancelled) return;
+        setEvents(eventsRes.status === 'fulfilled' ? eventsRes.value.events : []);
+        if (streamRes.status === 'fulfilled' && streamRes.value.stream) {
+          setLiveStream({
+            reasoning: streamRes.value.stream.reasoning,
+            tools: streamRes.value.stream.tools,
+            reply: streamRes.value.stream.reply,
+            pending_approval: streamRes.value.stream.pending_approval ?? null,
+          });
+        } else {
+          setLiveStream(null);
+        }
+        setLoadedSessionId(sid);
       }
-    }).catch(() => {});
+    );
     return () => {
       cancelled = true;
     };
@@ -184,14 +220,56 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       }
     };
 
+    const onSessionEventUpdated = (e: MessageEvent) => {
+      try {
+        const evt = JSON.parse(e.data) as SessionEvent;
+        if (evt.session_id !== sid) return;
+        setEvents((prev) =>
+          prev.some((x) => x.id === evt.id) ? prev.map((x) => (x.id === evt.id ? evt : x)) : [...prev, evt]
+        );
+      } catch {
+        // ignore
+      }
+    };
+
     es.addEventListener('session_stream', onStream);
     es.addEventListener('session_event', onSessionEvent);
+    es.addEventListener('session_event_updated', onSessionEventUpdated);
     return () => es.close();
   }, [session?.id]);
 
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [events.length, liveStream?.reasoning, liveStream?.reply, liveStream?.tools.length]);
+  useLayoutEffect(() => {
+    if (!session || loadedSessionId !== session.id) return;
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    if (pendingInitialScrollRef.current) {
+      pendingInitialScrollRef.current = false;
+      shouldAutoScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      setShowScrollToBottom(false);
+      return;
+    }
+    if (shouldAutoScrollRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    session?.id,
+    loadedSessionId,
+    events.length,
+    liveStream?.reasoning,
+    liveStream?.reply,
+    liveStream?.tools.length,
+    liveStream?.pending_approval?.request_id,
+  ]);
+
+  const scrollToBottom = () => {
+    const el = messagesContainerRef.current;
+    shouldAutoScrollRef.current = true;
+    setShowScrollToBottom(false);
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  };
 
   if (!session) {
     return (
@@ -288,6 +366,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     const textToSend = draft.trim();
     setSending(true);
     setFeedback(null);
+    shouldAutoScrollRef.current = true;
+    setShowScrollToBottom(false);
     onDraftChange(targetSessionId, '');
     try {
       const skillsPayload = validSkills
@@ -311,16 +391,16 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           return next;
         });
         if (res.statusChangedTo) {
-          setFeedback(`已根据自然语言意图更新任务状态为：${res.statusChangedTo}`);
+          showFeedback(`已根据自然语言意图更新任务状态为：${res.statusChangedTo}`, 'info');
         } else if (res.intentResult?.requires_confirmation && res.intentResult.target_status) {
-          setFeedback(`检测到潜在状态意图（${res.intentResult.explanation}），请确认后流转。`);
+          showFeedback(`检测到潜在状态意图（${res.intentResult.explanation}），请确认后流转。`, 'info');
         }
       }
       onRefreshAllRef.current();
     } catch (err) {
       onDraftChange(targetSessionId, textToSend);
       if (activeSessionIdRef.current === targetSessionId) {
-        setFeedback(`发送失败：${(err as Error).message}`);
+        showFeedback(`发送失败：${(err as Error).message}`, 'error');
       }
     } finally {
       setSending(false);
@@ -332,10 +412,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       await api.reportAgentComplete(session.id, {
         summary: '已完成实现，提交待验收。',
       });
-      setFeedback('已提交至「待验收」状态。');
+      showFeedback('已提交至「待验收」状态。', 'info');
       onRefreshAll();
     } catch (err) {
-      setFeedback((err as Error).message);
+      showFeedback((err as Error).message, 'error');
     }
   };
 
@@ -404,7 +484,42 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       </div>
 
       {/* Message stream */}
-      <div className="session-messages">
+      <div className="session-body">
+        {feedback && (
+          <div className="session-toast-layer" role="status" aria-live="polite">
+            <div className={`session-toast ${feedback.tone === 'error' ? 'is-error' : ''}`}>
+              <span className="session-toast-text">{feedback.text}</span>
+              <button
+                type="button"
+                className="session-toast-close"
+                aria-label="关闭通知"
+                onClick={() => setFeedback(null)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+        <div
+          className="session-messages"
+          ref={messagesContainerRef}
+          onWheel={(e) => {
+            if (e.deltaY < 0) {
+              shouldAutoScrollRef.current = false;
+              const el = messagesContainerRef.current;
+              if (el && el.scrollHeight - el.scrollTop - el.clientHeight > 12) {
+                setShowScrollToBottom(true);
+              }
+            }
+          }}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+            const atBottom = distFromBottom <= 48;
+            shouldAutoScrollRef.current = atBottom;
+            setShowScrollToBottom((prev) => (prev === !atBottom ? prev : !atBottom));
+          }}
+        >
         {session.status === 'unrecoverable' && (
           <div className="msg-bubble system" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <span>会话已断开：{session.recovery_reason ?? '连接中断'}</span>
@@ -421,7 +536,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           </div>
         )}
 
-        {events.length === 0 && (
+        {loadedSessionId === session.id && events.length === 0 && !isRunning && (
           <div style={{ color: 'var(--color-text-placeholder)', fontSize: 13 }}>
             直接输入你的需求或问题与 Codex 对话。
           </div>
@@ -440,6 +555,187 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 <div className="msg-user-bubble" title={formatDisplayTime(ev.created_at)}>
                   <div style={{ whiteSpace: 'pre-wrap' }}>{String(ev.payload.text ?? '')}</div>
                 </div>
+              </div>
+            );
+          }
+
+          if (ev.event_type === 'slack_reply_draft') {
+            const draftPayload = ev.payload as unknown as SlackReplyDraftPayload;
+            const status = draftPayload.status ?? 'pending';
+            const isEditable = status === 'pending' || status === 'failed';
+            const currentText = replyDraftEdits[ev.id] ?? draftPayload.text ?? '';
+            const busy = Boolean(replyDraftBusy[ev.id]);
+            const borderColor =
+              status === 'sent'
+                ? '#10B981'
+                : status === 'dismissed'
+                  ? 'var(--color-border)'
+                  : status === 'failed'
+                    ? 'var(--color-danger)'
+                    : '#F59E0B';
+            const bgColor =
+              status === 'sent'
+                ? 'var(--color-success-soft, #ECFDF5)'
+                : status === 'dismissed'
+                  ? 'var(--color-surface-muted)'
+                  : status === 'failed'
+                    ? 'var(--color-danger-soft)'
+                    : 'var(--color-warning-soft)';
+            const headerColor =
+              status === 'sent'
+                ? '#047857'
+                : status === 'dismissed'
+                  ? 'var(--color-text-tertiary)'
+                  : status === 'failed'
+                    ? 'var(--color-danger)'
+                    : '#92400E';
+            const statusLabel =
+              status === 'sent'
+                ? '✅ 已回复 Slack'
+                : status === 'dismissed'
+                  ? '已暂不回复'
+                  : status === 'failed'
+                    ? '⚠️ Slack 回复发送失败'
+                    : '待确认回复 Slack';
+
+            return (
+              <div
+                key={ev.id}
+                style={{
+                  padding: '12px 14px',
+                  background: bgColor,
+                  border: `1px solid ${borderColor}`,
+                  borderRadius: 10,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13, color: headerColor }}>
+                    <MessageSquareReply size={14} />
+                    <span>{statusLabel}</span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                    <span className="mono">
+                      #{draftPayload.channel_id}
+                      {draftPayload.recipient_name ? ` · ${draftPayload.recipient_name}` : ''}
+                    </span>
+                    {draftPayload.permalink && (
+                      <a
+                        href={draftPayload.permalink}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3, color: 'var(--color-primary)', textDecoration: 'none' }}
+                      >
+                        查看原线程 <ExternalLink size={11} />
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                {isEditable ? (
+                  <textarea
+                    className="composer-textarea"
+                    aria-label="Slack 回复内容"
+                    style={{
+                      minHeight: 84,
+                      background: 'var(--color-surface)',
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 6,
+                      padding: '8px 10px',
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      resize: 'vertical',
+                    }}
+                    disabled={busy}
+                    value={currentText}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setReplyDraftEdits((prev) => ({ ...prev, [ev.id]: val }));
+                    }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      background: 'var(--color-surface)',
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--color-border)',
+                      whiteSpace: 'pre-wrap',
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      color: status === 'dismissed' ? 'var(--color-text-tertiary)' : 'var(--color-text-primary)',
+                    }}
+                  >
+                    {draftPayload.text}
+                  </div>
+                )}
+
+                {status === 'sent' && draftPayload.sent_at && (
+                  <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                    发送时间：{formatDisplayTime(draftPayload.sent_at)}
+                  </div>
+                )}
+
+                {status === 'failed' && draftPayload.error && (
+                  <div style={{ fontSize: 12, color: 'var(--color-danger)' }}>
+                    失败原因：{draftPayload.error}
+                  </div>
+                )}
+
+                {isEditable && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ minHeight: 30, fontSize: 12 }}
+                      disabled={busy || !currentText.trim()}
+                      onClick={async () => {
+                        if (busy || !currentText.trim()) return;
+                        setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: true }));
+                        try {
+                          const res = await api.confirmSlackReplyDraft(session.id, ev.id, currentText);
+                          setEvents((prev) => prev.map((x) => (x.id === res.event.id ? res.event : x)));
+                          if (res.ok) {
+                            showFeedback('已回复至 Slack', 'info');
+                          } else {
+                            showFeedback(`回复 Slack 失败：${res.error ?? '未知错误'}`, 'error');
+                          }
+                          onRefreshAllRef.current();
+                        } catch (err) {
+                          showFeedback(`回复 Slack 失败：${(err as Error).message}`, 'error');
+                        } finally {
+                          setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: false }));
+                        }
+                      }}
+                    >
+                      {busy ? '发送中...' : status === 'failed' ? '重试发送 Slack' : '一键确认回复 Slack'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ minHeight: 30, fontSize: 12 }}
+                      disabled={busy}
+                      onClick={async () => {
+                        if (busy) return;
+                        setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: true }));
+                        try {
+                          const res = await api.dismissSlackReplyDraft(session.id, ev.id);
+                          setEvents((prev) => prev.map((x) => (x.id === res.event.id ? res.event : x)));
+                          showFeedback('已取消本次 Slack 回复', 'info');
+                          onRefreshAllRef.current();
+                        } catch (err) {
+                          showFeedback(`取消失败：${(err as Error).message}`, 'error');
+                        } finally {
+                          setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: false }));
+                        }
+                      }}
+                    >
+                      暂不回复
+                    </button>
+                  </div>
+                )}
               </div>
             );
           }
@@ -480,7 +776,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 </details>
               )}
               <div className="msg-agent-text">
-                <MarkdownView content={String(ev.payload.text ?? ev.payload.explanation ?? JSON.stringify(ev.payload))} />
+                <MarkdownView content={formatAgentMessageForDisplay(String(ev.payload.text ?? ev.payload.explanation ?? JSON.stringify(ev.payload)))} />
               </div>
             </div>
           );
@@ -556,7 +852,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                         await api.respondApproval(session.id, reqId, 'accept');
                         onRefreshAllRef.current();
                       } catch (err) {
-                        setFeedback(`审批失败：${(err as Error).message}`);
+                        showFeedback(`审批失败：${(err as Error).message}`, 'error');
                         api.getLiveStream(session.id).then((r) => {
                           if (activeSessionIdRef.current === session.id) {
                             setLiveStream(r.stream ? { ...r.stream, pending_approval: r.stream.pending_approval ?? null } : null);
@@ -582,7 +878,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                         await api.respondApproval(session.id, reqId, 'decline');
                         onRefreshAllRef.current();
                       } catch (err) {
-                        setFeedback(`拒绝审批失败：${(err as Error).message}`);
+                        showFeedback(`拒绝审批失败：${(err as Error).message}`, 'error');
                         api.getLiveStream(session.id).then((r) => {
                           if (activeSessionIdRef.current === session.id) {
                             setLiveStream(r.stream ? { ...r.stream, pending_approval: r.stream.pending_approval ?? null } : null);
@@ -600,14 +896,24 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             )}
             {liveStream?.reply && (
               <div className="msg-agent-text">
-                <MarkdownView content={liveStream.reply} />
+                <MarkdownView content={formatAgentMessageForDisplay(liveStream.reply)} />
               </div>
             )}
           </div>
         )}
 
-        {feedback && <div className="msg-bubble system">{feedback}</div>}
-        <div ref={messagesEndRef} />
+        </div>
+        {showScrollToBottom && (
+          <button
+            type="button"
+            className="session-scroll-bottom-btn"
+            aria-label="回到底部"
+            onClick={scrollToBottom}
+          >
+            <ArrowDown size={14} />
+            <span>{isRunning ? '新内容 · 回到底部' : '回到底部'}</span>
+          </button>
+        )}
       </div>
 
       {/* Codex App Style Unified Composer Box (model & reasoning inside composer footer, $ triggers Skill) */}
@@ -765,9 +1071,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                   window.localStorage.setItem('workbench:approval_mode', next);
                 }}
               >
-                <option value="ask">请求批准</option>
+                <option value="full">完全访问</option>
                 <option value="auto">帮我批准（工作区可写）</option>
-                <option value="full">自动批准（工作区沙箱）</option>
+                <option value="ask">请求批准</option>
               </select>
             </div>
 
@@ -804,3 +1110,79 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     </aside>
   );
 };
+
+function formatAgentMessageForDisplay(raw: string): string {
+  const verdictIdx = raw.indexOf('"verdict"');
+  if (verdictIdx < 0) return raw;
+
+  const startIdx = raw.lastIndexOf('{', verdictIdx);
+  if (startIdx < 0) return raw;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let endIdx = -1;
+  for (let i = startIdx; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  if (endIdx < 0) return raw;
+
+  try {
+    const parsed = JSON.parse(raw.slice(startIdx, endIdx + 1)) as {
+      verdict?: string;
+      summary?: string;
+      issues?: unknown[];
+      slack_reply?: string;
+    };
+    if (!parsed || typeof parsed.verdict !== 'string') return raw;
+
+    const verdictMap: Record<string, string> = {
+      approve_ready: '✅ 审核通过（可 Approve）',
+      changes_requested: '⚠️ 发现问题（建议修改）',
+      needs_human: '🔍 需人工介入',
+    };
+    const before = raw.slice(0, startIdx).trim();
+    const after = raw.slice(endIdx + 1).trim();
+    const sections: string[] = [];
+
+    if (before) sections.push(before);
+    sections.push(`### ${verdictMap[parsed.verdict] ?? parsed.verdict}`);
+    if (parsed.summary) sections.push(parsed.summary.trim());
+    if (Array.isArray(parsed.issues) && parsed.issues.length > 0) {
+      sections.push(
+        `**问题清单**\n\n${parsed.issues.map((iss, idx) => `${idx + 1}. ${String(iss).trim()}`).join('\n\n')}`
+      );
+    }
+    if (typeof parsed.slack_reply === 'string' && parsed.slack_reply.trim()) {
+      const quoted = parsed.slack_reply
+        .trim()
+        .split('\n')
+        .map((line) => `> ${line}`)
+        .join('\n');
+      sections.push(`**建议 Slack 回复**\n\n${quoted}`);
+    }
+    if (after) sections.push(after);
+    return sections.join('\n\n');
+  } catch {
+    return raw;
+  }
+}

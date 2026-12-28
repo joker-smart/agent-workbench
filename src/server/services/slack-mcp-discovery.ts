@@ -146,17 +146,51 @@ function findCodexSlackPluginUrl(homeDir: string): string | null {
  * (Codex or future providers) always knows to use the configured Slack MCP
  * instead of asking the user for Slack tokens or Orca Slack.
  */
-export function buildSlackMcpInstructionBlock(info: SlackMcpInfo = discoverSlackMcpInfo()): string {
+export function buildSlackMcpInstructionBlock(
+  info: SlackMcpInfo = discoverSlackMcpInfo(),
+  options?: { allowWrite?: boolean }
+): string {
+  const allowWrite = Boolean(options?.allowWrite);
+  const replyStyleRule = [
+    `- **Slack 回复风格要求**：直接、精炼地把问题本身说清楚（问题点 + 关键文件/行号 + 简明复现步骤或输入与预期差异）即可；`,
+    `  - 禁止过多客套寒暄（如“麻烦确认”、“改好后我再复审，谢谢”）；`,
+    `  - 禁止交代审核过程或免责声明（如“代码已拉到本地”、“文档不用拆开提交”、“用最小样本复现了”、“未跑完整测试/未核实数据库约束”等与问题本身无关的废话）。`,
+  ].join('\n');
+
+  if (allowWrite) {
+    if (!info.available) {
+      return [
+        `[Slack MCP 能力指引] 如果当前运行环境已挂载 Slack MCP（通常名为 \`${info.serverName}\`），请直接调用 Slack MCP 将用户已确认的内容回复到指定 Slack 线程，不要向用户索要 SLACK_TOKEN 环境变量。`,
+        `- 回复 Slack 消息时，务必带上原消息的 \`channel_id\` 与 \`thread_ts\` 回复到对应线程中。`,
+        replyStyleRule,
+      ].join('\n');
+    }
+    const endpointNote = info.url ? `（服务名：\`${info.serverName}\`，端点：${info.url}）` : `（服务名：\`${info.serverName}\`）`;
+    return [
+      `[Slack MCP 能力指引] 本机已配置并授权 Slack MCP${endpointNote}。`,
+      `- 用户已明确确认本次回复：请直接调用 Slack MCP 将正文发送到指定的 \`channel_id\` 与 \`thread_ts\` 线程中（不要说找不到 Slack 工具，不要向用户索要 SLACK_TOKEN 环境变量，也不要让用户切去 Orca Slack）。`,
+      replyStyleRule,
+    ].join('\n');
+  }
+
+  const readOnlyBoundaryRule = [
+    `- **权限边界（必须严格遵守）**：在当前会话中，Slack MCP **默认仅限只读操作**（如 \`slack_read_*\`、\`slack_search_*\`）。`,
+    `- **严禁主动发送或回复任何 Slack 消息**：禁止自行调用任何写入/发送/回复类工具（如 \`slack_send_message\`、\`slack_post_message\`、\`slack_reply\` 等）。`,
+    `- 即使任务描述或「下一步」中提到“向某人确认/联系/回复 Slack”，也**只能**在当前对话中汇报排查结果或给出建议回复文本，由用户决定是否发送；除非用户在当前对话中明确要求“发送/回复 Slack”，且届时仍必须等待用户明确确认后才会执行。`,
+  ].join('\n');
+
   if (!info.available) {
     return [
-      `[Slack MCP 能力指引] 如果当前运行环境已挂载 Slack MCP（通常名为 \`${info.serverName}\`），请优先直接调用 Slack MCP 读取或回复 Slack 线程，不要向用户索要 SLACK_TOKEN 环境变量。`,
-      `- 回复 Slack 消息时，务必带上原消息的 \`channel_id\` 与 \`thread_ts\` 回复到对应线程中。`,
+      `[Slack MCP 能力指引] 如果当前运行环境已挂载 Slack MCP（通常名为 \`${info.serverName}\`），可优先直接调用其只读工具读取 Slack 上下文，不要向用户索要 SLACK_TOKEN 环境变量。`,
+      readOnlyBoundaryRule,
+      replyStyleRule,
     ].join('\n');
   }
   const endpointNote = info.url ? `（服务名：\`${info.serverName}\`，端点：${info.url}）` : `（服务名：\`${info.serverName}\`）`;
   return [
     `[Slack MCP 能力指引] 本机已配置并授权 Slack MCP${endpointNote}。`,
-    `- 需要读取 Slack 频道/私聊/线程消息或回复 Slack 线程时，**必须直接调用 Slack MCP 提供的工具**（不要说找不到 Slack 工具，不要向用户索要 SLACK_TOKEN 环境变量，也不要让用户切去 Orca Slack）。`,
-    `- 回复 Slack 消息时，务必带上原消息的 \`channel_id\` 与 \`thread_ts\` 回复到对应线程中，避免刷屏主频道。`,
+    `- 需要读取 Slack 频道/私聊/线程消息时，可直接调用 Slack MCP 提供的只读工具（不要说找不到 Slack 工具，不要向用户索要 SLACK_TOKEN 环境变量，也不要让用户切去 Orca Slack）。`,
+    readOnlyBoundaryRule,
+    replyStyleRule,
   ].join('\n');
 }

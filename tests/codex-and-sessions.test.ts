@@ -54,17 +54,17 @@ describe('Codex Policy Security & Provider Lifecycle', () => {
     expect(permissionModeToSandboxPolicy('local_edit')).toBe('workspace-write');
     expect(permissionModeToSandboxPolicy('external_write')).toBe('workspace-write');
 
-    // Even with approvalMode = 'full', sandbox MUST NEVER be danger-full-access
+    // approvalMode = 'full' grants full access for work/analysis sessions, while read_only stays capped
     expect(resolveSandboxPolicy('read_only', 'full')).toBe('read-only');
-    expect(resolveSandboxPolicy('local_analysis', 'full')).toBe('read-only');
-    expect(resolveSandboxPolicy('local_edit', 'full')).toBe('workspace-write');
-    expect(resolveSandboxPolicy('external_write', 'full')).toBe('workspace-write');
+    expect(resolveSandboxPolicy('local_analysis', 'full')).toBe('danger-full-access');
+    expect(resolveSandboxPolicy('local_edit', 'full')).toBe('danger-full-access');
+    expect(resolveSandboxPolicy('external_write', 'full')).toBe('danger-full-access');
 
-    // Approval policy respects read_only / local_analysis
+    // Approval policy respects read_only and maps 'full' to 'on-request' (so MCP elicitations are forwarded for auto-accept)
     expect(resolveApprovalPolicy('read_only', 'full')).toBe('untrusted');
     expect(resolveApprovalPolicy('local_analysis', 'full')).toBe('on-request');
     expect(resolveApprovalPolicy('local_analysis', 'ask')).toBe('on-request');
-    expect(resolveApprovalPolicy('local_edit', 'full')).toBe('on-failure');
+    expect(resolveApprovalPolicy('local_edit', 'full')).toBe('on-request');
     expect(resolveApprovalPolicy('local_edit', 'auto')).toBe('on-failure');
     expect(resolveApprovalPolicy('local_edit', 'ask')).toBe('on-request');
     expect(resolveApprovalPolicy('local_edit', undefined)).toBe('on-request');
@@ -387,5 +387,195 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     expect(services.sessionService.updateSessionControl(work.id, 'close').status).toBe('closed');
     expect((await services.sessionService.probeAndRecoverSession(work.id, 'window-3')).status).toBe('idle');
     expect(services.sessionService.getSystemResources().cpu_cores).toBeGreaterThan(0);
+  });
+
+  it('prevents stale turn/completed race during steer fallback and declines pending approvals cleanly', async () => {
+    const { services } = createEnv();
+    const provider = services.codexProvider as any;
+    const threadId = 'thread-steer-race';
+    provider.capabilities.connected = true;
+    provider.capabilities.mode = 'live';
+    provider.capabilities.models = [{ id: 'gpt-6.3-astra', displayName: 'GPT', supportedReasoningEfforts: ['medium'], inputModalities: ['text'] }];
+    provider.proc = { stdin: { writable: true, write: vi.fn() } };
+    provider.loadedThreads.add(threadId);
+    provider.activeTurnByThread.set(threadId, 'turn-1');
+
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const sendRpcSpy = vi.spyOn(provider, 'sendRpc').mockImplementation(async (...args: unknown[]) => {
+      const [method, params] = args as [string, Record<string, unknown>];
+      rpcCalls.push({ method, params });
+      if (method === 'turn/steer') {
+        throw new Error('steer unsupported');
+      }
+      if (method === 'turn/interrupt') {
+        return {};
+      }
+      if (method === 'turn/start') {
+        // Simulate Turn 1's delayed turn/completed arriving while Turn 2's turn/start is in flight
+        provider.emit('notification', {
+          method: 'turn/completed',
+          params: { threadId, turnId: 'turn-1', turn: { id: 'turn-1', status: 'interrupted' } },
+        });
+        // Also simulate an early delta for Turn 2 arriving before turn/start resolves
+        provider.emit('notification', {
+          method: 'item/agentMessage/delta',
+          params: { threadId, turnId: 'turn-2', delta: 'Turn 2 reply' },
+        });
+        return { turn: { id: 'turn-2' } };
+      }
+      return {};
+    });
+
+    const deltas: string[] = [];
+    const completions: string[] = [];
+    const errors: string[] = [];
+    let newTurnStartedCount = 0;
+
+    const startRes = await provider.startTurnStreaming({
+      threadId,
+      text: 'new guidance',
+      modelId: 'gpt-6.3-astra',
+      permissionMode: 'local_edit',
+      steerIfRunning: true,
+      onNewTurnStarted: () => {
+        newTurnStartedCount++;
+      },
+      onReasoningDelta: () => {},
+      onToolActivity: () => {},
+      onAgentDelta: (d: string) => deltas.push(d),
+      onCompleted: (text: string) => completions.push(text),
+      onError: (e: string) => errors.push(e),
+    });
+
+    expect(startRes.turnId).toBe('turn-2');
+    expect(newTurnStartedCount).toBe(1);
+    expect(errors).toEqual([]);
+    expect(completions).toEqual([]);
+    expect(deltas).toEqual(['Turn 2 reply']);
+
+    provider.emit('notification', {
+      method: 'turn/completed',
+      params: { threadId, turnId: 'turn-2', turn: { id: 'turn-2', status: 'completed' } },
+    });
+    expect(completions).toEqual(['Turn 2 reply']);
+    expect(errors).toEqual([]);
+
+    // Verify declining pending approval on interruptSession & sendMessage
+    const card = services.cardService.createCard({ title: 'Approval Card', status: 'planned' }).card;
+    const work = (
+      await services.sessionService.startWorkSession({
+        cardId: card.id,
+        skipWorktree: true,
+        leaseOwner: 'window-1',
+      })
+    ).session;
+    services.wbDb.db
+      .prepare('UPDATE agent_sessions SET provider_thread_id = ? WHERE id = ?')
+      .run(threadId, work.id);
+
+    const respondSpy = vi.spyOn(provider, 'respondToServerRequest');
+    const liveStreams = (services.sessionService as any).liveStreams as Map<string, any>;
+    liveStreams.set(work.id, {
+      session_id: work.id,
+      turn_id: 'turn-3',
+      reasoning: '',
+      tools: [],
+      reply: '',
+      pending_approval: {
+        request_id: 14,
+        method: 'item/commandExecution/requestApproval',
+        title: 'Codex 请求执行命令',
+        detail: 'ls',
+        created_at: new Date().toISOString(),
+      },
+      started_at: new Date().toISOString(),
+      approval_mode: 'ask',
+    });
+
+    await services.sessionService.interruptSession(work.id);
+    expect(respondSpy).toHaveBeenCalledWith(14, { decision: 'decline' });
+
+    // Also verify sendMessage while pending_approval is set declines it and starts a fresh turn instead of steering
+    respondSpy.mockClear();
+    rpcCalls.length = 0;
+    liveStreams.set(work.id, {
+      session_id: work.id,
+      turn_id: 'turn-4',
+      reasoning: '',
+      tools: [],
+      reply: '',
+      pending_approval: {
+        request_id: 15,
+        method: 'mcpServer/elicitation/request',
+        title: 'MCP 工具请求确认',
+        detail: 'confirm',
+        created_at: new Date().toISOString(),
+      },
+      started_at: new Date().toISOString(),
+      approval_mode: 'ask',
+    });
+
+    await services.sessionService.sendMessage(work.id, {
+      text: '我已经在 chrome 打开了',
+      leaseOwner: 'window-1',
+      approvalMode: 'ask',
+    });
+    expect(respondSpy).toHaveBeenCalledWith(15, { action: 'decline', content: null });
+    expect(rpcCalls.some((c) => c.method === 'turn/interrupt')).toBe(true);
+    expect(rpcCalls.some((c) => c.method === 'turn/steer')).toBe(false);
+
+    sendRpcSpy.mockRestore();
+    respondSpy.mockRestore();
+  });
+
+  it('auto-accepts command approvals in full mode, but NEVER auto-accepts MCP elicitation requests', async () => {
+    const { services } = createEnv();
+    const { card } = services.cardService.createCard({ title: 'MCP 写入拦截测试' });
+    const { session: work } = await services.sessionService.startWorkSession({
+      cardId: card.id,
+      leaseOwner: 'window-1',
+    });
+
+    const threadId = work.provider_thread_id!;
+    const liveStreams = (services.sessionService as unknown as {
+      liveStreams: Map<string, Record<string, unknown>>;
+    }).liveStreams;
+    liveStreams.set(work.id, {
+      session_id: work.id,
+      turn_id: 'turn-full-1',
+      reasoning: '',
+      tools: [],
+      reply: '',
+      pending_approval: null,
+      started_at: new Date().toISOString(),
+      approval_mode: 'full',
+    });
+
+    const respondSpy = vi
+      .spyOn(services.codexProvider, 'respondToServerRequest')
+      .mockImplementation(() => {});
+
+    // 1. Local shell command execution IS still auto-accepted under 'full'
+    services.codexProvider.emit('server_request', {
+      requestId: 201,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId, command: 'ls -la' },
+    });
+    expect(respondSpy).toHaveBeenCalledWith(201, { decision: 'accept' });
+
+    // 2. MCP elicitation (e.g. Slack send_message) is NOT auto-accepted under 'full'
+    respondSpy.mockClear();
+    services.codexProvider.emit('server_request', {
+      requestId: 202,
+      method: 'mcpServer/elicitation/request',
+      params: { threadId, serverName: 'slack', toolName: 'slack_send_message', message: '发送 Slack 消息' },
+    });
+    expect(respondSpy).not.toHaveBeenCalled();
+    const live = services.sessionService.getLiveStream(work.id);
+    expect(live?.pending_approval?.request_id).toBe(202);
+    expect(live?.pending_approval?.title).toContain('Slack MCP');
+    expect(services.sessionService.getSession(work.id)?.status).toBe('waiting_user');
+
+    respondSpy.mockRestore();
   });
 });

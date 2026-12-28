@@ -67,6 +67,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   };
 
   svc.sessionService.on('session_event', (evt) => broadcast('session_event', evt));
+  svc.sessionService.on('session_event_updated', (evt) => broadcast('session_event_updated', evt));
   svc.sessionService.on('session_updated', (sess) => broadcast('session_updated', sess));
   svc.sessionService.on('session_stream', (chunk) => broadcast('session_stream', chunk));
   svc.cardService.on('card_updated', (card) => broadcast('card_updated', card));
@@ -257,6 +258,16 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       const card = svc.cardService.archiveCard(req.params.id, req.body.archive !== false);
       broadcast('card_updated', card);
       res.json({ card });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/pr-review', async (req, res) => {
+    try {
+      const result = await svc.slackService.triggerCardPrReview(req.params.id);
+      broadcast('card_updated', result.card);
+      res.json(result);
     } catch (err) {
       handleError(res, err);
     }
@@ -486,6 +497,31 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       const decision = req.body.decision === 'accept' ? 'accept' : 'decline';
       const session = svc.sessionService.respondToApproval(req.params.id, req.body.request_id, decision);
       res.json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/slack-reply-drafts/:eventId/confirm', async (req, res) => {
+    try {
+      const result = await svc.slackService.confirmSlackReplyDraft({
+        sessionId: req.params.id,
+        eventId: req.params.eventId,
+        text: typeof req.body?.text === 'string' ? req.body.text : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/slack-reply-drafts/:eventId/dismiss', (req, res) => {
+    try {
+      const event = svc.slackService.dismissSlackReplyDraft({
+        sessionId: req.params.id,
+        eventId: req.params.eventId,
+      });
+      res.json({ event });
     } catch (err) {
       handleError(res, err);
     }

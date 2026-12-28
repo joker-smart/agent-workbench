@@ -252,12 +252,13 @@ export class CodexAppServerProvider extends EventEmitter {
     skills?: Array<{ name: string; path: string }>;
     images?: string[];
     steerIfRunning?: boolean;
+    onNewTurnStarted?: () => void;
     onReasoningDelta: (delta: string) => void;
     onToolActivity: (label: string) => void;
     onAgentDelta: (delta: string) => void;
     onCompleted: (finalText: string) => void;
     onError: (errMsg: string) => void;
-  }): Promise<{ turnId: string; newThreadId?: string }> {
+  }): Promise<{ turnId: string; newThreadId?: string; steered?: boolean }> {
     const fullText = params.contextPrefix ? `${params.contextPrefix}\n\n---\n用户消息：\n${params.text}` : params.text;
     const input: Array<Record<string, unknown>> = [{ type: 'text', text: fullText }];
     for (const imgPath of params.images ?? []) {
@@ -268,6 +269,7 @@ export class CodexAppServerProvider extends EventEmitter {
     }
 
     if (this.capabilities.mode !== 'live' || !this.proc) {
+      params.onNewTurnStarted?.();
       const turnId = `turn-local-${Date.now()}`;
       const reply = `[Codex ${params.modelId} · ${params.effort ?? 'medium'}] 已收到：「${params.text.slice(0, 120)}」`;
       params.onAgentDelta(reply);
@@ -292,16 +294,21 @@ export class CodexAppServerProvider extends EventEmitter {
       }
     }
 
+    let ignoredTurnId: string | null = null;
+
     // Steer / force-interrupt active turn if already running (引导模式)
     if (params.steerIfRunning && this.activeTurnByThread.has(activeThreadId)) {
       const existingTurnId = this.activeTurnByThread.get(activeThreadId)!;
       try {
         await this.sendRpc('turn/steer', { threadId: activeThreadId, turnId: existingTurnId, input }, 5000);
-        return { turnId: existingTurnId, newThreadId };
+        return { turnId: existingTurnId, newThreadId, steered: true };
       } catch {
         // Fallback: force interrupt active turn and start fresh turn with the new user guidance
+        ignoredTurnId = existingTurnId;
         await this.interruptTurn(activeThreadId, existingTurnId);
       }
+    } else if (!params.steerIfRunning && this.activeTurnByThread.has(activeThreadId)) {
+      ignoredTurnId = this.activeTurnByThread.get(activeThreadId) ?? null;
     }
 
     // Ensure no stale listener from an earlier turn on the same thread remains attached
@@ -310,9 +317,12 @@ export class CodexAppServerProvider extends EventEmitter {
       staleCleanup();
     }
 
+    params.onNewTurnStarted?.();
+
     let collected = '';
     let finished = false;
     let currentTurnId: string | null = null;
+    const earlyNotifications: JsonRpcResponse[] = [];
 
     const cleanup = () => {
       if (finished) return;
@@ -332,13 +342,9 @@ export class CodexAppServerProvider extends EventEmitter {
       params.onError('Codex App Server 进程意外退出');
     };
 
-    const onNotif = (msg: JsonRpcResponse) => {
+    const handleNotif = (msg: JsonRpcResponse) => {
       const method = msg.method ?? '';
       const p = (msg.params ?? {}) as Record<string, unknown>;
-      const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
-      if (msgThreadId && msgThreadId !== activeThreadId) return;
-      const msgTurnId = String(p.turnId ?? (p.turn as Record<string, unknown>)?.id ?? '');
-      if (currentTurnId && msgTurnId && msgTurnId !== currentTurnId) return;
 
       if (
         method === 'item/reasoning/summaryTextDelta' ||
@@ -357,6 +363,10 @@ export class CodexAppServerProvider extends EventEmitter {
           params.onToolActivity('修改文件');
         } else if (itemType === 'mcpToolCall' || itemType === 'webSearch') {
           params.onToolActivity(`调用工具：${String(item.name ?? itemType)}`);
+        } else if (itemType === 'agentMessage' && collected.trim().length > 0 && !collected.endsWith('\n\n')) {
+          const sep = collected.endsWith('\n') ? '\n' : '\n\n';
+          collected += sep;
+          params.onAgentDelta(sep);
         }
       } else if (method === 'item/agentMessage/delta' || method === 'agentMessage/delta') {
         const delta = String(p.delta ?? p.text ?? '');
@@ -373,6 +383,14 @@ export class CodexAppServerProvider extends EventEmitter {
       } else if (method === 'turn/completed') {
         cleanup();
         const turn = (p.turn ?? {}) as Record<string, unknown>;
+        if (turn.status === 'interrupted' || turn.status === 'canceled') {
+          if (collected.trim()) {
+            params.onCompleted(`${collected.trim()}\n\n[已打断]`);
+          } else {
+            params.onError('已打断当前思考');
+          }
+          return;
+        }
         if (turn.status === 'failed' || turn.error) {
           const errObj = turn.error as Record<string, unknown> | string | null;
           const errMsg =
@@ -403,6 +421,20 @@ export class CodexAppServerProvider extends EventEmitter {
       }
     };
 
+    const onNotif = (msg: JsonRpcResponse) => {
+      const p = (msg.params ?? {}) as Record<string, unknown>;
+      const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
+      if (msgThreadId && msgThreadId !== activeThreadId) return;
+      const msgTurnId = String(p.turnId ?? (p.turn as Record<string, unknown>)?.id ?? '');
+      if (ignoredTurnId && msgTurnId === ignoredTurnId) return;
+      if (currentTurnId === null) {
+        earlyNotifications.push(msg);
+        return;
+      }
+      if (msgTurnId && msgTurnId !== currentTurnId) return;
+      handleNotif(msg);
+    };
+
     this.activeTurnCleanupByThread.set(activeThreadId, cleanup);
     this.on('notification', onNotif);
     this.once('exit', onExit);
@@ -420,6 +452,14 @@ export class CodexAppServerProvider extends EventEmitter {
       const turnId = res?.turn?.id ?? `turn-${Date.now()}`;
       currentTurnId = turnId;
       this.activeTurnByThread.set(activeThreadId, turnId);
+      for (const buffered of earlyNotifications) {
+        if (finished) break;
+        const bp = (buffered.params ?? {}) as Record<string, unknown>;
+        const bTurnId = String(bp.turnId ?? (bp.turn as Record<string, unknown>)?.id ?? '');
+        if (!bTurnId || bTurnId === currentTurnId) {
+          handleNotif(buffered);
+        }
+      }
       return { turnId, newThreadId };
     } catch (err) {
       cleanup();
@@ -472,8 +512,9 @@ export class CodexAppServerProvider extends EventEmitter {
         }
       }
 
-      // Collect streamed agent message deltas until turn/completed
+      // Collect streamed agent message deltas until turn/completed; prefer the final completed agentMessage item
       let collected = '';
+      let lastCompletedAgentMessage = '';
       let turnOutcome: 'completed' | 'failed' | 'canceled' | 'timeout' | 'exited' = 'timeout';
       let turnErrorMsg = '';
       let doneResolve!: () => void;
@@ -495,8 +536,8 @@ export class CodexAppServerProvider extends EventEmitter {
           }
         } else if (method === 'item/completed') {
           const item = (p.item ?? {}) as Record<string, unknown>;
-          if (item.type === 'agentMessage' && typeof item.text === 'string' && !collected) {
-            collected = item.text;
+          if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim()) {
+            lastCompletedAgentMessage = item.text.trim();
           }
         } else if (method === 'turn/completed') {
           turnOutcome = 'completed';
@@ -514,7 +555,7 @@ export class CodexAppServerProvider extends EventEmitter {
         const allow = params.autoApproveServerRequests
           ? params.autoApproveServerRequests({ method: req.method, params: req.params })
           : false;
-        this.respondToServerRequest(req.requestId, { decision: allow ? 'accept' : 'decline' });
+        this.respondToServerRequest(req.requestId, buildServerRequestApprovalResult(req.method, allow ? 'accept' : 'decline'));
       };
 
       const onTurnExit = () => {
@@ -555,7 +596,7 @@ export class CodexAppServerProvider extends EventEmitter {
 
         return {
           turnId: res?.turn?.id ?? `turn-${Date.now()}`,
-          replyText: collected.trim() || 'Codex 已完成当前回合处理（无文本回复）。',
+          replyText: lastCompletedAgentMessage || collected.trim() || 'Codex 已完成当前回合处理（无文本回复）。',
           newThreadId,
         };
       } finally {
@@ -802,23 +843,34 @@ export function permissionModeToSandboxPolicy(mode: PermissionMode): string {
   }
 }
 
+export function buildServerRequestApprovalResult(
+  method: string,
+  decision: 'accept' | 'decline'
+): Record<string, unknown> {
+  if (method === 'mcpServer/elicitation/request') {
+    return decision === 'accept' ? { action: 'accept', content: {} } : { action: 'decline', content: null };
+  }
+  return { decision };
+}
+
 export function resolveApprovalPolicy(mode: PermissionMode, approvalMode?: ApprovalMode): string {
-  // Enforce permissionMode as an upper bound: read_only / local_analysis / external_write never skip approvals
-  if (mode === 'read_only' || mode === 'external_write') return 'untrusted';
+  if (mode === 'read_only') return 'untrusted';
+  // Use 'on-request' for 'full' so Codex forwards MCP elicitations (e.g. Slack send_message)
+  // to our backend for instant auto-accept instead of rejecting them internally under 'never'.
+  if (approvalMode === 'full') return 'on-request';
+  if (mode === 'external_write') return 'untrusted';
   if (mode === 'local_analysis') {
     if (approvalMode === 'ask') return 'on-request';
     return permissionModeToApprovalPolicy(mode);
   }
-  if (approvalMode === 'full') return 'on-failure';
   if (approvalMode === 'auto') return 'on-failure';
   if (approvalMode === 'ask') return 'on-request';
   return permissionModeToApprovalPolicy(mode);
 }
 
-export function resolveSandboxPolicy(mode: PermissionMode, _approvalMode?: ApprovalMode): string {
-  // Never return danger-full-access; permissionMode strictly caps sandbox access
-  if (mode === 'read_only' || mode === 'local_analysis') {
-    return 'read-only';
-  }
+export function resolveSandboxPolicy(mode: PermissionMode, approvalMode?: ApprovalMode): string {
+  if (mode === 'read_only') return 'read-only';
+  if (approvalMode === 'full') return 'danger-full-access';
+  if (mode === 'local_analysis') return 'read-only';
   return permissionModeToSandboxPolicy(mode);
 }
