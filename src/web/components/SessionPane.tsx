@@ -1,9 +1,13 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   GitBranch,
+  GitFork,
+  ImagePlus,
   Loader2,
   MessageSquareReply,
   Send,
@@ -15,13 +19,14 @@ import {
 import type {
   AgentSession,
   ApprovalMode,
+  Attachment,
   Card,
   ProviderCapabilities,
   SessionEvent,
   SlackReplyDraftPayload,
 } from '@shared/types';
 import { formatDisplayTime } from '@shared/time';
-import { api } from '../api/client';
+import { api, ContextRefreshRequired } from '../api/client';
 import { sessionNumber } from '../session-label';
 import { MarkdownView } from './MarkdownView';
 
@@ -32,6 +37,7 @@ interface SessionPaneProps {
   resources: Record<string, unknown> | null;
   drafts: Record<string, string>;
   onDraftChange: (sessionId: string, val: string) => void;
+  onSelectSession?: (session: AgentSession) => void;
   onRefreshAll: () => void;
   onResizeStart?: (e: React.PointerEvent) => void;
   onCollapse?: () => void;
@@ -43,6 +49,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   capabilities,
   drafts,
   onDraftChange,
+  onSelectSession,
   onRefreshAll,
   onResizeStart,
   onCollapse,
@@ -63,14 +70,20 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [skillQuery, setSkillQuery] = useState<string | null>(null);
   const [skillActiveIdx, setSkillActiveIdx] = useState(0);
+  const [pendingImagesBySession, setPendingImagesBySession] = useState<Record<string, Attachment[]>>({});
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
   const [sending, setSending] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [copiedEventId, setCopiedEventId] = useState<string | null>(null);
+  const [forkingEventId, setForkingEventId] = useState<string | null>(null);
   const [replyDraftEdits, setReplyDraftEdits] = useState<Record<string, string>>({});
   const [replyDraftBusy, setReplyDraftBusy] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<{ id: number; text: string; tone: 'info' | 'error' } | null>(null);
   const showFeedback = (text: string, tone: 'info' | 'error' = 'info') => {
     setFeedback({ id: Date.now() + Math.random(), text, tone });
   };
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
   const pendingInitialScrollRef = useRef<boolean>(false);
@@ -305,11 +318,16 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   }
 
   const draft = drafts[session.id] ?? '';
+  const pendingImages = pendingImagesBySession[session.id] ?? [];
   const availableModels = capabilities?.models?.length
     ? capabilities.models
-    : [{ id: modelId, displayName: modelId, supportedReasoningEfforts: ['low', 'medium', 'high'] }];
+    : [{ id: modelId, displayName: modelId, inputModalities: ['text', 'image'], supportedReasoningEfforts: ['low', 'medium', 'high'] }];
 
   const currentModel = availableModels.find((m) => m.id === modelId);
+  const supportsImageInput =
+    !currentModel?.inputModalities ||
+    currentModel.inputModalities.length === 0 ||
+    currentModel.inputModalities.includes('image');
   const rawEfforts = currentModel?.supportedReasoningEfforts;
   const efforts: string[] =
     Array.isArray(rawEfforts) && rawEfforts.length > 0
@@ -361,27 +379,102 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
   const isRunning = session.status === 'running' || session.status === 'preparing' || liveStream !== null;
 
+  const isSupportedImageFile = (file: File) => {
+    if (['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) return true;
+    return /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+  };
+
+  const handleImageFilesUpload = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    const validFiles = list.filter(isSupportedImageFile);
+    if (validFiles.length === 0) {
+      showFeedback('仅支持上传 PNG、JPG、WebP、GIF 格式图片', 'error');
+      return;
+    }
+    if (validFiles.length < list.length) {
+      showFeedback('已忽略不支持的文件格式，仅上传图片文件', 'info');
+    }
+
+    const targetSessionId = session.id;
+    const targetCardId = session.card_id;
+    setUploadingImage(true);
+    try {
+      const uploaded: Attachment[] = [];
+      for (const file of validFiles) {
+        const res = await api.uploadAttachment(targetCardId, file, targetSessionId);
+        uploaded.push(res.attachment);
+      }
+      setPendingImagesBySession((prev) => ({
+        ...prev,
+        [targetSessionId]: [...(prev[targetSessionId] ?? []), ...uploaded],
+      }));
+      if (!supportsImageInput) {
+        showFeedback(`图片已上传，但当前模型 ${modelId} 不支持图片输入，请先切换模型`, 'info');
+      }
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSessionId) {
+        showFeedback(`上传图片失败：${(err as Error).message}`, 'error');
+      }
+    } finally {
+      setUploadingImage(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleRemovePendingImage = async (att: Attachment) => {
+    const targetSessionId = session.id;
+    setPendingImagesBySession((prev) => ({
+      ...prev,
+      [targetSessionId]: (prev[targetSessionId] ?? []).filter((item) => item.id !== att.id),
+    }));
+    try {
+      await api.deleteAttachment(att.id);
+    } catch {
+      // ignore cleanup error if already deleted
+    }
+  };
+
   const handleSend = async (confirmIntent = false) => {
-    if (!draft.trim() || sending) return;
+    if ((!draft.trim() && pendingImages.length === 0) || sending || uploadingImage) return;
+    if (pendingImages.length > 0 && !supportsImageInput) {
+      showFeedback(`当前模型 ${modelId} 不支持图片输入，请切换支持图片的模型`, 'error');
+      return;
+    }
     const targetSessionId = session.id;
     const textToSend = draft.trim();
+    const imagesToSend = [...pendingImages];
     setSending(true);
     setFeedback(null);
     shouldAutoScrollRef.current = true;
     setShowScrollToBottom(false);
     onDraftChange(targetSessionId, '');
+    if (imagesToSend.length > 0) {
+      setPendingImagesBySession((prev) => ({ ...prev, [targetSessionId]: [] }));
+    }
     try {
       const skillsPayload = validSkills
         .filter((s) => selectedSkills.includes(s.name))
         .map((s) => ({ name: s.name, path: s.path }));
 
-      const res = await api.sendSessionMessage(targetSessionId, {
+      const message = {
         text: textToSend,
         model_id: modelId,
         reasoning_effort: effort,
         approval_mode: approvalMode,
         skills: skillsPayload,
+        images: imagesToSend.map((img) => img.storage_path),
+        attachments: imagesToSend.map((img) => ({
+          id: img.id,
+          fileName: img.file_name,
+          path: img.storage_path,
+        })),
         confirm_intent: confirmIntent,
+      };
+      const res = await api.sendSessionMessage(targetSessionId, message).catch((err) => {
+        if (!(err instanceof ContextRefreshRequired) || activeSessionIdRef.current !== targetSessionId) throw err;
+        if (!window.confirm(err.message)) throw err;
+        return api.sendSessionMessage(targetSessionId, { ...message, context_revision: err.revision });
       });
       if (activeSessionIdRef.current === targetSessionId) {
         setEvents((prev) => {
@@ -400,11 +493,51 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       onRefreshAllRef.current();
     } catch (err) {
       onDraftChange(targetSessionId, textToSend);
+      if (imagesToSend.length > 0) {
+        setPendingImagesBySession((prev) => ({
+          ...prev,
+          [targetSessionId]: [...imagesToSend, ...(prev[targetSessionId] ?? [])],
+        }));
+      }
       if (activeSessionIdRef.current === targetSessionId) {
-        showFeedback(`发送失败：${(err as Error).message}`, 'error');
+        if (err instanceof ContextRefreshRequired) {
+          showFeedback('卡片内容有变化，草稿已保留。重新发送时可确认刷新。', 'info');
+        } else {
+          showFeedback(`发送失败：${(err as Error).message}`, 'error');
+        }
       }
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleCopyAgentReply = async (eventId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedEventId(eventId);
+      window.setTimeout(() => {
+        setCopiedEventId((prev) => (prev === eventId ? null : prev));
+      }, 1800);
+    } catch {
+      showFeedback('复制失败，请检查浏览器剪贴板权限', 'error');
+    }
+  };
+
+  const handleForkFromEvent = async (eventId: string) => {
+    if (forkingEventId) return;
+    setForkingEventId(eventId);
+    try {
+      const res = await api.forkSession(session.id, {
+        event_id: eventId,
+        approval_mode: approvalMode,
+      });
+      await onRefreshAllRef.current();
+      onSelectSession?.(res.session);
+      showFeedback('已从此回复分叉新会话', 'info');
+    } catch (err) {
+      showFeedback(`Fork 失败：${(err as Error).message}`, 'error');
+    } finally {
+      setForkingEventId(null);
     }
   };
 
@@ -552,10 +685,37 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           const hasWorkTrace = Boolean(savedReasoning) || savedTools.length > 0;
 
           if (isUser) {
+            const userAttachments = Array.isArray(ev.payload.attachments)
+              ? (ev.payload.attachments as Array<{ id?: string; fileName?: string; path?: string }>).filter(
+                  (a) => Boolean(a?.id)
+                )
+              : [];
+            const userText = String(ev.payload.text ?? '');
             return (
               <div key={ev.id} className="msg-user-row">
                 <div className="msg-user-bubble" title={formatDisplayTime(ev.created_at)}>
-                  <div style={{ whiteSpace: 'pre-wrap' }}>{String(ev.payload.text ?? '')}</div>
+                  {userAttachments.length > 0 && (
+                    <div className="msg-user-images">
+                      {userAttachments.map((att, idx) => (
+                        <a
+                          key={att.id ?? idx}
+                          href={`/api/attachments/${att.id}/content`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="msg-user-image-link"
+                          title={att.fileName ?? '查看图片'}
+                        >
+                          <img
+                            src={`/api/attachments/${att.id}/content`}
+                            alt={att.fileName ?? '上传的图片'}
+                            className="msg-user-image-thumb"
+                            loading="lazy"
+                          />
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                  {userText && <div style={{ whiteSpace: 'pre-wrap' }}>{userText}</div>}
                 </div>
               </div>
             );
@@ -763,6 +923,11 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             );
           }
 
+          const rawAgentText = String(ev.payload.text ?? ev.payload.explanation ?? JSON.stringify(ev.payload));
+          const displayAgentText = formatAgentMessageForDisplay(rawAgentText);
+          const isCopied = copiedEventId === ev.id;
+          const isForking = forkingEventId === ev.id;
+
           return (
             <div key={ev.id} className="msg-agent-block">
               {hasWorkTrace && (
@@ -789,7 +954,29 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 </details>
               )}
               <div className="msg-agent-text">
-                <MarkdownView content={formatAgentMessageForDisplay(String(ev.payload.text ?? ev.payload.explanation ?? JSON.stringify(ev.payload)))} />
+                <MarkdownView content={displayAgentText} />
+              </div>
+              <div className="msg-agent-actions">
+                <button
+                  type="button"
+                  className="msg-action-btn"
+                  title={isCopied ? '已复制' : '复制回复'}
+                  aria-label={isCopied ? '已复制' : '复制回复'}
+                  onClick={() => void handleCopyAgentReply(ev.id, displayAgentText)}
+                >
+                  {isCopied ? <Check size={14} /> : <Copy size={14} />}
+                </button>
+                <button
+                  type="button"
+                  className="msg-action-btn"
+                  title="从此回复 Fork 新会话"
+                  aria-label="从此回复 Fork 新会话"
+                  disabled={Boolean(forkingEventId)}
+                  onClick={() => void handleForkFromEvent(ev.id)}
+                >
+                  {isForking ? <Loader2 size={14} className="spin-icon" /> : <GitFork size={14} />}
+                </button>
+                <span className="msg-action-time">{formatDisplayTime(ev.created_at)}</span>
               </div>
             </div>
           );
@@ -977,7 +1164,63 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           </div>
         )}
 
-        <div className="codex-composer-card">
+        <div
+          className={`codex-composer-card${isDraggingImage ? ' is-drag-over' : ''}`}
+          onDragOver={(e) => {
+            if (Array.from(e.dataTransfer.types).includes('Files')) {
+              e.preventDefault();
+              setIsDraggingImage(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDraggingImage(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingImage(false);
+            if (e.dataTransfer.files?.length) {
+              void handleImageFilesUpload(e.dataTransfer.files);
+            }
+          }}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void handleImageFilesUpload(e.target.files);
+              }
+            }}
+          />
+
+          {pendingImages.length > 0 && (
+            <div className="codex-composer-images" aria-label="待发送图片">
+              {pendingImages.map((img) => (
+                <div key={img.id} className="codex-composer-image-item">
+                  <img
+                    src={`/api/attachments/${img.id}/content`}
+                    alt={img.file_name}
+                    className="codex-composer-image-thumb"
+                  />
+                  <button
+                    type="button"
+                    className="codex-composer-image-remove"
+                    title={`移除 ${img.file_name}`}
+                    aria-label={`移除图片 ${img.file_name}`}
+                    onClick={() => void handleRemovePendingImage(img)}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           {selectedSkills.length > 0 && (
             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', padding: '8px 10px 0' }}>
               {selectedSkills.map((name) => (
@@ -997,9 +1240,30 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
           <textarea
             className="codex-composer-input"
-            placeholder="输入消息，输入 $ 调出 Skill... (Enter 发送，Shift+Enter 换行)"
+            placeholder="输入消息，输入 $ 调出 Skill，或粘贴/拖拽图片... (Enter 发送，Shift+Enter 换行)"
             value={draft}
             onChange={(e) => handleDraftInput(e.target.value)}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items ?? []);
+              const imageFiles: File[] = [];
+              for (const item of items) {
+                if (item.kind === 'file' && item.type.startsWith('image/')) {
+                  const f = item.getAsFile();
+                  if (f) imageFiles.push(f);
+                }
+              }
+              if (imageFiles.length === 0 && e.clipboardData?.files?.length) {
+                for (const f of Array.from(e.clipboardData.files)) {
+                  if (isSupportedImageFile(f)) imageFiles.push(f);
+                }
+              }
+              if (imageFiles.length > 0) {
+                if (!e.clipboardData?.getData('text/plain')) {
+                  e.preventDefault();
+                }
+                void handleImageFilesUpload(imageFiles);
+              }
+            }}
             onKeyDown={(e) => {
               if (skillQuery !== null && filteredSkills.length > 0) {
                 if (e.key === 'ArrowDown') {
@@ -1032,6 +1296,17 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
           <div className="codex-composer-footer">
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="codex-image-upload-btn"
+                title="上传图片（支持 PNG/JPG/WebP/GIF，也可直接粘贴或拖拽）"
+                aria-label="上传图片"
+                disabled={uploadingImage || sending}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {uploadingImage ? <Loader2 size={14} className="spin-icon" /> : <ImagePlus size={14} />}
+              </button>
+
               <select
                 className="codex-inline-select"
                 aria-label="选择模型"
@@ -1110,7 +1385,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               <button
                 className="btn-dark"
                 style={{ minHeight: 30, height: 30, padding: '0 12px', borderRadius: 999, fontSize: 12 }}
-                disabled={sending || !draft.trim()}
+                disabled={sending || uploadingImage || (!draft.trim() && pendingImages.length === 0)}
                 onClick={() => handleSend(false)}
               >
                 <Send size={13} />

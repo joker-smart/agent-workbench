@@ -8,7 +8,7 @@ import { CardService } from './card-service.js';
 import { CodexAppServerProvider } from './codex-provider.js';
 import { KeychainService } from './keychain.js';
 import type { SessionService } from './session-service.js';
-import { buildSlackMcpInstructionBlock, discoverSlackMcpInfo } from './slack-mcp-discovery.js';
+import { discoverSlackMcpInfo, SLACK_READ_ONLY } from './slack-mcp-discovery.js';
 
 export const REDACTION_RULE_VERSION = 'v1.0';
 
@@ -1184,7 +1184,7 @@ export class SlackService {
         : `尚无历史游标：保留最近 72 小时（after=${lookbackEpochSec}，即 ${lookbackIsoDate} 起）内的新消息。`;
 
     const prompt = [
-      buildSlackMcpInstructionBlock(),
+      `${SLACK_READ_ONLY}服务名 ${discoverSlackMcpInfo().serverName}。`,
       `你的任务：快速通过 Slack MCP 拉取最近与当前已登录 Slack 账号本人相关的新消息（重点捕捉别人 @你 发起的 PR Review、任务指派和直接私聊）。`,
       `效率约束（非常重要，防止超时）：`,
       `1. **最多只调用 3~4 次 MCP 工具**，不要反复翻查历史线程或列出所有频道！`,
@@ -1389,7 +1389,7 @@ export class SlackService {
       autoReplySlack: false,
       prestartedSessionId: liveSession?.id ?? null,
     }).catch((err) => {
-      if (liveSession && this.sessionService) {
+      if (liveSession && this.sessionService?.getSession(liveSession.id)?.status === 'running') {
         this.sessionService.finishAutomatedReviewSession(liveSession.id, {
           prUrl,
           modelId: reviewModelId,
@@ -1463,21 +1463,17 @@ export class SlackService {
       ? (this.sessionService?.getSession(liveReviewSessionId)?.provider_thread_id ?? null)
       : null;
     if (!liveReviewSessionId && this.sessionService) {
-      try {
-        const prSkill = this.findPrReviewSkill();
-        const liveSess = this.sessionService.beginAutomatedReviewSession({
-          cardId: card.id,
-          cwd: reviewCwd,
-          modelId: reviewModelId,
-          effort: reviewEffort,
-          promptSummary: `自动 PR Review：${prUrl}（来自 Slack ${msg.sender_name}${prSkill ? ` · 自动使用 $${prSkill.name}` : ''}）`,
-          prUrl,
-        });
-        liveReviewSessionId = liveSess.id;
-        existingReviewThreadId = liveSess.provider_thread_id ?? null;
-      } catch {
-        // non-fatal
-      }
+      const prSkill = this.findPrReviewSkill();
+      const liveSess = this.sessionService.beginAutomatedReviewSession({
+        cardId: card.id,
+        cwd: reviewCwd,
+        modelId: reviewModelId,
+        effort: reviewEffort,
+        promptSummary: `自动 PR Review：${prUrl}（来自 Slack ${msg.sender_name}${prSkill ? ` · 自动使用 $${prSkill.name}` : ''}）`,
+        prUrl,
+      });
+      liveReviewSessionId = liveSess.id;
+      existingReviewThreadId = liveSess.provider_thread_id ?? null;
     }
 
     let reviewResult: AutomatedPrReviewResult;
@@ -1496,7 +1492,8 @@ export class SlackService {
           liveReviewSessionId
             ? (delta) => this.sessionService?.pushAutomatedReviewDelta(liveReviewSessionId!, delta)
             : undefined,
-          existingReviewThreadId
+          existingReviewThreadId,
+          liveReviewSessionId
         );
         reviewResult = codexRes.result;
         reviewThreadId = codexRes.threadId;
@@ -1674,7 +1671,8 @@ export class SlackService {
     modelId: string,
     effort: string,
     onDelta?: (delta: string) => void,
-    existingThreadId?: string | null
+    existingThreadId?: string | null,
+    reviewSessionId?: string | null
   ): Promise<{ result: AutomatedPrReviewResult; threadId: string | null }> {
     if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
       return {
@@ -1691,19 +1689,21 @@ export class SlackService {
     const matchedRepos = this.boardService.matchReposByText(`${card.title} ${prUrl} ${msg.text}`);
     // Pre-fetch PR metadata & diff on host via gh/glab CLI so Codex read-only sandbox (which blocks shell network) still gets full PR diff!
     const prefetchedPr = await fetchPrContextViaHostCli(prUrl, cwd);
+    const { diff, coverageGap } = prepareReviewDiff(prefetchedPr.ok ? prefetchedPr.diff : null);
 
     const prSkill = this.findPrReviewSkill();
     const prompt = [
-      buildSlackMcpInstructionBlock(),
+      SLACK_READ_ONLY,
       prSkill ? `请严格按照已挂载的 Skill \`$${prSkill.name}\` 的规范与检查清单完成本次 PR Review。` : '',
       `你是自动 PR Code Review Agent。请只读审核以下 PR（禁止修改代码、禁止自动 approve/merge）：`,
       `- PR 链接：${prUrl}`,
       `- Slack 请求者：${msg.sender_name}`,
       `- 匹配本地仓库：${matchedRepos.map((r) => `${r.name} (${r.path})`).join(', ') || cwd}`,
       prefetchedPr.ok
-        ? `已通过本机 CLI 预先拉取 PR 元数据与 Diff：\n\n### PR 信息\n${prefetchedPr.meta}\n\n### PR Diff\n\`\`\`diff\n${prefetchedPr.diff}\n\`\`\``
+        ? `已通过本机 CLI 预先拉取 PR 元数据与 Diff：\n\n### PR 信息\n${prefetchedPr.meta}\n\n### PR Diff\n\`\`\`diff\n${diff}\n\`\`\``
         : `预拉取 PR 失败（${prefetchedPr.error ?? '未知原因'}）。如果是因为 PR 超过 GitHub 20,000 行 diff 接口限制，可以直接在本地仓库只读执行 \`git fetch origin pull/<PR号>/head\` 并用 \`git diff\` 查看变更，无需切换分支。`,
       `请结合上述 PR Diff 与本地仓库上下文代码，仔细检查：逻辑 Bug、边界条件、安全隐患、并发/幂等性、破坏性变更。`,
+      coverageGap ? `${coverageGap}。列出尚未核对的范围，不得给出 approve_ready。` : '',
       `审核完成后，**仅输出严格 JSON 对象**：`,
       `{`,
       `  "verdict": "approve_ready" | "changes_requested" | "needs_human",`,
@@ -1723,6 +1723,7 @@ export class SlackService {
         approvalMode: 'auto',
       });
       threadId = started.threadId;
+      if (reviewSessionId) this.sessionService?.bindReviewThread(reviewSessionId, threadId);
     }
 
     const turnRes = await this.codexProvider.sendTurn({
@@ -1735,13 +1736,11 @@ export class SlackService {
       approvalMode: 'auto',
       skills: prSkill ? [prSkill] : undefined,
       timeoutMs: 180_000,
+      resetTimeoutOnProgress: true,
       autoApproveServerRequests: (req) => isSafeReadOnlyReviewApproval(req),
       onDelta,
     });
     const replyText = turnRes.replyText;
-    if (turnRes.newThreadId) {
-      threadId = turnRes.newThreadId;
-    }
 
     const parsed = extractJsonFromModelReply<Partial<AutomatedPrReviewResult>>(replyText);
     if (!parsed || !parsed.verdict) {
@@ -1749,7 +1748,7 @@ export class SlackService {
         threadId,
         result: {
           verdict: 'needs_human',
-          summary: replyText.slice(0, 400) || '未能解析出结构化 PR Review 结论',
+          summary: [coverageGap, replyText.slice(0, 400) || '未能解析出结构化 PR Review 结论'].filter(Boolean).join('。'),
           issues: [],
           slack_reply: '',
         },
@@ -1760,10 +1759,12 @@ export class SlackService {
       threadId,
       result: {
         verdict:
-          parsed.verdict === 'approve_ready' || parsed.verdict === 'changes_requested'
+          parsed.verdict === 'changes_requested' || (parsed.verdict === 'approve_ready' && !coverageGap)
             ? parsed.verdict
             : 'needs_human',
-        summary: String(parsed.summary ?? ''),
+        summary: coverageGap
+          ? `${coverageGap}，请补查完整变更。\n${parsed.summary ?? ''}`
+          : String(parsed.summary ?? ''),
         issues: Array.isArray(parsed.issues) ? parsed.issues.map(String) : [],
         slack_reply: String(parsed.slack_reply ?? ''),
       },
@@ -2178,6 +2179,16 @@ function execFileAsync(cmd: string, args: string[], cwd: string, timeoutMs = 25_
   });
 }
 
+export function prepareReviewDiff(raw: string | null): { diff: string; coverageGap: string | null } {
+  const limit = 60_000;
+  if (raw === null) return { diff: '', coverageGap: '未能获取 PR Diff' };
+  if (!raw.trim()) return { diff: '', coverageGap: 'PR Diff 为空' };
+  if (raw.length > limit) {
+    return { diff: raw.slice(0, limit), coverageGap: `PR Diff 共 ${raw.length} 字符，仅预载前 ${limit} 字符` };
+  }
+  return { diff: raw, coverageGap: null };
+}
+
 async function fetchPrContextViaHostCli(
   prUrl: string,
   cwd: string
@@ -2185,29 +2196,20 @@ async function fetchPrContextViaHostCli(
   if (process.env.VITEST || process.env.NODE_ENV === 'test') {
     return { ok: false, meta: '', diff: '', error: 'test_mode' };
   }
-  const maxDiffChars = 60_000;
   try {
     if (/github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(prUrl)) {
       const [metaRaw, diffRaw] = await Promise.all([
         execFileAsync('gh', ['pr', 'view', prUrl, '--json', 'title,body,author,baseRefName,headRefName,state,files'], cwd),
         execFileAsync('gh', ['pr', 'diff', prUrl], cwd),
       ]);
-      const diff =
-        diffRaw.length > maxDiffChars
-          ? `${diffRaw.slice(0, maxDiffChars)}\n... (diff 已截断，共 ${diffRaw.length} 字符)`
-          : diffRaw;
-      return { ok: true, meta: metaRaw.slice(0, 8000), diff };
+      return { ok: true, meta: metaRaw.slice(0, 8000), diff: diffRaw };
     }
     if (/\/-\/merge_requests\/\d+/i.test(prUrl)) {
       const [metaRaw, diffRaw] = await Promise.all([
         execFileAsync('glab', ['mr', 'view', prUrl], cwd),
         execFileAsync('glab', ['mr', 'diff', prUrl], cwd),
       ]);
-      const diff =
-        diffRaw.length > maxDiffChars
-          ? `${diffRaw.slice(0, maxDiffChars)}\n... (diff 已截断，共 ${diffRaw.length} 字符)`
-          : diffRaw;
-      return { ok: true, meta: metaRaw.slice(0, 8000), diff };
+      return { ok: true, meta: metaRaw.slice(0, 8000), diff: diffRaw };
     }
     return { ok: false, meta: '', diff: '', error: 'unsupported_pr_url' };
   } catch (err) {

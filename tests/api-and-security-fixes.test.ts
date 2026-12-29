@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbenchApp } from '../src/server/index.js';
 
 interface RunningServer {
@@ -47,6 +47,52 @@ afterEach(async () => {
 });
 
 describe('HTTP API Routes, Security Guards & Error Handling', () => {
+  it('requires confirmation for the exact context revision and preserves constraints across refreshes', async () => {
+    const { baseUrl, services } = await startServer();
+    const { cardService, sessionService, codexProvider } = services;
+    const { card } = cardService.createCard({ title: '上下文', status: 'planned' });
+    const { session, snapshot } = await sessionService.startWorkSession({
+      cardId: card.id, confirmedScope: '核对模板参数', prohibitions: ['不可写入生产'], skipWorktree: true,
+    });
+    const send = vi.spyOn(codexProvider, 'sendTurn');
+    const post = (revision?: string) => fetch(`${baseUrl}/api/sessions/${session.id}/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '继续排查', context_revision: revision }),
+    });
+    expect((await post()).status).toBe(200);
+    expect(send.mock.calls[0][0].contextPrefix).toContain('核对模板参数');
+    expect(send.mock.calls[0][0].contextPrefix).toContain('不可写入生产');
+    const count = sessionService.getSessionEvents(session.id).length;
+    cardService.updateCard(card.id, { description: '新增验收要求' });
+    const conflict = await post();
+    expect(conflict.status).toBe(409);
+    const first = await conflict.json();
+    expect(first.code).toBe('CONTEXT_REFRESH_REQUIRED');
+    cardService.addComment(card.id, 'a'.repeat(330) + '保留末尾的限制');
+    for (let i = 0; i < 12; i++) cardService.addComment(card.id, `更新 ${i}`);
+    const stale = await post(first.revision);
+    expect(stale.status).toBe(409);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(sessionService.getSessionEvents(session.id)).toHaveLength(count);
+    const current = await stale.json();
+    expect((await post(current.revision)).status).toBe(200);
+    const prefix = send.mock.calls[1][0].contextPrefix;
+    expect(prefix).toContain('新增验收要求');
+    expect(prefix).toContain('保留末尾的限制');
+    expect(prefix).toContain('不可写入生产');
+    const updated = sessionService.getSession(session.id)!;
+    expect(updated.provider_thread_id).toBe(session.provider_thread_id);
+    expect(updated.task_context_snapshot_id).not.toBe(snapshot.id);
+    expect(sessionService.getSnapshot(snapshot.id)?.user_requirements).not.toContain('新增验收要求');
+    expect(sessionService.getSnapshot(updated.task_context_snapshot_id!)?.confirmed_scope).toBe('核对模板参数');
+    expect((await post()).status).toBe(200);
+    expect(send.mock.calls[2][0].contextPrefix).toBeUndefined();
+    cardService.updateCard(card.id, { repository_refs: ['repo-b'] });
+    const repoChange = await post();
+    expect(repoChange.status).toBe(409);
+    expect((await repoChange.json()).error).toContain('关联仓库');
+  });
+
   it('creates independent writable sessions only on explicit request and reuses a retried start', async () => {
     const { baseUrl, services, dir } = await startServer();
     const { card } = services.cardService.createCard({ title: '同卡多会话', status: 'planned' });
@@ -239,6 +285,25 @@ describe('HTTP API Routes, Security Guards & Error Handling', () => {
     expect((await fetch(`${srv.baseUrl}/api/attachments/${attachment.id}`, { method: 'DELETE' })).status).toBe(200);
     expect((await fetch(`${srv.baseUrl}/api/attachments/att-missing`, { method: 'DELETE' })).status).toBe(404);
 
+    // Image attachment upload, content serving, and sending image in Codex session message
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const imgForm = new FormData();
+    imgForm.append('file', new Blob([pngBytes], { type: 'image/png' }), 'screenshot.png');
+    const imgRes = await fetch(`${srv.baseUrl}/api/cards/${card.id}/attachments`, { method: 'POST', body: imgForm });
+    expect(imgRes.status).toBe(201);
+    const { attachment: imgAtt } = (await imgRes.json()) as {
+      attachment: { id: string; is_image: boolean; storage_path: string; file_name: string };
+    };
+    expect(imgAtt.is_image).toBe(true);
+    expect(imgAtt.storage_path.endsWith('.png')).toBe(true);
+
+    const imgContentRes = await fetch(`${srv.baseUrl}/api/attachments/${imgAtt.id}/content`);
+    expect(imgContentRes.status).toBe(200);
+    expect(imgContentRes.headers.get('content-type')).toContain('image/png');
+    expect(imgContentRes.headers.get('content-disposition')).toBe('inline');
+    expect(new Uint8Array(await imgContentRes.arrayBuffer())).toEqual(pngBytes);
+    expect((await fetch(`${srv.baseUrl}/api/attachments/att-missing/content`)).status).toBe(404);
+
     // Sessions & Codex capabilities
     expect((await fetch(`${srv.baseUrl}/api/codex/capabilities`)).status).toBe(200);
     const sStart = await fetch(`${srv.baseUrl}/api/cards/${card.id}/sessions/start`, {
@@ -250,6 +315,49 @@ describe('HTTP API Routes, Security Guards & Error Handling', () => {
     expect((await fetch(`${srv.baseUrl}/api/sessions?cardId=${card.id}&activeOnly=true`)).status).toBe(200);
     expect((await fetch(`${srv.baseUrl}/api/cards/${card.id}/sessions/question`, { method: 'POST', ...j({ session_kind: 'question' }) })).status).toBe(201);
     expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/messages`, { method: 'POST', ...j({ text: 'hello agent' }) })).status).toBe(200);
+    const imgMsgRes = await fetch(`${srv.baseUrl}/api/sessions/${session.id}/messages`, {
+      method: 'POST',
+      ...j({
+        text: '',
+        images: [imgAtt.storage_path],
+        attachments: [{ id: imgAtt.id, fileName: imgAtt.file_name, path: imgAtt.storage_path }],
+      }),
+    });
+    expect(imgMsgRes.status).toBe(200);
+    const imgMsgData = (await imgMsgRes.json()) as {
+      userEvent: { payload: { images: string[]; attachments: Array<{ id: string }> } };
+    };
+    expect(imgMsgData.userEvent.payload.images).toHaveLength(1);
+    expect(imgMsgData.userEvent.payload.attachments[0]?.id).toBe(imgAtt.id);
+
+    // Fork session at the first agent reply event (should truncate subsequent events)
+    const allEvtsRes = await fetch(`${srv.baseUrl}/api/sessions/${session.id}/events?afterSequence=0`);
+    const { events: sourceEvts } = (await allEvtsRes.json()) as {
+      events: Array<{ id: string; event_type: string }>;
+    };
+    const firstAgentEvt = sourceEvts.find((e) => e.event_type === 'agent_message');
+    expect(firstAgentEvt).toBeTruthy();
+    const forkRes = await fetch(`${srv.baseUrl}/api/sessions/${session.id}/fork`, {
+      method: 'POST',
+      ...j({ event_id: firstAgentEvt!.id }),
+    });
+    expect(forkRes.status).toBe(201);
+    const { session: forkedSession } = (await forkRes.json()) as {
+      session: { id: string; parent_session_id: string };
+    };
+    expect(forkedSession.id).not.toBe(session.id);
+    expect(forkedSession.parent_session_id).toBe(session.id);
+    const forkedEvtsRes = await fetch(`${srv.baseUrl}/api/sessions/${forkedSession.id}/events?afterSequence=0`);
+    const { events: forkedEvts } = (await forkedEvtsRes.json()) as { events: Array<{ event_type: string }> };
+    expect(forkedEvts.length).toBe(2); // first user_message + first agent_message
+
+    // Local file download & security rejection
+    const sampleOutputPath = path.join(srv.dir, 'report-output.txt');
+    fs.writeFileSync(sampleOutputPath, 'summary-data', 'utf8');
+    const dlRes = await fetch(`${srv.baseUrl}/api/files/download?path=${encodeURIComponent(sampleOutputPath)}`);
+    expect(dlRes.status).toBe(200);
+    expect(await dlRes.text()).toBe('summary-data');
+    expect((await fetch(`${srv.baseUrl}/api/files/download?path=${encodeURIComponent('/etc/passwd')}`)).status).toBe(403);
     expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/events?afterSequence=0`)).status).toBe(200);
     expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/live-stream`)).status).toBe(200);
     expect((await fetch(`${srv.baseUrl}/api/sessions/${session.id}/interrupt`, { method: 'POST' })).status).toBe(200);

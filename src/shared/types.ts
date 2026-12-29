@@ -35,6 +35,7 @@ export type CardEventType =
   | 'title_changed'
   | 'description_changed'
   | 'priority_changed'
+  | 'repositories_changed'
   | 'status_changed'
   | 'comment_added'
   | 'source_added'

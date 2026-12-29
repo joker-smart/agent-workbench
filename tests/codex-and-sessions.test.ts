@@ -62,7 +62,7 @@ describe('Codex Policy Security & Provider Lifecycle', () => {
     expect(resolveSandboxPolicy('local_edit', 'full')).toBe('danger-full-access');
     expect(resolveSandboxPolicy('external_write', 'full')).toBe('danger-full-access');
 
-    // Approval policy respects read_only and maps 'full' to 'on-request' (so MCP elicitations are forwarded for auto-accept)
+    // Forward MCP elicitations to the session's approval policy.
     expect(resolveApprovalPolicy('read_only', 'full')).toBe('untrusted');
     expect(resolveApprovalPolicy('local_analysis', 'full')).toBe('on-request');
     expect(resolveApprovalPolicy('local_analysis', 'ask')).toBe('on-request');
@@ -70,6 +70,41 @@ describe('Codex Policy Security & Provider Lifecycle', () => {
     expect(resolveApprovalPolicy('local_edit', 'auto')).toBe('on-failure');
     expect(resolveApprovalPolicy('local_edit', 'ask')).toBe('on-request');
     expect(resolveApprovalPolicy('local_edit', undefined)).toBe('on-request');
+  });
+
+  it('resets only the active review idle timer and interrupts only after real inactivity', async () => {
+    vi.useFakeTimers();
+    try {
+      const provider = new CodexAppServerProvider();
+      const internal = provider as any;
+      internal.proc = {};
+      internal.capabilities.mode = 'live';
+      internal.loadedThreads.add('review');
+      const rpc = vi.spyOn(internal, 'sendRpc').mockResolvedValue({ turn: { id: 'active' } });
+      const run = () => provider.sendTurn({
+        threadId: 'review', permissionMode: 'local_analysis', modelId: 'm', text: 'review',
+        timeoutMs: 180000, resetTimeoutOnProgress: true,
+      });
+      const emit = (method: string, turnId = 'active') =>
+        provider.emit('notification', { method, params: { threadId: 'review', turnId, delta: 'ok' } });
+      const first = run();
+      await vi.advanceTimersByTimeAsync(150000);
+      emit('item/started');
+      await vi.advanceTimersByTimeAsync(150000);
+      emit('item/agentMessage/delta');
+      emit('turn/completed');
+      await expect(first).resolves.toMatchObject({ replyText: 'ok' });
+      expect(rpc).toHaveBeenCalledTimes(1);
+      const idle = expect(run()).rejects.toThrow('无进展超时');
+      await vi.advanceTimersByTimeAsync(160000);
+      emit('item/completed', 'unrelated');
+      await vi.advanceTimersByTimeAsync(20001);
+      await idle;
+      expect(rpc).toHaveBeenLastCalledWith('turn/interrupt', { threadId: 'review', turnId: 'active' }, 5000);
+      expect(provider.isThreadClaimedByDirectTurn('review')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('handles fallback mode startThread, startTurnStreaming, sendTurn, resumeThread, interruptTurn, disconnect', async () => {
@@ -391,7 +426,7 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     expect(services.sessionService.getSystemResources().cpu_cores).toBeGreaterThan(0);
   });
 
-  it('prevents stale turn/completed race during steer fallback and declines pending approvals cleanly', async () => {
+  it('keeps the original turn on steer rejection, filters stale completions and declines pending approvals cleanly', async () => {
     const { services } = createEnv();
     const provider = services.codexProvider as any;
     const threadId = 'thread-steer-race';
@@ -406,6 +441,7 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     const sendRpcSpy = vi.spyOn(provider, 'sendRpc').mockImplementation(async (...args: unknown[]) => {
       const [method, params] = args as [string, Record<string, unknown>];
       rpcCalls.push({ method, params });
+      if (method === 'thread/start') return { thread: { id: 'approval-thread' } };
       if (method === 'turn/steer') {
         throw new Error('steer unsupported');
       }
@@ -433,7 +469,7 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     const errors: string[] = [];
     let newTurnStartedCount = 0;
 
-    const startRes = await provider.startTurnStreaming({
+    const guidance = {
       threadId,
       text: 'new guidance',
       modelId: 'gpt-6.3-astra',
@@ -447,8 +483,17 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
       onAgentDelta: (d: string) => deltas.push(d),
       onCompleted: (text: string) => completions.push(text),
       onError: (e: string) => errors.push(e),
-    });
-
+    };
+    await expect(provider.startTurnStreaming(guidance)).rejects.toThrow('steer unsupported');
+    expect(rpcCalls).toEqual([{ method: 'turn/steer', params: {
+      threadId, expectedTurnId: 'turn-1', input: [{ type: 'text', text: 'new guidance' }],
+    } }]);
+    expect(provider.activeTurnByThread.get(threadId)).toBe('turn-1');
+    expect(newTurnStartedCount).toBe(0);
+    sendRpcSpy.mockResolvedValueOnce({ turnId: 'turn-1' });
+    expect(await provider.startTurnStreaming(guidance)).toMatchObject({ turnId: 'turn-1', steered: true });
+    expect(newTurnStartedCount).toBe(0);
+    const startRes = await provider.startTurnStreaming({ ...guidance, steerIfRunning: false });
     expect(startRes.turnId).toBe('turn-2');
     expect(newTurnStartedCount).toBe(1);
     expect(errors).toEqual([]);
@@ -530,7 +575,7 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     respondSpy.mockRestore();
   });
 
-  it('auto-accepts command approvals in full mode, but NEVER auto-accepts MCP elicitation requests', async () => {
+  async function createApprovalSession() {
     const { services } = createEnv();
     const { card } = services.cardService.createCard({ title: 'MCP 写入拦截测试' });
     const { session: work } = await services.sessionService.startWorkSession({
@@ -557,7 +602,11 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
       .spyOn(services.codexProvider, 'respondToServerRequest')
       .mockImplementation(() => {});
 
-    // 1. Local shell command execution IS still auto-accepted under 'full'
+    return { services, work, threadId, liveStreams, respondSpy };
+  }
+
+  it('auto-accepts commands and known read-only MCP calls in full mode', async () => {
+    const { services, work, threadId, respondSpy } = await createApprovalSession();
     services.codexProvider.emit('server_request', {
       requestId: 201,
       method: 'item/commandExecution/requestApproval',
@@ -565,7 +614,58 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     });
     expect(respondSpy).toHaveBeenCalledWith(201, { decision: 'accept' });
 
-    // 2. MCP elicitation (e.g. Slack send_message) is NOT auto-accepted under 'full'
+    for (const [serverName, tool] of [
+      ['notion', 'API-query-data-source'],
+      ['notion', 'API-post-search'],
+      ['notion', 'API-retrieve-a-page'],
+      ['slack', 'slack_read_thread'],
+    ]) {
+      respondSpy.mockClear();
+      services.codexProvider.emit('server_request', {
+        requestId: 0,
+        method: 'mcpServer/elicitation/request',
+        params: mcpApproval(threadId, serverName, tool),
+      });
+      expect(respondSpy).toHaveBeenCalledWith(0, { action: 'accept', content: {} });
+      expect(services.sessionService.getLiveStream(work.id)?.pending_approval).toBeNull();
+      expect(services.sessionService.getSession(work.id)?.status).not.toBe('waiting_user');
+    }
+
+    respondSpy.mockRestore();
+  });
+
+  function mcpApproval(threadId: string, serverName: string, tool: string) {
+    return {
+      threadId,
+      serverName,
+      mode: 'form',
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: tool },
+      message: `Allow the ${serverName} MCP server to run tool "${tool}"?`,
+      requestedSchema: { type: 'object', properties: {} },
+    };
+  }
+
+  it('keeps writes and ambiguous MCP requests pending even with a read-looking message', async () => {
+    const { services, work, threadId, respondSpy } = await createApprovalSession();
+    const method = 'mcpServer/elicitation/request';
+    const query = mcpApproval(threadId, 'notion', 'API-query-data-source');
+    for (const override of [
+      { _meta: { ...query._meta, tool_name: 'API-patch-page' } },
+      { _meta: { ...query._meta, tool_name: 'API-query-data-source-and-delete' } },
+      { _meta: { ...query._meta, codex_approval_kind: 'other' } },
+      { _meta: null },
+      { serverName: 'other' },
+      { mode: 'url' },
+      { requestedSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } },
+      { serverName: 'slack', _meta: { ...query._meta, tool_name: 'slack_send_message' } },
+    ]) {
+      respondSpy.mockClear();
+      services.codexProvider.emit('server_request', { requestId: 301, method, params: { ...query, ...override } });
+      expect(respondSpy).not.toHaveBeenCalled();
+      expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.request_id).toBe(301);
+      services.sessionService.respondToApproval(work.id, 301, 'decline');
+    }
+
     respondSpy.mockClear();
     services.codexProvider.emit('server_request', {
       requestId: 202,
@@ -579,6 +679,141 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     expect(services.sessionService.getSession(work.id)?.status).toBe('waiting_user');
 
     respondSpy.mockRestore();
+  });
+
+  it.each(['ask', 'auto'])('keeps Notion queries pending in %s mode', async (mode) => {
+    const { services, work, threadId, liveStreams, respondSpy } = await createApprovalSession();
+    liveStreams.get(work.id)!.approval_mode = mode;
+    services.codexProvider.emit('server_request', {
+      requestId: 302,
+      method: 'mcpServer/elicitation/request',
+      params: mcpApproval(threadId, 'notion', 'API-query-data-source'),
+    });
+    expect(respondSpy).not.toHaveBeenCalled();
+    expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.request_id).toBe(302);
+    respondSpy.mockRestore();
+  });
+
+  it('uses scoped, deferred tools on live card turns and keeps draft delivery local and idempotent', async () => {
+    const { services } = createEnv();
+    const { cardService, boardService, sessionService, codexProvider, slackService } = services;
+    const internal = codexProvider as any;
+    internal.proc = {};
+    internal.capabilities.mode = 'live';
+    const starts: any[] = [];
+    const prompts: string[] = [];
+    internal.sendRpc = async (method: string, args: any) => {
+      if (method === 'thread/start') {
+        starts.push(args);
+        return { thread: { id: 'thread-' + starts.length } };
+      }
+      if (method === 'turn/start') {
+        prompts.push(args.input[0].text);
+        return { turn: { id: 'turn-' + prompts.length } };
+      }
+      throw new Error(method);
+    };
+    const respond = vi.spyOn(codexProvider, 'respondToServerRequest').mockImplementation(() => {});
+    const post = vi.spyOn(slackService, 'replyToSlackThreadViaMcp');
+    const { card } = cardService.createCard({
+      title: '测试项目', repository_refs: ['/bound'], description: '必须保留的完成标准',
+      source_refs: [{ id: 'src', label: 'Slack', source_system: 'slack', added_at: new Date().toISOString(),
+        url: 'https://example.slack.com/archives/C100/p1700000001000001' }],
+    });
+    const other = cardService.createCard({ title: 'another card' }).card;
+    cardService.addComment(other.id, '仅限另一张卡');
+    for (let i = 0; i < 8; i++) cardService.addComment(card.id, '讨论-' + i);
+    boardService.saveRepoIndex([{ id: 'r1', name: 'alpha', path: '/candidate', keywords: ['refund'] }]);
+    const { session } = await sessionService.startWorkSession({
+      cardId: card.id, confirmedScope: '仅分析', prohibitions: ['禁止发布'], skipWorktree: true,
+    });
+    const child = await sessionService.createQuestionSession({ cardId: card.id, parentSessionId: session.id });
+    const tools = starts.map(s => s.dynamicTools[0].tools.map((t: any) => t.name));
+    expect(tools).toEqual([['repos', 'history', 'slack_draft'], ['repos', 'history']]);
+    expect(starts[0].dynamicTools[0].tools.every((t: any) => t.deferLoading)).toBe(true);
+    await sessionService.sendMessage(session.id, { text: 'refund，通知 Slack' });
+    expect(prompts[0]).toContain('/bound');
+    expect(prompts[0]).toContain('讨论-7');
+    expect(prompts[0]).toContain('仅分析');
+    expect(prompts[0]).toContain('禁止发布');
+    expect(prompts[0]).toContain('必须保留的完成标准');
+    expect(prompts[0]).not.toMatch(/讨论-0|关键字索引|\/candidate|slack-reply-draft|session_id/);
+    function call(tool: string, args: object, threadId = 'thread-1', turnId = 'turn-1') {
+      respond.mockClear();
+      codexProvider.emit('server_request', {
+        method: 'item/tool/call', requestId: 27, params: { namespace: 'workbench', threadId, turnId, tool, arguments: args },
+      });
+      expect(respond).toHaveBeenCalledTimes(1);
+      const result = respond.mock.calls[0][1] as { success: boolean; contentItems: { text: string }[] };
+      return { success: result.success, data: JSON.parse(result.contentItems[0].text) };
+    }
+    expect(call('repos', { query: 'refund' }).data.repos).toEqual([{ name: 'alpha', path: '/candidate' }]);
+    expect(call('history', { card_id: other.id }).success).toBe(false);
+    expect(call('history', {}, 'thread-1', 'wrong').success).toBe(false);
+    expect(call('history', {}, 'unknown').success).toBe(false);
+    expect(call('history', { query: '仅限另一张卡' }).data.entries).toHaveLength(0);
+    const page = call('history', {}).data;
+    expect(page.entries).toHaveLength(6);
+    expect(call('history', { before: page.next_before }).data.entries).toHaveLength(2);
+    expect(call('slack_send', { text: '禁止发送' }).success).toBe(false);
+    expect(call('slack_draft', { text: '  ' }).success).toBe(false);
+    expect(call('slack_draft', { text: '通知', thread_ts: '1700000001.000001' }).success).toBe(false);
+    expect(call('slack_draft', { text: '通知', channel_id: '../bad' }).success).toBe(false);
+    const pending = call('slack_draft', { text: '通知' });
+    expect(pending.data).toMatchObject({ sent: false, confirmation_required: true });
+    expect(call('slack_draft', { text: '通知' })).toEqual(pending);
+    expect(call('slack_draft', { text: '频道新帖', channel_id: 'C100' }).success).toBe(true);
+    cardService.addComment(card.id, '尚未确认的消息', { actor_type: 'slack_collector' });
+    expect(call('history', { query: '尚未确认' }).data.entries).toEqual([]);
+    expect(call('slack_draft', { text: '目标变化' }).success).toBe(false);
+    codexProvider.emit('notification', {
+      method: 'item/agentMessage/delta', params: { threadId: 'thread-1', delta: '```slack-reply-draft\n{"text":"通知"}\n```' },
+    });
+    codexProvider.emit('notification', {
+      method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
+    });
+    const drafts = sessionService.getSessionEvents(session.id).filter(e => e.event_type === 'slack_reply_draft');
+    expect(drafts).toHaveLength(2);
+    expect(drafts[0].payload).toMatchObject({ status: 'pending', channel_id: 'C100', thread_ts: '1700000001.000001' });
+    expect(drafts[1].payload).toMatchObject({ status: 'pending', channel_id: 'C100', thread_ts: null });
+    expect(post).not.toHaveBeenCalled();
+    const refresh = async (id: string, text: string) => {
+      const conflict = await sessionService.sendMessage(id, { text }).catch((error: unknown) => error);
+      expect(conflict).toMatchObject({ revision: expect.any(String) });
+      await sessionService.sendMessage(id, { text, contextRevision: (conflict as { revision: string }).revision });
+    };
+    await refresh(session.id, '继续');
+    expect(prompts[1]).toContain('尚未确认的消息');
+    expect(prompts[1]).not.toMatch(/讨论-7|必须保留的完成标准/);
+    expect(prompts[1]).toContain('禁止发布');
+    expect(call('history', { query: '尚未确认' }, 'thread-1', 'turn-2').data.entries).toHaveLength(1);
+    await refresh(child.id, '只读');
+    expect(call('slack_draft', { text: '禁止' }, 'thread-2', 'turn-3').success).toBe(false);
+    expect(call('history', {}, 'thread-2', 'turn-3').success).toBe(true);
+  });
+
+  it('keeps pre-tool threads compact and adds new repository hints and draft formatting on demand', async () => {
+    const { services } = createEnv();
+    const { cardService, sessionService, boardService, codexProvider } = services;
+    const { card } = cardService.createCard({ title: 'refund', repository_refs: ['/bound'] });
+    boardService.saveRepoIndex(['bound', 'refund', 'charge', 'other'].map(name => ({
+      id: name, name, path: '/' + name, keywords: [name], description: '不要注入仓库描述',
+    })));
+    const { session, snapshot } = await sessionService.startWorkSession({ cardId: card.id, skipWorktree: true });
+    expect(snapshot.user_requirements).not.toMatch(/关键字索引|不要注入仓库描述/);
+    const send = vi.spyOn(codexProvider, 'sendTurn');
+    const prefix = async (text: string) => {
+      await sessionService.sendMessage(session.id, { text });
+      return send.mock.calls.at(-1)![0].contextPrefix;
+    };
+    const first = await prefix('只读查看');
+    expect(first).toContain('/bound');
+    expect(first).toContain('/refund');
+    expect(first).toContain('Slack 只读');
+    expect(first).not.toMatch(/\/other|\/charge|不要注入仓库描述|recipient_name/);
+    expect(await prefix('再看 charge')).toContain('/charge');
+    expect(await prefix('继续看 charge')).toBeUndefined();
+    expect(await prefix('帮我回复 Slack')).toContain('recipient_name');
   });
 
   it('extracts slack-reply-draft blocks from interactive session replies and resolves Slack thread target from card', async () => {

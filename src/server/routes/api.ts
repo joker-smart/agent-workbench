@@ -1,15 +1,17 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import express, { Request, Response, Router } from 'express';
 import multer from 'multer';
-import { WorkbenchConfig } from '../config.js';
+import { assertPathInsideAllowedRoots, WorkbenchConfig } from '../config.js';
 import { WorkbenchDatabase } from '../db/database.js';
 import { BackupService } from '../db/backup.js';
 import { BoardService } from '../services/board-service.js';
 import { CardService, VersionConflictError } from '../services/card-service.js';
 import { CodexAppServerProvider } from '../services/codex-provider.js';
-import { SessionService } from '../services/session-service.js';
+import { ContextRefreshRequired, SessionService } from '../services/session-service.js';
 import { SlackService } from '../services/slack-service.js';
 import { UsageService, UsageServiceError } from '../services/usage-service.js';
 import { WebhookService } from '../services/webhook-service.js';
@@ -18,6 +20,19 @@ import { nowUtcIso } from '../../shared/time.js';
 import type { CoreStatus, Priority } from '../../shared/types.js';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const IMAGE_MIME_TO_EXT: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+};
+const IMAGE_EXT_TO_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
 const ALLOWED_DOC_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.csv', '.txt', '.md', '.json', '.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
 export interface WorkbenchServices {
@@ -295,7 +310,17 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   // --- Attachments (Sec 23: 50MB/file, 200MB/turn) ---
   fs.mkdirSync(svc.config.attachmentsDir, { recursive: true });
   const upload = multer({
-    dest: svc.config.attachmentsDir,
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        fs.mkdirSync(svc.config.attachmentsDir, { recursive: true });
+        cb(null, svc.config.attachmentsDir);
+      },
+      filename: (_req, file, cb) => {
+        const rawExt = path.extname(file.originalname || '').toLowerCase();
+        const safeExt = ALLOWED_DOC_EXTS.has(rawExt) ? rawExt : IMAGE_MIME_TO_EXT[file.mimetype] ?? '';
+        cb(null, `${crypto.randomBytes(12).toString('hex')}${safeExt}`);
+      },
+    }),
     limits: { fileSize: svc.config.maxAttachmentBytes },
   });
 
@@ -332,7 +357,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       }
 
       const id = `att-${crypto.randomBytes(5).toString('hex')}`;
-      const isImage = ALLOWED_IMAGE_MIMES.has(req.file.mimetype);
+      const resolvedMime = ALLOWED_IMAGE_MIMES.has(req.file.mimetype)
+        ? req.file.mimetype
+        : IMAGE_EXT_TO_MIME[ext] ?? req.file.mimetype;
+      const isImage = ALLOWED_IMAGE_MIMES.has(resolvedMime);
       const now = nowUtcIso();
 
       svc.wbDb.transaction(() => {
@@ -347,7 +375,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
             req.body?.session_id ?? null,
             turnId,
             req.file!.originalname,
-            req.file!.mimetype,
+            resolvedMime,
             req.file!.size,
             isImage ? 1 : 0,
             req.file!.path,
@@ -362,8 +390,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         attachment: {
           id,
           card_id: card.id,
+          session_id: req.body?.session_id ? String(req.body.session_id) : null,
+          turn_id: turnId,
           file_name: req.file.originalname,
-          mime_type: req.file.mimetype,
+          mime_type: resolvedMime,
           size_bytes: req.file.size,
           is_image: isImage,
           storage_path: req.file.path,
@@ -378,6 +408,36 @@ export function createApiRouter(svc: WorkbenchServices): Router {
           // ignore cleanup failure
         }
       }
+      handleError(res, err);
+    }
+  });
+
+  router.get('/attachments/:id/content', (req, res) => {
+    try {
+      const row = svc.wbDb.db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as
+        | { id: string; file_name: string; mime_type: string; is_image: number; storage_path: string }
+        | undefined;
+      if (!row) {
+        res.status(404).json({ error: '附件不存在' });
+        return;
+      }
+      const safePath = assertPathInsideAllowedRoots(row.storage_path, [svc.config.attachmentsDir]);
+      if (!fs.existsSync(safePath)) {
+        res.status(404).json({ error: '附件文件不存在' });
+        return;
+      }
+      const isSafeInlineImage = row.is_image === 1 && ALLOWED_IMAGE_MIMES.has(row.mime_type);
+      res.setHeader('Content-Type', isSafeInlineImage ? row.mime_type : 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader(
+        'Content-Disposition',
+        isSafeInlineImage
+          ? 'inline'
+          : `attachment; filename*=UTF-8''${encodeURIComponent(row.file_name || 'attachment')}`
+      );
+      res.sendFile(safePath);
+    } catch (err) {
       handleError(res, err);
     }
   });
@@ -534,6 +594,104 @@ export function createApiRouter(svc: WorkbenchServices): Router {
     }
   });
 
+  const FORBIDDEN_FILE_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', 'Keychains']);
+  const resolveSafeLocalFile = (rawPath: string): string => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      throw new Error('缺少文件路径');
+    }
+    const homeDir = path.resolve(os.homedir());
+    const expanded = trimmed.startsWith('~/') ? path.join(homeDir, trimmed.slice(2)) : trimmed;
+    const configuredRepoRoots = svc.boardService
+      .getRepoIndex()
+      .map((r) => path.resolve(r.path.trim()))
+      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+    const allowedRoots = Array.from(new Set([...svc.worktreeService.getAllowedRoots(), ...configuredRepoRoots, homeDir]));
+    const safePath = assertPathInsideAllowedRoots(expanded, allowedRoots);
+    const segments = safePath.split(path.sep);
+    if (segments.some((seg) => FORBIDDEN_FILE_SEGMENTS.has(seg))) {
+      throw new Error('出于安全限制，不允许访问敏感目录中的文件');
+    }
+    if (!fs.existsSync(safePath)) {
+      throw new Error(`文件不存在：${trimmed}`);
+    }
+    const stat = fs.statSync(safePath);
+    if (!stat.isFile()) {
+      throw new Error('目标路径不是普通文件');
+    }
+    return safePath;
+  };
+
+  router.get('/files/download', (req, res) => {
+    try {
+      const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
+      const safePath = resolveSafeLocalFile(rawPath);
+      const fileName = path.basename(safePath);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+      res.sendFile(safePath);
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (msg.startsWith('文件不存在')) {
+        res.status(404).json({ error: msg });
+        return;
+      }
+      handleError(res, err);
+    }
+  });
+
+  router.post('/files/open', (req, res) => {
+    try {
+      if (svc.config.allowLan) {
+        res.status(403).json({ error: '局域网模式下禁用本地打开文件，请使用下载功能' });
+        return;
+      }
+      const rawPath = typeof req.body?.path === 'string' ? req.body.path : '';
+      const mode = req.body?.mode === 'reveal' ? 'reveal' : 'open';
+      const safePath = resolveSafeLocalFile(rawPath);
+      const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+      const args =
+        process.platform === 'darwin'
+          ? mode === 'reveal'
+            ? ['-R', safePath]
+            : [safePath]
+          : process.platform === 'win32'
+            ? mode === 'reveal'
+              ? [`/select,${safePath}`]
+              : [safePath]
+            : [mode === 'reveal' ? path.dirname(safePath) : safePath];
+      execFile(cmd, args, (err) => {
+        if (err) {
+          res.status(500).json({ error: `打开文件失败：${err.message}` });
+          return;
+        }
+        res.json({ ok: true, path: safePath });
+      });
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (msg.startsWith('文件不存在')) {
+        res.status(404).json({ error: msg });
+        return;
+      }
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/fork', async (req, res) => {
+    try {
+      const result = await svc.sessionService.forkSession(req.params.id, {
+        eventId: typeof req.body?.event_id === 'string' ? req.body.event_id : undefined,
+        approvalMode: req.body?.approval_mode,
+        leaseOwner: req.body?.lease_owner,
+      });
+      const updatedCard = svc.cardService.getCard(result.session.card_id);
+      if (updatedCard) broadcast('card_updated', updatedCard);
+      res.status(201).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
   router.post('/sessions/:id/messages', async (req, res) => {
     try {
       const result = await svc.sessionService.sendMessage(req.params.id, {
@@ -546,6 +704,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         attachments: req.body.attachments,
         leaseOwner: req.body.lease_owner,
         confirmIntent: Boolean(req.body.confirm_intent),
+        contextRevision: req.body.context_revision,
       });
       res.json(result);
     } catch (err) {
@@ -913,6 +1072,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 }
 
 function handleError(res: Response, err: unknown): void {
+  if (err instanceof ContextRefreshRequired) {
+    res.status(409).json({ error: err.message, code: 'CONTEXT_REFRESH_REQUIRED', revision: err.revision });
+    return;
+  }
   if (err instanceof UsageServiceError) {
     res.status(err.status).json({ error: err.message });
     return;

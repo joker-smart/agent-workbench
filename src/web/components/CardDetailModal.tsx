@@ -871,6 +871,7 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   canceled: '已取消',
   reopened: '重新打开',
   priority_changed: '优先级变更',
+  repositories_changed: '关联仓库变更',
   title_changed: '修改标题',
   description_changed: '修改描述',
   source_added: '新增来源',

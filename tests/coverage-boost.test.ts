@@ -146,9 +146,18 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
     expect((await provider.resumeThread('thr-live-new', process.cwd())).ok).toBe(true);
     expect((await provider.resumeThread('thr-missing', process.cwd())).ok).toBe(false);
 
-    // sendTurn live with unloaded thread (falls back to startThread)
+    const missing = {
+      threadId: 'thr-missing', modelId: 'gpt-5-codex', text: 'continue', permissionMode: 'read_only' as const,
+    };
+    vi.mocked(internal.sendRpc).mockClear();
+    await expect(provider.sendTurn(missing)).rejects.toThrow('原 Codex 会话恢复失败');
+    await expect(provider.startTurnStreaming({
+      ...missing, onReasoningDelta: vi.fn(), onToolActivity: vi.fn(),
+      onAgentDelta: vi.fn(), onCompleted: vi.fn(), onError: vi.fn(),
+    })).rejects.toThrow('原 Codex 会话恢复失败');
+    expect(vi.mocked(internal.sendRpc).mock.calls.map(([m]) => m)).toEqual(['thread/resume', 'thread/resume']);
     const sent = await provider.sendTurn({
-      threadId: 'thr-missing',
+      threadId: 'thr-live-new',
       cwd: process.cwd(),
       text: 'hello live',
       contextPrefix: 'CTX',
@@ -158,9 +167,9 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
       skills: [{ name: 'tdd', path: '/tmp/tdd' }],
     });
     expect(sent.replyText).toBe('Live reply');
-    expect(sent.newThreadId).toBe('thr-live-new');
+    expect(sent).not.toHaveProperty('newThreadId');
 
-    // startTurnStreaming with steerIfRunning fallback to interrupt + turn/failed + turn/interrupted
+    // A separately requested turn still reports turn/failed and turn/interrupted.
     internal.activeTurnByThread.set('thr-live-new', 'prev-turn');
     internal.sendRpc = vi.fn(async (method: string) => {
       if (method === 'turn/steer') throw new Error('cannot steer');
@@ -175,7 +184,7 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
       text: 'steer test',
       modelId: 'gpt-5-codex',
       permissionMode: 'local_edit',
-      steerIfRunning: true,
+      steerIfRunning: false,
       onReasoningDelta: () => {},
       onToolActivity: () => {},
       onAgentDelta: () => {},
@@ -433,11 +442,11 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
       p.onToolActivity('run test');
       p.onAgentDelta('hello ');
       p.onCompleted('hello world');
-      return { turnId: 'turn-mock-1', newThreadId: 'thr-mock-updated' };
+      return { turnId: 'turn-mock-1' };
     });
 
     const liveRes = await services.sessionService.sendMessage(work.id, { text: 'run live stream' });
-    expect(liveRes.session.provider_thread_id).toBe('thr-mock-updated');
+    expect(liveRes.session.provider_thread_id).toBe(work.provider_thread_id);
 
     // Also test onError callback in live streaming mode
     vi.spyOn(services.codexProvider, 'startTurnStreaming').mockImplementation(async (p) => {

@@ -226,6 +226,10 @@ export const App: React.FC = () => {
             resources={resources}
             drafts={sessionDrafts}
             onDraftChange={(sid, val) => setSessionDrafts((prev) => ({ ...prev, [sid]: val }))}
+            onSelectSession={(sess) => {
+              setActiveSessionId(sess.id);
+              setSessionPaneOpen(true);
+            }}
             onRefreshAll={refreshData}
             onResizeStart={handleResizeStart}
             onCollapse={() => setSessionPaneOpen(false)}

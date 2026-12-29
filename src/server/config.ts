@@ -31,7 +31,7 @@ export function loadConfig(overrides?: Partial<WorkbenchConfig>): WorkbenchConfi
     ? process.env.WORKBENCH_ALLOWED_ROOTS.split(path.delimiter).filter(Boolean).map((p) => path.resolve(p))
     : [];
 
-  const defaultRoots = [cwd, dataDir, worktreesRoot];
+  const defaultRoots = [cwd, dataDir, worktreesRoot, attachmentsDir];
   const allowedRoots = Array.from(
     new Set([...(overrides?.allowedRoots ?? []), ...envRoots, ...defaultRoots].map((r) => path.resolve(r)))
   );

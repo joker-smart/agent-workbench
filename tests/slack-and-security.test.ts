@@ -7,6 +7,7 @@ import { assertPathInsideAllowedRoots, PathSecurityError } from '../src/server/c
 import {
   buildCardContextForTriage,
   isSafeReadOnlyReviewApproval,
+  prepareReviewDiff,
   isSafeSlackMcpApproval,
 } from '../src/server/services/slack-service.js';
 import { buildSlackMcpInstructionBlock } from '../src/server/services/slack-mcp-discovery.js';
@@ -41,6 +42,48 @@ afterEach(() => {
 });
 
 describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 19, 20 #1, #12-#16)', () => {
+  it('marks missing, empty and truncated review diffs as incomplete', () => {
+    expect(prepareReviewDiff(null).coverageGap).toBeTruthy();
+    expect(prepareReviewDiff('  ').coverageGap).toBeTruthy();
+    expect(prepareReviewDiff('d'.repeat(60000)).coverageGap).toBeNull();
+    const large = prepareReviewDiff('d'.repeat(60001));
+    expect(large.diff).toHaveLength(60000);
+    expect(large.coverageGap).toContain('60001');
+  });
+
+  it('binds the review thread before timeout, reuses it and blocks approval on missing diff', async () => {
+    const { services } = createTestEnv();
+    const { cardService, codexProvider, slackService, sessionService } = services;
+    const { card } = cardService.createCard({ title: '评审', status: 'planned' });
+    const prUrl = 'https://github.com/org/repo/pull/1';
+    const review = () => slackService.dispatchAutomatedPrReview({
+      card, prUrl, autoReplySlack: false,
+      msg: { workspace_id: 'W', channel_id: 'C', channel_type: 'channel', message_ts: '1.1',
+        sender_id: 'U', sender_name: 'tester', text: prUrl },
+    });
+    codexProvider.getCapabilities().mode = 'live';
+    const start = vi.spyOn(codexProvider, 'startThread').mockResolvedValue({
+      threadId: 'saved-review', providerSessionId: 'saved-review',
+    });
+    const send = vi.spyOn(codexProvider, 'sendTurn').mockImplementationOnce(async (args) => {
+      expect(sessionService.listSessions({ cardId: card.id })[0].provider_thread_id).toBe('saved-review');
+      expect(args.resetTimeoutOnProgress).toBe(true);
+      expect(args.text).toContain('Slack 只读');
+      expect(args.text).not.toContain('slack-reply-draft');
+      throw new Error('review timeout');
+    }).mockResolvedValueOnce({ turnId: 't2', replyText: '{"verdict":"approve_ready","summary":"ok"}' });
+    await expect(review()).rejects.toThrow('review timeout');
+    const original = sessionService.listSessions({ cardId: card.id })[0];
+    expect(original.status).toBe('idle');
+    expect(original.provider_thread_id).toBe('saved-review');
+    const retry = await review();
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[1][0].threadId).toBe('saved-review');
+    expect(retry.result.verdict).toBe('needs_human');
+    expect(retry.result.summary).toContain('未能获取 PR Diff');
+    expect(cardService.getCard(card.id)?.status).toBe('blocked');
+  });
+
   it('uses disposable Codex threads for Slack fetch and triage while keeping scan history and deduplication', async () => {
     const { services } = createTestEnv();
     const { codexProvider, slackService } = services;
@@ -87,6 +130,7 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     expect(status.recent_runs.map((run) => run.status)).toEqual(['succeeded', 'succeeded']);
     await expect(slackService.triggerLiveOrEmptyScan()).rejects.toThrow('Simulated turn failure');
     expect(starts.map((params) => params.ephemeral)).toEqual([true, true, true, true]);
+    expect(starts.every(s => !s.dynamicTools)).toBe(true);
     expect(released).toEqual(['scan-1', 'scan-2', 'scan-3', 'scan-4']);
     expect(internal.loadedThreads.size).toBe(0);
     await codexProvider.startThread({ cwd: process.cwd(), modelId: 'test', permissionMode: 'read_only' });

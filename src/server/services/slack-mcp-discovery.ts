@@ -146,6 +146,12 @@ function findCodexSlackPluginUrl(homeDir: string): string | null {
  * (Codex or future providers) always knows to use the configured Slack MCP
  * instead of asking the user for Slack tokens or Orca Slack.
  */
+export const SLACK_READ_ONLY =
+  '[Slack MCP 能力指引] Slack 只读，严禁主动发送或回复任何 Slack 消息。不要向用户索要凭证。';
+
+export const SLACK_DRAFT_RULE =
+  SLACK_READ_ONLY + '需要发送时仅生成 slack-reply-draft JSON 代码块，须在工作台确认后发送。';
+
 export function buildSlackMcpInstructionBlock(
   info: SlackMcpInfo = discoverSlackMcpInfo(),
   options?: { allowWrite?: boolean }
@@ -173,28 +179,13 @@ export function buildSlackMcpInstructionBlock(
     ].join('\n');
   }
 
-  const readOnlyBoundaryRule = [
-    `- **权限边界（必须严格遵守）**：在当前会话中，Slack MCP **默认仅限只读操作**（如 \`slack_read_*\`、\`slack_search_*\`）。`,
-    `- **严禁主动发送或回复任何 Slack 消息**：禁止自行调用任何写入/发送/回复类工具（如 \`slack_send_message\`、\`slack_post_message\`、\`slack_reply\` 等），**即使**用户在对话中说“帮我回复 Slack / 回复一下 / 发到某个频道”。`,
-    `- **需要拟发 Slack 消息或回复时（无论是用户要求发送/回复，还是排查/Review 后建议回复）**：不要只在纯文本里问“确认发送吗？”，也不要调用发送工具；**必须**输出一个 \`\`\`slack-reply-draft 代码块，工作台会自动将其渲染为可编辑、一键确认发送的交互卡片：`,
-    '  ```slack-reply-draft',
-    '  {"channel_id":"C...或D...","thread_ts":"可选，回复线程时填；频道新消息省略或填null","recipient_name":"对方或频道名","text":"精炼的待发送中文正文"}',
-    '  ```',
-    `- 回复已有线程时填入对应 \`channel_id\` 和 \`thread_ts\`（或省略由工作台自动回退到当前卡片关联的 Slack 线程）；向频道发新消息时填入目标频道的 \`channel_id\` 并省略 \`thread_ts\`（或设为 \`null\`）。`,
-  ].join('\n');
-
-  if (!info.available) {
-    return [
-      `[Slack MCP 能力指引] 如果当前运行环境已挂载 Slack MCP（通常名为 \`${info.serverName}\`），可优先直接调用其只读工具读取 Slack 上下文，不要向用户索要 SLACK_TOKEN 环境变量。`,
-      readOnlyBoundaryRule,
-      replyStyleRule,
-    ].join('\n');
-  }
-  const endpointNote = info.url ? `（服务名：\`${info.serverName}\`，端点：${info.url}）` : `（服务名：\`${info.serverName}\`）`;
   return [
-    `[Slack MCP 能力指引] 本机已配置并授权 Slack MCP${endpointNote}。`,
-    `- 需要读取 Slack 频道/私聊/线程消息时，可直接调用 Slack MCP 提供的只读工具（不要说找不到 Slack 工具，不要向用户索要 SLACK_TOKEN 环境变量，也不要让用户切去 Orca Slack）。`,
-    readOnlyBoundaryRule,
+    SLACK_DRAFT_RULE,
+    `可用时通过 ${info.serverName} MCP 只读查询。即使用户要求发送，也不得直接调用写工具。`,
+    '```slack-reply-draft',
+    '{"channel_id":"频道或私信 ID","thread_ts":"原线程时间戳","recipient_name":"收件人","text":"待发送正文"}',
+    '```',
+    '回复原线程时保留 channel_id、thread_ts。频道新帖指定目标 channel_id 并省略 thread_ts。',
     replyStyleRule,
   ].join('\n');
 }

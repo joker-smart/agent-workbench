@@ -18,6 +18,10 @@ import type {
   UsageSnapshot,
 } from '@shared/types';
 
+export class ContextRefreshRequired extends Error {
+  constructor(message: string, public readonly revision: string) { super(message); }
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(options?.headers ?? {}) },
@@ -25,6 +29,9 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 409 && data.code === 'CONTEXT_REFRESH_REQUIRED') {
+      throw new ContextRefreshRequired(data.error, data.revision);
+    }
     throw new Error(data.error || `请求失败 (${res.status})`);
   }
   return data as T;
@@ -161,6 +168,16 @@ export const api = {
       statusChangedTo: string | null;
       intentResult: { intent: string; explanation: string; requires_confirmation: boolean; target_status: CoreStatus | null } | null;
     }>(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify(body) }),
+  forkSession: (sessionId: string, body: { event_id?: string; approval_mode?: string } = {}) =>
+    request<{ session: AgentSession; nativeForked: boolean }>(`/api/sessions/${sessionId}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  openLocalFile: (filePath: string, mode: 'open' | 'reveal' = 'open') =>
+    request<{ ok: boolean; path: string }>('/api/files/open', {
+      method: 'POST',
+      body: JSON.stringify({ path: filePath, mode }),
+    }),
   reportAgentComplete: (sessionId: string, body: { summary: string; test_results?: string }) =>
     request<{ card: Card }>(`/api/sessions/${sessionId}/report-complete`, {
       method: 'POST',

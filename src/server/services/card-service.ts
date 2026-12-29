@@ -331,12 +331,13 @@ export class CardService extends EventEmitter {
       // Check idempotency_key before expected_version so retries with both headers deduplicate cleanly
       if (patch.idempotency_key) {
         const dup = this.wbDb.db
-          .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key IN (?, ?, ?) LIMIT 1')
+          .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key IN (?, ?, ?, ?) LIMIT 1')
           .get(
             cardId,
             `${patch.idempotency_key}:title`,
             `${patch.idempotency_key}:desc`,
-            `${patch.idempotency_key}:prio`
+            `${patch.idempotency_key}:prio`,
+            `${patch.idempotency_key}:repos`
           );
         if (dup) {
           return existing;
@@ -441,6 +442,17 @@ export class CardService extends EventEmitter {
           card_version_before: existing.version,
           card_version_after: nextVersion,
           created_at: now,
+        });
+      }
+
+      if (JSON.stringify(nextRepos) !== JSON.stringify(existing.repository_refs)) {
+        pendingEvents.push({
+          card_id: cardId, sequence: ++nextSeq, event_type: 'repositories_changed',
+          actor_type: actorType, actor_name: actorName, source,
+          old_value: existing.repository_refs, new_value: nextRepos,
+          reason: null, related_object: null, correlation_id: null,
+          idempotency_key: patch.idempotency_key ? `${patch.idempotency_key}:repos` : null,
+          card_version_before: existing.version, card_version_after: nextVersion, created_at: now,
         });
       }
 

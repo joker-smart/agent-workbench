@@ -1,6 +1,7 @@
 import { spawn, ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
+import { cardReadTools, cardWorkTools } from './card-tools.js';
 import type { ApprovalMode, PermissionMode, ProviderCapabilities } from '../../shared/types.js';
 
 interface JsonRpcRequest {
@@ -66,8 +67,16 @@ export class CodexAppServerProvider extends EventEmitter {
     return this.capabilities;
   }
 
+  private get simulationEnabled(): boolean {
+    return process.env.WORKBENCH_CODEX_MOCK === '1' || process.env.NODE_ENV === 'test';
+  }
+
+  private requireSimulation(): void {
+    if (!this.simulationEnabled) throw new Error('Codex App Server 未连接，请刷新连接后重试，未发送消息');
+  }
+
   public async connectAndProbe(cwd = process.cwd()): Promise<ProviderCapabilities> {
-    if (process.env.WORKBENCH_CODEX_MOCK === '1' || process.env.NODE_ENV === 'test') {
+    if (this.simulationEnabled) {
       this.capabilities = {
         connected: true,
         mode: 'fallback',
@@ -185,6 +194,7 @@ export class CodexAppServerProvider extends EventEmitter {
     permissionMode: PermissionMode;
     approvalMode?: ApprovalMode;
     ephemeral?: boolean;
+    cardTools?: 'work' | 'read';
   }): Promise<{ threadId: string; providerSessionId: string }> {
     const approvalPolicy = resolveApprovalPolicy(params.permissionMode, params.approvalMode);
     const sandboxPolicy = resolveSandboxPolicy(params.permissionMode, params.approvalMode);
@@ -196,12 +206,23 @@ export class CodexAppServerProvider extends EventEmitter {
         approvalPolicy,
         sandbox: sandboxPolicy,
         ...(params.ephemeral ? { ephemeral: true } : {}),
+        ...(!params.ephemeral && params.cardTools
+          ? { dynamicTools: [{
+              type: 'namespace', name: 'workbench',
+              description: params.cardTools === 'work'
+                ? '查仓库、查当前卡片历史、创建待确认的 Slack 草稿（不发送）'
+                : '查仓库和当前卡片历史',
+              tools: params.cardTools === 'work' ? cardWorkTools : cardReadTools,
+            }] }
+          : {}),
       })) as { thread?: { id: string } };
-      const threadId = res?.thread?.id ?? `thr-${Date.now()}`;
+      const threadId = res?.thread?.id;
+      if (!threadId) throw new Error('Codex 未返回新线程 ID');
       if (!params.ephemeral) this.loadedThreads.add(threadId);
       return { threadId, providerSessionId: threadId };
     }
 
+    this.requireSimulation();
     const threadId = `thr-local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     return { threadId, providerSessionId: threadId };
   }
@@ -216,7 +237,48 @@ export class CodexAppServerProvider extends EventEmitter {
         return { ok: false, reason: (err as Error).message };
       }
     }
-    return { ok: true };
+    return this.simulationEnabled ? { ok: true } : { ok: false, reason: 'Codex App Server 未连接，请刷新连接后恢复' };
+  }
+
+  private async requireThread(threadId: string, cwd: string): Promise<void> {
+    if (this.loadedThreads.has(threadId)) return;
+    const result = await this.resumeThread(threadId, cwd);
+    if (!result.ok) throw new Error(`原 Codex 会话恢复失败，未创建新会话。请重试恢复：${result.reason}`);
+  }
+
+  public async forkThread(params: {
+    threadId: string;
+    lastTurnId?: string | null;
+    cwd: string;
+    modelId: string;
+    permissionMode: PermissionMode;
+    approvalMode?: ApprovalMode;
+  }): Promise<{ threadId: string; providerSessionId: string; nativeForked: boolean }> {
+    const approvalPolicy = resolveApprovalPolicy(params.permissionMode, params.approvalMode);
+    const sandboxPolicy = resolveSandboxPolicy(params.permissionMode, params.approvalMode);
+
+    if (this.capabilities.mode === 'live' && this.proc) {
+      const baseRpcParams: Record<string, unknown> = {
+        threadId: params.threadId,
+        cwd: params.cwd,
+        model: params.modelId,
+        approvalPolicy,
+        sandbox: sandboxPolicy,
+        excludeTurns: true,
+      };
+      const res = (await this.sendRpc(
+        'thread/fork',
+        params.lastTurnId ? { ...baseRpcParams, lastTurnId: params.lastTurnId } : baseRpcParams,
+        15000
+      )) as { thread?: { id: string } };
+      if (!res?.thread?.id) throw new Error('Codex 未返回分支线程 ID，未创建空白会话');
+      this.loadedThreads.add(res.thread.id);
+      return { threadId: res.thread.id, providerSessionId: res.thread.id, nativeForked: true };
+    }
+
+    this.requireSimulation();
+    const threadId = `thr-fork-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    return { threadId, providerSessionId: threadId, nativeForked: true };
   }
 
   private readonly activeTurnCleanupByThread = new Map<string, () => void>();
@@ -260,17 +322,26 @@ export class CodexAppServerProvider extends EventEmitter {
     onAgentDelta: (delta: string) => void;
     onCompleted: (finalText: string) => void;
     onError: (errMsg: string) => void;
-  }): Promise<{ turnId: string; newThreadId?: string; steered?: boolean }> {
-    const fullText = params.contextPrefix ? `${params.contextPrefix}\n\n---\n用户消息：\n${params.text}` : params.text;
-    const input: Array<Record<string, unknown>> = [{ type: 'text', text: fullText }];
+  }): Promise<{ turnId: string; steered?: boolean }> {
+    const fullText = params.contextPrefix
+      ? `${params.contextPrefix}\n\n---\n用户消息：\n${params.text || '（附带图片）'}`
+      : params.text;
+    const input: Array<Record<string, unknown>> = [];
+    if (fullText.trim()) {
+      input.push({ type: 'text', text: fullText });
+    }
     for (const imgPath of params.images ?? []) {
       input.push({ type: 'localImage', path: imgPath });
     }
     for (const skill of params.skills ?? []) {
       input.push({ type: 'skill', name: skill.name, path: skill.path });
     }
+    if (input.length === 0) {
+      input.push({ type: 'text', text: '' });
+    }
 
     if (this.capabilities.mode !== 'live' || !this.proc) {
+      this.requireSimulation();
       params.onNewTurnStarted?.();
       const turnId = `turn-local-${Date.now()}`;
       const reply = `[Codex ${params.modelId} · ${params.effort ?? 'medium'}] 已收到：「${params.text.slice(0, 120)}」`;
@@ -279,38 +350,18 @@ export class CodexAppServerProvider extends EventEmitter {
       return { turnId };
     }
 
-    let activeThreadId = params.threadId;
-    let newThreadId: string | undefined;
+    const activeThreadId = params.threadId;
+    if (this.directTurnThreads.has(activeThreadId)) throw new Error('自动评审进行中，请等评审结束后继续追问');
+    await this.requireThread(activeThreadId, params.cwd ?? process.cwd());
 
-    if (!this.loadedThreads.has(activeThreadId)) {
-      const resumed = await this.resumeThread(activeThreadId, params.cwd ?? process.cwd());
-      if (!resumed.ok) {
-        const started = await this.startThread({
-          cwd: params.cwd ?? process.cwd(),
-          modelId: params.modelId,
-          permissionMode: params.permissionMode,
-          approvalMode: params.approvalMode,
-        });
-        activeThreadId = started.threadId;
-        newThreadId = started.threadId;
-      }
+    const previousTurnId = this.activeTurnByThread.get(activeThreadId);
+    if (params.steerIfRunning && !previousTurnId) {
+      throw new Error('原回合正在启动或已经结束，追加消息未送达，请重试');
     }
-
-    let ignoredTurnId: string | null = null;
-
-    // Steer / force-interrupt active turn if already running (引导模式)
-    if (params.steerIfRunning && this.activeTurnByThread.has(activeThreadId)) {
-      const existingTurnId = this.activeTurnByThread.get(activeThreadId)!;
-      try {
-        await this.sendRpc('turn/steer', { threadId: activeThreadId, turnId: existingTurnId, input }, 5000);
-        return { turnId: existingTurnId, newThreadId, steered: true };
-      } catch {
-        // Fallback: force interrupt active turn and start fresh turn with the new user guidance
-        ignoredTurnId = existingTurnId;
-        await this.interruptTurn(activeThreadId, existingTurnId);
-      }
-    } else if (!params.steerIfRunning && this.activeTurnByThread.has(activeThreadId)) {
-      ignoredTurnId = this.activeTurnByThread.get(activeThreadId) ?? null;
+    if (params.steerIfRunning && previousTurnId) {
+      // A rejected or timed-out steer must not cancel work already in progress.
+      await this.sendRpc('turn/steer', { threadId: activeThreadId, expectedTurnId: previousTurnId, input }, 5000);
+      return { turnId: previousTurnId, steered: true };
     }
 
     // Ensure no stale listener from an earlier turn on the same thread remains attached
@@ -363,8 +414,8 @@ export class CodexAppServerProvider extends EventEmitter {
           params.onToolActivity(`执行命令：${cmd.slice(0, 100)}`);
         } else if (itemType === 'fileChange') {
           params.onToolActivity('修改文件');
-        } else if (itemType === 'mcpToolCall' || itemType === 'webSearch') {
-          params.onToolActivity(`调用工具：${String(item.name ?? itemType)}`);
+        } else if (itemType === 'mcpToolCall' || itemType === 'webSearch' || itemType === 'dynamicToolCall') {
+          params.onToolActivity(`调用工具：${String(item.tool ?? item.name ?? itemType)}`);
         } else if (itemType === 'agentMessage' && collected.trim().length > 0 && !collected.endsWith('\n\n')) {
           const sep = collected.endsWith('\n') ? '\n' : '\n\n';
           collected += sep;
@@ -428,7 +479,7 @@ export class CodexAppServerProvider extends EventEmitter {
       const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
       if (msgThreadId && msgThreadId !== activeThreadId) return;
       const msgTurnId = String(p.turnId ?? (p.turn as Record<string, unknown>)?.id ?? '');
-      if (ignoredTurnId && msgTurnId === ignoredTurnId) return;
+      if (previousTurnId && msgTurnId === previousTurnId) return;
       if (currentTurnId === null) {
         earlyNotifications.push(msg);
         return;
@@ -462,7 +513,7 @@ export class CodexAppServerProvider extends EventEmitter {
           handleNotif(buffered);
         }
       }
-      return { turnId, newThreadId };
+      return { turnId };
     } catch (err) {
       cleanup();
       throw err;
@@ -481,36 +532,46 @@ export class CodexAppServerProvider extends EventEmitter {
     images?: string[];
     attachments?: Array<{ id: string; fileName: string; path: string }>;
     timeoutMs?: number;
+    resetTimeoutOnProgress?: boolean;
     autoApproveServerRequests?: (req: { method: string; params: Record<string, unknown> }) => boolean;
     onDelta?: (text: string) => void;
-  }): Promise<{ turnId: string; replyText: string; newThreadId?: string }> {
-    const fullText = params.contextPrefix ? `${params.contextPrefix}\n\n---\n用户消息：\n${params.text}` : params.text;
-    const input: Array<Record<string, unknown>> = [{ type: 'text', text: fullText }];
+  }): Promise<{ turnId: string; replyText: string }> {
+    const fullText = params.contextPrefix
+      ? `${params.contextPrefix}\n\n---\n用户消息：\n${params.text || '（附带图片）'}`
+      : params.text;
+    const input: Array<Record<string, unknown>> = [];
+    if (fullText.trim()) {
+      input.push({ type: 'text', text: fullText });
+    }
     for (const imgPath of params.images ?? []) {
       input.push({ type: 'localImage', path: imgPath });
     }
     for (const skill of params.skills ?? []) {
       input.push({ type: 'skill', name: skill.name, path: skill.path });
     }
+    if (input.length === 0) {
+      input.push({ type: 'text', text: '' });
+    }
 
     if (this.capabilities.mode === 'live' && this.proc) {
       const cwd = params.cwd ?? process.cwd();
       let activeThreadId: string;
-      let newThreadId: string | undefined;
-      // Only persistent threads can be resumed after an app-server restart.
-      if (!params.ephemeral &&
-          (this.loadedThreads.has(params.threadId) || (await this.resumeThread(params.threadId, cwd)).ok)) {
-        activeThreadId = params.threadId;
-      } else {
+      if (params.ephemeral) {
         const started = await this.startThread({
           cwd,
           modelId: params.modelId,
           permissionMode: params.permissionMode,
           approvalMode: params.approvalMode,
-          ephemeral: params.ephemeral,
+          ephemeral: true,
         });
         activeThreadId = started.threadId;
-        if (!params.ephemeral) newThreadId = started.threadId;
+      } else {
+        activeThreadId = params.threadId;
+        await this.requireThread(activeThreadId, cwd);
+      }
+
+      if (this.directTurnThreads.has(activeThreadId) || this.activeTurnByThread.has(activeThreadId)) {
+        throw new Error('原线程已有正在执行的回合，请稍后重试');
       }
 
       // Collect streamed agent message deltas until turn/completed; prefer the final completed agentMessage item
@@ -523,11 +584,20 @@ export class CodexAppServerProvider extends EventEmitter {
         doneResolve = resolve;
       });
 
+      let currentTurnId: string | undefined;
       const onNotif = (msg: JsonRpcResponse) => {
         const method = msg.method ?? '';
         const p = (msg.params ?? {}) as Record<string, unknown>;
         const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
         if (!msgThreadId || msgThreadId !== activeThreadId) return;
+        const turn = p.turn as { id?: string; status?: string; error?: { message?: string } } | undefined;
+        const turnId = p.turnId ?? turn?.id;
+        if (currentTurnId && turnId && currentTurnId !== turnId) return;
+        if (params.resetTimeoutOnProgress &&
+            (method === 'item/started' || method === 'item/completed' ||
+             method.endsWith('/delta') || method.endsWith('Delta'))) {
+          turnTimer?.refresh();
+        }
 
         if (method === 'item/agentMessage/delta' || method === 'agentMessage/delta') {
           const delta = String(p.delta ?? p.text ?? '');
@@ -541,9 +611,11 @@ export class CodexAppServerProvider extends EventEmitter {
             lastCompletedAgentMessage = item.text.trim();
           }
         } else if (method === 'turn/completed') {
-          turnOutcome = 'completed';
+          turnOutcome = turn?.status === 'failed' ? 'failed'
+            : turn?.status === 'interrupted' || turn?.status === 'canceled' ? 'canceled' : 'completed';
+          turnErrorMsg = turn?.error?.message ?? turn?.status ?? '';
           doneResolve();
-        } else if (method === 'turn/failed' || method === 'turn/canceled') {
+        } else if (method === 'turn/failed' || method === 'turn/canceled' || method === 'turn/interrupted') {
           turnOutcome = method === 'turn/failed' ? 'failed' : 'canceled';
           turnErrorMsg = String((p.error as Record<string, unknown>)?.message ?? p.message ?? method);
           doneResolve();
@@ -553,6 +625,10 @@ export class CodexAppServerProvider extends EventEmitter {
       const onServerRequest = (req: { requestId: number | string; method: string; params: Record<string, unknown> }) => {
         const reqThreadId = String(req.params?.threadId ?? (req.params?.turn as Record<string, unknown>)?.threadId ?? '');
         if (!reqThreadId || reqThreadId !== activeThreadId) return;
+        if (req.method === 'item/tool/call') {
+          this.respondToServerRequest(req.requestId, { success: false, contentItems: [{ type: 'inputText', text: '后台任务不开放卡片工具' }] });
+          return;
+        }
         const allow = params.autoApproveServerRequests
           ? params.autoApproveServerRequests({ method: req.method, params: req.params })
           : false;
@@ -578,6 +654,7 @@ export class CodexAppServerProvider extends EventEmitter {
           sandbox: resolveSandboxPolicy(params.permissionMode, params.approvalMode),
         })) as { turn?: { id: string } };
 
+        currentTurnId = res?.turn?.id;
         const timeoutMs = params.timeoutMs ?? 90_000;
         // Wait up to timeoutMs (default 90s) for turn/completed
         await Promise.race([
@@ -589,7 +666,7 @@ export class CodexAppServerProvider extends EventEmitter {
 
         if (turnOutcome === 'timeout') {
           await this.interruptTurn(activeThreadId, res?.turn?.id);
-          throw new Error(`Codex 回合执行超时（${Math.round(timeoutMs / 1000)}s）`);
+          throw new Error(`Codex 回合${params.resetTimeoutOnProgress ? '无进展' : '执行'}超时（${Math.round(timeoutMs / 1000)}s）`);
         }
         if (turnOutcome === 'failed' || turnOutcome === 'canceled' || turnOutcome === 'exited') {
           throw new Error(`Codex 回合未正常完成（${turnOutcome}${turnErrorMsg ? `: ${turnErrorMsg}` : ''}）`);
@@ -598,7 +675,6 @@ export class CodexAppServerProvider extends EventEmitter {
         return {
           turnId: res?.turn?.id ?? `turn-${Date.now()}`,
           replyText: lastCompletedAgentMessage || collected.trim() || 'Codex 已完成当前回合处理（无文本回复）。',
-          newThreadId,
         };
       } finally {
         if (turnTimer) clearTimeout(turnTimer);
@@ -615,7 +691,7 @@ export class CodexAppServerProvider extends EventEmitter {
       }
     }
 
-    // Safe local fallback response when running offline / tests / without live Codex auth
+    // Only tests and explicitly requested mock runs may synthesize replies.
     const modeLabel =
       params.permissionMode === 'read_only'
         ? '只读分析模式（不修改工作树）'
@@ -632,6 +708,7 @@ export class CodexAppServerProvider extends EventEmitter {
         ? `\n已关联附件：${params.attachments.map((a) => a.fileName).join(', ')}`
         : '';
 
+    this.requireSimulation();
     const replyText = `[Codex ${params.modelId} · ${params.effort ?? 'medium'} · ${modeLabel}] 已收到指令：「${params.text.slice(0, 120)}」${skillNote}${attachNote}`;
     params.onDelta?.(replyText);
 
