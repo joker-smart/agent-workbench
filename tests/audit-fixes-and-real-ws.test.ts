@@ -526,4 +526,175 @@ describe('Audit Regression Fixes (P0 & P1) + Real WebSocket Reconnection', () =>
       process.env.NODE_ENV = prevNodeEnv;
     }
   });
+
+  it('Graceful restart over persistent WS: no false exit error, backfills completed turn & re-attaches still-running turn', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-graceful-restart-'));
+    tempDirs.push(dir);
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'development';
+
+    let readMode: 'completed' | 'inProgress' = 'completed';
+    const wsRef: { send: ((obj: unknown) => void) | null } = { send: null };
+    let threadCounter = 0;
+
+    const wsServer = await startRealJsonRpcWsServer((msg, send) => {
+      wsRef.send = send;
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { version: 'persistent-daemon-1.0' } } });
+      } else if (msg.method === 'thread/loaded/list') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { data: [] } });
+      } else if (msg.method === 'model/list') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { data: [{ id: 'gpt-5-codex', displayName: 'GPT-5 Codex' }] } });
+      } else if (msg.method === 'skills/list') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { data: [] } });
+      } else if (msg.method === 'thread/start') {
+        threadCounter++;
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: `thr-restart-${threadCounter}` } } });
+      } else if (msg.method === 'turn/start') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: `turn-restart-${threadCounter}` } } });
+        // Intentionally do NOT finish the turn before graceful disconnect
+      } else if (msg.method === 'thread/read') {
+        const tid = String((msg.params as Record<string, unknown>)?.threadId ?? '');
+        if (readMode === 'completed') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              thread: {
+                id: tid,
+                turns: [
+                  {
+                    id: 'turn-restart-1',
+                    status: 'completed',
+                    items: [
+                      { type: 'agentMessage', text: '守护进程在重启期间已完成的回复' },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        } else {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              thread: {
+                id: tid,
+                turns: [
+                  {
+                    id: 'turn-restart-2',
+                    status: 'inProgress',
+                    items: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+      }
+    });
+
+    try {
+      process.env.WORKBENCH_CODEX_WS_URL = wsServer.wsUrl;
+
+      // === Scenario 1: Turn finishes on daemon while workbench is restarting ===
+      const app1 = createWorkbenchApp({ dataDir: dir, allowedRoots: [dir] });
+      openDbs.push(app1.services.wbDb);
+      await app1.services.codexProvider.connectAndProbe(dir);
+
+      const s1 = await app1.services.sessionService.startStandaloneSession({
+        title: '重启补全测试',
+        modelId: 'gpt-5-codex',
+      });
+      await app1.services.sessionService.sendMessage(s1.id, {
+        text: '请分析日志',
+        modelId: 'gpt-5-codex',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Graceful shutdown (as SIGTERM does)
+      app1.services.codexProvider.disconnect({ graceful: true });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Verify NO false "Codex App Server 进程意外退出" error and status remains 'running'
+      const eventsBeforeRestart = app1.services.sessionService.getSessionEvents(s1.id);
+      expect(eventsBeforeRestart.some((e) => e.event_type === 'error')).toBe(false);
+      expect(app1.services.sessionService.getSession(s1.id)?.status).toBe('running');
+      app1.services.wbDb.close();
+
+      // Restart workbench instance #2 against the same DB + persistent WS daemon
+      readMode = 'completed';
+      const app2 = createWorkbenchApp({ dataDir: dir, allowedRoots: [dir] });
+      openDbs.push(app2.services.wbDb);
+      await app2.services.codexProvider.connectAndProbe(dir);
+
+      const reattach1 = await app2.services.sessionService.reattachInFlightSessionsOnStartup();
+      expect(reattach1).toEqual({ backfilled: 1, reattached: 0, reset: 0 });
+      expect(app2.services.sessionService.getSession(s1.id)?.status).toBe('idle');
+      const eventsAfterBackfill = app2.services.sessionService.getSessionEvents(s1.id);
+      expect(
+        eventsAfterBackfill.filter(
+          (e) => e.event_type === 'agent_message' && String(e.payload.text).includes('守护进程在重启期间已完成的回复')
+        )
+      ).toHaveLength(1);
+
+      // === Scenario 2: Turn is still inProgress on daemon after workbench restarts ===
+      const s2 = await app2.services.sessionService.startStandaloneSession({
+        title: '重启重挂流式输出测试',
+        modelId: 'gpt-5-codex',
+      });
+      await app2.services.sessionService.sendMessage(s2.id, {
+        text: '请继续执行长任务',
+        modelId: 'gpt-5-codex',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      app2.services.codexProvider.disconnect({ graceful: true });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(app2.services.sessionService.getSession(s2.id)?.status).toBe('running');
+      app2.services.wbDb.close();
+
+      // Restart workbench instance #3 while turn is still inProgress
+      readMode = 'inProgress';
+      const app3 = createWorkbenchApp({ dataDir: dir, allowedRoots: [dir] });
+      openDbs.push(app3.services.wbDb);
+      await app3.services.codexProvider.connectAndProbe(dir);
+
+      const reattach2 = await app3.services.sessionService.reattachInFlightSessionsOnStartup();
+      expect(reattach2).toEqual({ backfilled: 0, reattached: 1, reset: 0 });
+      expect(app3.services.sessionService.getSession(s2.id)?.status).toBe('running');
+      expect(app3.services.sessionService.getLiveStream(s2.id)).not.toBeNull();
+
+      // Daemon emits remaining delta and completes turn after re-attach
+      wsRef.send?.({
+        jsonrpc: '2.0',
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thr-restart-2', turnId: 'turn-restart-2', delta: '重启后继续流式输出的内容' },
+      });
+      wsRef.send?.({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: {
+          threadId: 'thr-restart-2',
+          turnId: 'turn-restart-2',
+          turn: { id: 'turn-restart-2', status: 'completed' },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(app3.services.sessionService.getSession(s2.id)?.status).toBe('idle');
+      const s2Events = app3.services.sessionService.getSessionEvents(s2.id);
+      expect(s2Events.some((e) => e.event_type === 'error')).toBe(false);
+      expect(
+        s2Events.some(
+          (e) => e.event_type === 'agent_message' && String(e.payload.text).includes('重启后继续流式输出的内容')
+        )
+      ).toBe(true);
+
+      app3.services.codexProvider.disconnect({ graceful: true });
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+  });
 });

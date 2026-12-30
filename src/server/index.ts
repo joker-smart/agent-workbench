@@ -160,8 +160,6 @@ const isDirectRun =
 
 if (isDirectRun) {
   const { app, services } = createWorkbenchApp();
-  // Reset any stale 'running'/'waiting_user' sessions left over from a previous server crash/restart
-  services.wbDb.db.exec("UPDATE agent_sessions SET status = 'idle' WHERE status IN ('running', 'preparing', 'waiting_user');");
   // Reconcile sessions whose card is already 'done' to 'completed'
   services.wbDb.db.exec(
     "UPDATE agent_sessions SET status = 'completed' WHERE status IN ('waiting_user', 'idle') AND card_id IN (SELECT id FROM cards WHERE status = 'done' AND deleted_at IS NULL);"
@@ -173,9 +171,16 @@ if (isDirectRun) {
   services.workflowService.reconcileStaleRunningRuns();
   services.slackService.startScheduler();
   services.prStatusService.startAutoSync();
-  services.codexProvider.connectAndProbe().catch(() => {
-    // fallback handled inside provider
-  });
+  services.codexProvider
+    .connectAndProbe()
+    .catch(() => {
+      // fallback handled inside provider
+    })
+    .finally(() => {
+      void services.sessionService.reattachInFlightSessionsOnStartup().catch(() => {
+        // never crash startup on reattach failure
+      });
+    });
 
   const server = app.listen(services.config.port, services.config.host, () => {
     console.log(
@@ -189,7 +194,7 @@ if (isDirectRun) {
     shuttingDown = true;
     services.slackService.stopScheduler();
     services.prStatusService.stopAutoSync();
-    services.codexProvider.disconnect();
+    services.codexProvider.disconnect({ graceful: true });
     const forceTimer = setTimeout(() => {
       try {
         services.wbDb.close();

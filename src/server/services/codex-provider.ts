@@ -768,8 +768,187 @@ export class CodexAppServerProvider extends EventEmitter {
     this.writeRawJson(JSON.stringify({ jsonrpc: '2.0', id: requestId, result }));
   }
 
-  public disconnect(): void {
+  public async readThreadState(
+    threadId: string,
+    cwd = process.cwd()
+  ): Promise<{
+    ok: boolean;
+    latestTurnId: string | null;
+    latestTurnStatus: 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
+    latestAgentText: string | null;
+  }> {
+    if (this.capabilities.mode !== 'live' || !this.isTransportConnected()) {
+      return { ok: false, latestTurnId: null, latestTurnStatus: 'unknown', latestAgentText: null };
+    }
+    let threadObj: Record<string, unknown> | null = null;
+    try {
+      const res = (await this.sendRpc('thread/read', { threadId, includeTurns: true }, 8000)) as {
+        thread?: Record<string, unknown>;
+      };
+      threadObj = res?.thread ?? (res as unknown as Record<string, unknown>);
+    } catch {
+      try {
+        const res = (await this.sendRpc('thread/resume', { threadId, cwd }, 8000)) as {
+          thread?: Record<string, unknown>;
+        };
+        this.loadedThreads.add(threadId);
+        threadObj = res?.thread ?? null;
+      } catch {
+        return { ok: false, latestTurnId: null, latestTurnStatus: 'unknown', latestAgentText: null };
+      }
+    }
+
+    const turns = Array.isArray(threadObj?.turns) ? (threadObj!.turns as Array<Record<string, unknown>>) : [];
+    const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    if (!latestTurn) {
+      return { ok: true, latestTurnId: null, latestTurnStatus: 'unknown', latestAgentText: null };
+    }
+
+    const rawStatus = String(latestTurn.status ?? '').toLowerCase();
+    const latestTurnStatus: 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown' =
+      rawStatus === 'inprogress' || rawStatus === 'in_progress' || rawStatus === 'running'
+        ? 'running'
+        : rawStatus === 'completed'
+          ? 'completed'
+          : rawStatus === 'failed'
+            ? 'failed'
+            : rawStatus === 'interrupted' || rawStatus === 'canceled'
+              ? 'interrupted'
+              : 'unknown';
+
+    let latestAgentText: string | null = null;
+    if (Array.isArray(latestTurn.items)) {
+      const msgs = (latestTurn.items as Array<Record<string, unknown>>)
+        .filter((it) => it.type === 'agentMessage' && typeof it.text === 'string' && String(it.text).trim())
+        .map((it) => String(it.text).trim());
+      if (msgs.length > 0) {
+        latestAgentText = msgs.join('\n\n');
+      }
+    }
+
+    return {
+      ok: true,
+      latestTurnId: typeof latestTurn.id === 'string' ? latestTurn.id : null,
+      latestTurnStatus,
+      latestAgentText,
+    };
+  }
+
+  public attachToRunningTurn(params: {
+    threadId: string;
+    turnId?: string | null;
+    initialReply?: string;
+    onReasoningDelta: (delta: string) => void;
+    onToolActivity: (label: string) => void;
+    onAgentDelta: (delta: string) => void;
+    onCompleted: (finalText: string) => void;
+    onError: (errMsg: string) => void;
+  }): void {
+    const activeThreadId = params.threadId;
+    const staleCleanup = this.activeTurnCleanupByThread.get(activeThreadId);
+    if (staleCleanup) staleCleanup();
+
+    let collected = params.initialReply ?? '';
+    let finished = false;
+    const targetTurnId = params.turnId ?? null;
+    if (targetTurnId) {
+      this.activeTurnByThread.set(activeThreadId, targetTurnId);
+    }
+
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      this.off('notification', onNotif);
+      this.off('exit', onExit);
+      if (this.activeTurnCleanupByThread.get(activeThreadId) === cleanup) {
+        this.activeTurnCleanupByThread.delete(activeThreadId);
+      }
+      if (!targetTurnId || this.activeTurnByThread.get(activeThreadId) === targetTurnId) {
+        this.activeTurnByThread.delete(activeThreadId);
+      }
+    };
+
+    const onExit = () => {
+      cleanup();
+      params.onError('Codex App Server 进程意外退出');
+    };
+
+    const onNotif = (msg: JsonRpcResponse) => {
+      const p = (msg.params ?? {}) as Record<string, unknown>;
+      const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
+      if (msgThreadId && msgThreadId !== activeThreadId) return;
+      const msgTurnId = String(p.turnId ?? (p.turn as Record<string, unknown>)?.id ?? '');
+      if (targetTurnId && msgTurnId && msgTurnId !== targetTurnId) return;
+
+      const method = msg.method ?? '';
+      if (
+        method === 'item/reasoning/summaryTextDelta' ||
+        method === 'item/reasoning/textDelta' ||
+        method === 'reasoning/delta'
+      ) {
+        const delta = String(p.delta ?? p.text ?? '');
+        if (delta) params.onReasoningDelta(delta);
+      } else if (method === 'item/started') {
+        const item = (p.item ?? {}) as Record<string, unknown>;
+        const itemType = String(item.type ?? '');
+        if (itemType === 'commandExecution' || itemType === 'localShellCall') {
+          params.onToolActivity(`执行命令：${String(item.command ?? item.cmd ?? '执行命令').slice(0, 100)}`);
+        } else if (itemType === 'fileChange') {
+          params.onToolActivity('修改文件');
+        } else if (itemType === 'mcpToolCall' || itemType === 'webSearch' || itemType === 'dynamicToolCall') {
+          params.onToolActivity(`调用工具：${String(item.tool ?? item.name ?? itemType)}`);
+        }
+      } else if (method === 'item/agentMessage/delta' || method === 'agentMessage/delta') {
+        const delta = String(p.delta ?? p.text ?? '');
+        if (delta) {
+          collected += delta;
+          params.onAgentDelta(delta);
+        }
+      } else if (method === 'item/completed') {
+        const item = (p.item ?? {}) as Record<string, unknown>;
+        if (item.type === 'agentMessage' && typeof item.text === 'string' && !collected) {
+          collected = item.text;
+          params.onAgentDelta(item.text);
+        }
+      } else if (method === 'turn/completed') {
+        cleanup();
+        const turn = (p.turn ?? {}) as Record<string, unknown>;
+        if (turn.status === 'interrupted' || turn.status === 'canceled') {
+          if (collected.trim()) params.onCompleted(`${collected.trim()}\n\n[已打断]`);
+          else params.onError('已打断当前思考');
+          return;
+        }
+        if (turn.status === 'failed' || turn.error) {
+          const errObj = turn.error as Record<string, unknown> | string | null;
+          const errMsg = typeof errObj === 'string' ? errObj : String(errObj?.message ?? 'Codex 回合执行失败');
+          params.onError(errMsg);
+          return;
+        }
+        if (!collected && Array.isArray(turn.items)) {
+          const msgs = (turn.items as Array<Record<string, unknown>>)
+            .filter((it) => it.type === 'agentMessage' && typeof it.text === 'string')
+            .map((it) => String(it.text));
+          if (msgs.length > 0) collected = msgs.join('\n\n');
+        }
+        params.onCompleted(collected.trim() || 'Codex 已完成当前回合（未返回文本内容）。');
+      } else if (method === 'turn/failed') {
+        cleanup();
+        params.onError(String((p.error as Record<string, unknown>)?.message ?? p.message ?? 'Codex 回合执行失败'));
+      } else if (method === 'turn/canceled' || method === 'turn/interrupted') {
+        cleanup();
+        if (collected.trim()) params.onCompleted(`${collected.trim()}\n\n[已打断]`);
+        else params.onError('已打断当前思考');
+      }
+    };
+
+    this.activeTurnCleanupByThread.set(activeThreadId, cleanup);
+    this.on('notification', onNotif);
+    this.once('exit', onExit);
+  }
+
+  public disconnect(options?: { graceful?: boolean }): void {
     const hadTransport = Boolean(this.ws || this.proc);
+    const wasPersistentWs = Boolean(this.ws) && !this.proc;
     if (this.ws) {
       const socket = this.ws;
       this.ws = null;
@@ -813,7 +992,9 @@ export class CodexAppServerProvider extends EventEmitter {
       p.reject(new Error('Codex App Server 连接已关闭'));
     }
     this.pending.clear();
-    if (hadTransport) {
+    // On graceful workbench restart over persistent WS daemon, do NOT emit 'exit' so in-flight
+    // sessions are not falsely stamped with "Codex App Server 进程意外退出" and can re-attach on boot!
+    if (hadTransport && !(options?.graceful && wasPersistentWs)) {
       this.emit('exit', null);
     }
     this.activeTurnCleanupByThread.clear();

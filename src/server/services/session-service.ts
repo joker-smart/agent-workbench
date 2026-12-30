@@ -2148,6 +2148,151 @@ export class SessionService extends EventEmitter {
    * Sec 18.2: Recover a session after restart or process exit by probing provider & worktree.
    * Never creates a blank replacement session on failure.
    */
+  /**
+   * Re-attach to in-flight turns or backfill completed replies from the persistent Codex WS daemon
+   * after a workbench server restart, avoiding false "process exited" errors and lost replies.
+   */
+  public async reattachInFlightSessionsOnStartup(): Promise<{
+    backfilled: number;
+    reattached: number;
+    reset: number;
+  }> {
+    const rows = this.wbDb.db
+      .prepare("SELECT * FROM agent_sessions WHERE status IN ('running', 'preparing', 'waiting_user')")
+      .all() as Array<Record<string, unknown>>;
+    const inFlight = rows.map(rowToSession);
+    if (inFlight.length === 0) return { backfilled: 0, reattached: 0, reset: 0 };
+
+    const isLive = this.codexProvider.getCapabilities().mode === 'live';
+    let backfilled = 0;
+    let reattached = 0;
+    let reset = 0;
+
+    for (const session of inFlight) {
+      if (!isLive || !session.provider_thread_id) {
+        this.updateSessionStatus(session.id, 'idle');
+        reset++;
+        continue;
+      }
+
+      const state = await this.codexProvider.readThreadState(
+        session.provider_thread_id,
+        session.cwd ?? process.cwd()
+      );
+      if (!state.ok) {
+        this.updateSessionStatus(session.id, 'idle');
+        reset++;
+        continue;
+      }
+
+      const existingEvents = this.getSessionEvents(session.id, Math.max(0, session.last_event_sequence - 20), 30);
+      const lastAgentEvt = [...existingEvents].reverse().find((e) => e.event_type === 'agent_message');
+      const alreadyPersisted =
+        Boolean(lastAgentEvt) &&
+        ((state.latestTurnId && lastAgentEvt!.payload?.turn_id === state.latestTurnId) ||
+          (state.latestAgentText && String(lastAgentEvt!.payload?.text ?? '').trim() === state.latestAgentText.trim()));
+
+      if (state.latestTurnStatus === 'completed' && state.latestAgentText && !alreadyPersisted) {
+        const card = session.card_id ? this.cardService.getCard(session.card_id) : null;
+        this.persistAgentReplyWithDrafts({
+          sessionId: session.id,
+          card,
+          turnId: state.latestTurnId ?? `recovered-${Date.now()}`,
+          finalText: state.latestAgentText,
+          modelId: session.model_id ?? 'codex',
+          sessionKind: session.session_kind,
+        });
+        this.updateSessionStatus(session.id, 'idle');
+        this.wbDb.db
+          .prepare('UPDATE agent_sessions SET unread_count = unread_count + 1 WHERE id = ?')
+          .run(session.id);
+        const updated = this.getSession(session.id)!;
+        this.emit('session_stream', { session_id: session.id, kind: 'done' });
+        this.emit('session_updated', updated);
+        backfilled++;
+        continue;
+      }
+
+      if (state.latestTurnStatus === 'running') {
+        const streamState: LiveStreamState = {
+          session_id: session.id,
+          turn_id: state.latestTurnId ?? '',
+          reasoning: '',
+          tools: [],
+          reply: state.latestAgentText ?? '',
+          pending_approval: null,
+          started_at: nowUtcIso(),
+          approval_mode: session.permission_mode === 'read_only' ? undefined : 'full',
+        };
+        this.liveStreams.set(session.id, streamState);
+        this.codexProvider.attachToRunningTurn({
+          threadId: session.provider_thread_id,
+          turnId: state.latestTurnId,
+          initialReply: state.latestAgentText ?? '',
+          onReasoningDelta: (delta) => {
+            const st = this.liveStreams.get(session.id);
+            if (st) {
+              st.reasoning += delta;
+              this.emit('session_stream', { session_id: session.id, kind: 'reasoning', delta, reasoning: st.reasoning });
+            }
+          },
+          onToolActivity: (label) => {
+            const st = this.liveStreams.get(session.id);
+            if (st) {
+              st.tools.push(label);
+              this.emit('session_stream', { session_id: session.id, kind: 'tool', label, tools: st.tools });
+            }
+          },
+          onAgentDelta: (delta) => {
+            const st = this.liveStreams.get(session.id);
+            if (st) {
+              st.reply += delta;
+              this.emit('session_stream', { session_id: session.id, kind: 'delta', delta, reply: st.reply });
+            }
+          },
+          onCompleted: (finalText) => {
+            const st = this.liveStreams.get(session.id);
+            this.liveStreams.delete(session.id);
+            const latestCard = session.card_id ? this.cardService.getCard(session.card_id) : null;
+            this.persistAgentReplyWithDrafts({
+              sessionId: session.id,
+              card: latestCard,
+              turnId: st?.turn_id ?? state.latestTurnId ?? '',
+              finalText,
+              reasoning: st?.reasoning || undefined,
+              tools: st?.tools?.length ? st.tools : undefined,
+              modelId: session.model_id ?? 'codex',
+              sessionKind: session.session_kind,
+            });
+            const cur = this.getSession(session.id);
+            if (cur && cur.status !== 'closed' && cur.status !== 'paused') {
+              this.updateSessionStatus(session.id, 'idle');
+            }
+            this.wbDb.db
+              .prepare('UPDATE agent_sessions SET unread_count = unread_count + 1 WHERE id = ?')
+              .run(session.id);
+            this.emit('session_stream', { session_id: session.id, kind: 'done' });
+            this.emit('session_updated', this.getSession(session.id)!);
+          },
+          onError: (errMsg) => {
+            this.liveStreams.delete(session.id);
+            this.appendSessionEvent(session.id, 'error', { text: errMsg });
+            this.updateSessionStatus(session.id, 'idle', { failureReason: errMsg });
+            this.emit('session_stream', { session_id: session.id, kind: 'error', error: errMsg });
+            this.emit('session_updated', this.getSession(session.id)!);
+          },
+        });
+        reattached++;
+        continue;
+      }
+
+      this.updateSessionStatus(session.id, 'idle');
+      reset++;
+    }
+
+    return { backfilled, reattached, reset };
+  }
+
   public async probeAndRecoverSession(sessionId: string, leaseOwner = 'primary-web-client'): Promise<AgentSession> {
     const session = this.getSession(sessionId);
     if (!session) throw new Error(`会话不存在：${sessionId}`);
