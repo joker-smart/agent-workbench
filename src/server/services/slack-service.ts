@@ -2170,11 +2170,13 @@ export class SlackService {
       try {
         const issuesSummary =
           reviewResult.issues.length > 0
-            ? `\n\n问题清单：\n${reviewResult.issues.map((iss, i) => `${i + 1}. ${iss}`).join('\n')}`
+            ? `\n\n### 问题清单\n${reviewResult.issues.map((iss, i) => `${i + 1}. ${iss}`).join('\n')}`
             : '';
+        const auditMeta = formatReviewAuditMeta(reviewResult);
+        const auditSection = auditMeta ? `\n\n### 审查范围\n${auditMeta.split('\n').map((l) => `- ${l}`).join('\n')}` : '';
         this.sessionService.finishAutomatedReviewSession(liveReviewSessionId, {
           threadId: reviewThreadId,
-          reviewSummary: `[${reviewResult.verdict}] ${reviewResult.summary}${issuesSummary}\n\nPR 链接：${prUrl}`,
+          reviewSummary: `${reviewResult.summary}${issuesSummary}${auditSection}\n\nPR 链接：${prUrl}`,
           verdict: reviewResult.verdict,
           prUrl,
           modelId: reviewModelId,

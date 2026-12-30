@@ -1124,7 +1124,26 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           }
 
           const rawAgentText = String(ev.payload.text ?? ev.payload.explanation ?? JSON.stringify(ev.payload));
-          const displayAgentText = formatAgentMessageForDisplay(rawAgentText);
+          const prefixVerdictMatch = rawAgentText.match(/^\[(approve_ready|changes_requested|needs_human)\]\s*/);
+          const resolvedVerdict =
+            (typeof ev.payload.verdict === 'string' &&
+            (ev.payload.verdict === 'approve_ready' ||
+              ev.payload.verdict === 'changes_requested' ||
+              ev.payload.verdict === 'needs_human')
+              ? ev.payload.verdict
+              : prefixVerdictMatch?.[1]) ?? null;
+          const cleanedVerdictText = prefixVerdictMatch
+            ? rawAgentText.slice(prefixVerdictMatch[0].length)
+            : rawAgentText;
+          const displayAgentText = formatAgentMessageForDisplay(cleanedVerdictText);
+          const verdictBadge =
+            resolvedVerdict === 'approve_ready'
+              ? { label: '审核通过 · 可 Approve', bg: '#ECFDF5', color: '#047857', border: '#A7F3D0' }
+              : resolvedVerdict === 'changes_requested'
+                ? { label: '发现问题 · 需修改', bg: '#FEF2F2', color: '#B91C1C', border: '#FECACA' }
+                : resolvedVerdict === 'needs_human'
+                  ? { label: '需人工介入', bg: '#FFFBEB', color: '#B45309', border: '#FDE68A' }
+                  : null;
           const isCopied = copiedEventId === ev.id;
           const isForking = forkingEventId === ev.id;
 
@@ -1152,6 +1171,25 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                     ))}
                   </div>
                 </details>
+              )}
+              {verdictBadge && (
+                <div style={{ marginBottom: 8 }}>
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      padding: '2px 10px',
+                      borderRadius: 999,
+                      background: verdictBadge.bg,
+                      color: verdictBadge.color,
+                      border: `1px solid ${verdictBadge.border}`,
+                    }}
+                  >
+                    {verdictBadge.label}
+                  </span>
+                </div>
               )}
               <div className="msg-agent-text">
                 <MarkdownView content={displayAgentText} />
