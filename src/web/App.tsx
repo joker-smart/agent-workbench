@@ -6,6 +6,7 @@ import { BoardView } from './components/BoardView';
 import { SessionPane } from './components/SessionPane';
 import { CardDetailModal } from './components/CardDetailModal';
 import { NewCardModal } from './components/NewCardModal';
+import { ReasonDialog } from './components/ReasonDialog';
 import { SettingsView } from './components/SettingsView';
 import { UsageView } from './components/UsageView';
 
@@ -36,6 +37,7 @@ export const App: React.FC = () => {
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [newCardModalOpen, setNewCardModalOpen] = useState(false);
   const [newCardDefaultStatus, setNewCardDefaultStatus] = useState<CoreStatus>('planned');
+  const [pendingBlockCard, setPendingBlockCard] = useState<Card | null>(null);
   const [toastError, setToastError] = useState<string | null>(null);
 
   const currentBoard = boards[0] ?? null;
@@ -93,16 +95,13 @@ export const App: React.FC = () => {
 
   const handleMoveCard = async (card: Card, targetStatus: CoreStatus) => {
     setToastError(null);
-    let reason: string | undefined;
     if (targetStatus === 'blocked') {
-      const input = window.prompt('请输入阻塞原因（必填）：');
-      if (!input?.trim()) return;
-      reason = input.trim();
+      setPendingBlockCard(card);
+      return;
     }
     try {
       await api.transitionCard(card.id, {
         target_status: targetStatus,
-        reason,
         expected_version: card.version,
         explicit_user_action: true,
       });
@@ -254,6 +253,27 @@ export const App: React.FC = () => {
         onClose={() => setNewCardModalOpen(false)}
         onCreate={async (data) => {
           await api.createCard({ ...data, board_id: currentBoard?.id });
+          await refreshData();
+        }}
+      />
+
+      <ReasonDialog
+        open={Boolean(pendingBlockCard)}
+        title="标记为阻塞中"
+        label="阻塞原因（必填）"
+        placeholder="例如：PR 已提交，等待团队 Review"
+        confirmLabel="确认阻塞"
+        required
+        onCancel={() => setPendingBlockCard(null)}
+        onConfirm={async (reason) => {
+          if (!pendingBlockCard) return;
+          await api.transitionCard(pendingBlockCard.id, {
+            target_status: 'blocked',
+            reason,
+            expected_version: pendingBlockCard.version,
+            explicit_user_action: true,
+          });
+          setPendingBlockCard(null);
           await refreshData();
         }}
       />

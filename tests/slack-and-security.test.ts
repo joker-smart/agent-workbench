@@ -6,7 +6,9 @@ import { createWorkbenchApp } from '../src/server/index.js';
 import { assertPathInsideAllowedRoots, PathSecurityError } from '../src/server/config.js';
 import {
   buildCardContextForTriage,
+  isLowSignalDiffFile,
   isSafeReadOnlyReviewApproval,
+  parseUnifiedDiffByFile,
   prepareReviewDiff,
   isSafeSlackMcpApproval,
 } from '../src/server/services/slack-service.js';
@@ -42,13 +44,44 @@ afterEach(() => {
 });
 
 describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 19, 20 #1, #12-#16)', () => {
-  it('marks missing, empty and truncated review diffs as incomplete', () => {
+  it('marks missing, empty and truncated review diffs as incomplete, filters lockfiles, and budgets per file', () => {
     expect(prepareReviewDiff(null).coverageGap).toBeTruthy();
     expect(prepareReviewDiff('  ').coverageGap).toBeTruthy();
     expect(prepareReviewDiff('d'.repeat(60000)).coverageGap).toBeNull();
     const large = prepareReviewDiff('d'.repeat(60001));
     expect(large.diff).toHaveLength(60000);
     expect(large.coverageGap).toContain('60001');
+
+    expect(isLowSignalDiffFile('package-lock.json')).toBe(true);
+    expect(isLowSignalDiffFile('dist/assets/index.min.js')).toBe(true);
+    expect(isLowSignalDiffFile('src/server/services/slack-service.ts')).toBe(false);
+
+    const smallCore = `diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,2 +1,3 @@\n+export const ok = true;\n`;
+    const hugeLock = `diff --git a/package-lock.json b/package-lock.json\n--- a/package-lock.json\n+++ b/package-lock.json\n@@ -1,1 +1,100 @@\n+${'x'.repeat(50000)}\n`;
+    const hugeCore = `diff --git a/src/big.ts b/src/big.ts\n--- a/src/big.ts\n+++ b/src/big.ts\n@@ -1,1 +1,500 @@\n+${'y'.repeat(15000)}\n`;
+
+    // 1. Lockfile alone is skipped cleanly without blocking approval when core file fits
+    const withLockOnly = prepareReviewDiff(`${hugeLock}\n${smallCore}`);
+    expect(parseUnifiedDiffByFile(`${hugeLock}\n${smallCore}`)).toHaveLength(2);
+    expect(withLockOnly.skippedLowSignalFiles).toEqual(['package-lock.json']);
+    expect(withLockOnly.includedFiles).toEqual(['src/app.ts']);
+    expect(withLockOnly.omittedFiles).toEqual([]);
+    expect(withLockOnly.coverageGap).toBeNull();
+    expect(withLockOnly.diff).toContain('src/app.ts');
+    expect(withLockOnly.diff).not.toContain('package-lock.json');
+
+    // 2. Oversized core file is omitted cleanly (not cut mid-hunk) and reported in coverageGap & fileManifest
+    const withHugeCore = prepareReviewDiff(`${hugeLock}\n${hugeCore}\n${smallCore}`, {
+      maxChars: 20_000,
+      perFileMaxChars: 12_000,
+    });
+    expect(withHugeCore.includedFiles).toEqual(['src/app.ts']);
+    expect(withHugeCore.omittedFiles).toEqual(['src/big.ts']);
+    expect(withHugeCore.skippedLowSignalFiles).toEqual(['package-lock.json']);
+    expect(withHugeCore.coverageGap).toContain('src/big.ts');
+    expect(withHugeCore.fileManifest).toContain('src/app.ts');
+    expect(withHugeCore.fileManifest).toContain('src/big.ts');
+    expect(withHugeCore.fileManifest).toContain('package-lock.json');
   });
 
   it('binds the review thread before timeout, reuses it and blocks approval on missing diff', async () => {
@@ -1088,6 +1121,165 @@ describe('Slack Ingestion, Redaction, Profile Isolation & Security (Sec 6, 11, 1
     expect(lines[0]).toContain('summary=Qihao 反馈 Gateway 疑似故障');
     expect(lines[1]).toContain(`id=${olderCard.id}`);
     expect(lines[1]).toContain('priority=P3');
+
+    services.wbDb.close();
+  });
+
+  it('auto-blocks existing planned card on user-authored review request without self-PR-review and keeps URLs in body instead of labels', async () => {
+    const { services } = createTestEnv();
+
+    // 1. Non-PR links (e.g. RDS ticket URLs) must appear in description & source_refs, never in labels
+    const rdsUrl1 = 'https://rds-access.coolify.kurtosys.org/sql-tickets?view=mine&id=ticket1';
+    const rdsUrl2 = 'https://rds-access.coolify.kurtosys.org/sql-tickets?view=mine&id=ticket2';
+    const rdsRes = await services.slackService.ingestCollectorBatch({
+      trigger_type: 'manual',
+      messages: [
+        {
+          workspace_id: 'default',
+          channel_id: 'C05RGFB29AT',
+          channel_type: 'channel',
+          message_ts: '1798603627.003449',
+          sender_id: 'U_KEVIN',
+          sender_name: 'Kevin Chen',
+          mentions_user: true,
+          text: `@me 请审核联调环境 RDS 工单 H3 ${rdsUrl1} 和 H4 ${rdsUrl2}`,
+          permalink: 'https://mesitis.slack.com/archives/C05RGFB29AT/p1798603627003449',
+        },
+      ],
+      customSummarizer: async () => [
+        {
+          keep: true,
+          item_type: 'todo',
+          title: '审核联调环境 RDS 工单（H3 / H4）',
+          summary: 'Kevin Chen 请审核联调环境公共配置修正工单 H3 和 H4。',
+          next_step: '检查工单 SQL 与回滚方案后审批',
+          related_refs: ['#H3', rdsUrl1, rdsUrl2],
+          links: [rdsUrl1, rdsUrl2],
+          confidence: 0.95,
+        },
+      ],
+    });
+    expect(rdsRes.cards_created).toBe(1);
+    const rdsCard = services.cardService.getCard(rdsRes.created_card_ids[0])!;
+    expect(rdsCard.labels).toEqual(['todo', '#H3']);
+    expect(rdsCard.labels.some((l) => l.startsWith('http'))).toBe(false);
+    expect(rdsCard.description).toContain(rdsUrl1);
+    expect(rdsCard.description).toContain(rdsUrl2);
+    expect(rdsCard.source_refs.some((s) => s.url === rdsUrl1)).toBe(true);
+    expect(rdsCard.source_refs.some((s) => s.url === rdsUrl2)).toBe(true);
+
+    // 2. User-authored reply in existing thread asking others to review PR -> merges comment, blocks planned card, does NOT dispatch auto PR review
+    const initRes = await services.slackService.ingestCollectorBatch({
+      trigger_type: 'manual',
+      messages: [
+        {
+          workspace_id: 'default',
+          channel_id: 'C0CBEBSC09W',
+          channel_type: 'channel',
+          message_ts: '1798600774.818379',
+          thread_ts: '1797388699.651149',
+          sender_id: 'U_QIHAO',
+          sender_name: 'Qihao Wu',
+          mentions_user: true,
+          text: '@me 采用方案 1 处理整数溢出并关闭 #977',
+        },
+      ],
+      customSummarizer: async () => [
+        {
+          keep: true,
+          item_type: 'decision',
+          title: '确认整数溢出处理方案并关闭 #977',
+          summary: 'Qihao Wu 确认采用方案 1 处理整数溢出。',
+          next_step: '按方案 1 推进并关闭 #977',
+          related_refs: ['#977'],
+          confidence: 0.95,
+        },
+      ],
+    });
+    const targetCardId = initRes.created_card_ids[0];
+    expect(services.cardService.getCard(targetCardId)?.status).toBe('planned');
+
+    const reviewerSpy = vi.fn();
+    const myPrUrl = 'https://github.com/Mesitis/canopy-api-v3/pull/1099';
+    const followUpRes = await services.slackService.ingestCollectorBatch({
+      trigger_type: 'manual',
+      messages: [
+        {
+          workspace_id: 'default',
+          channel_id: 'C0CBEBSC09W',
+          channel_type: 'channel',
+          message_ts: '1798609000.000100',
+          thread_ts: '1797388699.651149',
+          sender_id: 'U_ME',
+          sender_name: 'Me',
+          from_user: true,
+          text: `PR 已提交，请大家帮忙 review 一下 ${myPrUrl}`,
+        },
+      ],
+      customPrReviewer: reviewerSpy,
+      customSummarizer: async () => [
+        {
+          keep: true,
+          item_type: 'blocker',
+          title: 'PR 已提交，等待 review',
+          summary: '我已提交整数溢出修复 PR，请团队 review。',
+          next_step: '等待团队 review 意见后合入',
+          related_refs: ['#977'],
+          links: [myPrUrl],
+          pr_url: myPrUrl,
+          existing_card_id: targetCardId,
+          suggested_status: 'blocked',
+          status_reason: 'PR 已提交，等待团队 Review',
+          confidence: 0.95,
+        },
+      ],
+    });
+
+    expect(followUpRes.cards_updated).toBe(1);
+    expect(followUpRes.pr_reviews_triggered).toBe(0);
+    expect(reviewerSpy).not.toHaveBeenCalled();
+
+    const updatedCard = services.cardService.getCard(targetCardId)!;
+    expect(updatedCard.status).toBe('blocked');
+    expect(updatedCard.blocked_reason).toContain('PR 已提交');
+    expect(updatedCard.source_refs.some((s) => s.url === myPrUrl)).toBe(true);
+    expect(updatedCard.comment_count).toBe(1);
+
+    // 3. User-authored reply saying "已审批完成" -> appends comment AND transitions card to done
+    const doneRes = await services.slackService.ingestCollectorBatch({
+      trigger_type: 'manual',
+      messages: [
+        {
+          workspace_id: 'default',
+          channel_id: 'C05RGFB29AT',
+          channel_type: 'channel',
+          message_ts: '1798611000.000100',
+          thread_ts: '1798603627.003449',
+          sender_id: 'U_ME',
+          sender_name: 'Me',
+          from_user: true,
+          text: '已完成，两张工单都已审批通过',
+        },
+      ],
+      customSummarizer: async () => [
+        {
+          keep: true,
+          item_type: 'progress',
+          title: '已完成审批',
+          summary: '用户在 Slack 回复已完成两张 RDS 工单审批。',
+          next_step: '',
+          related_refs: [],
+          existing_card_id: rdsCard.id,
+          suggested_status: 'done',
+          status_reason: '已在 Slack 回复审批完成',
+          confidence: 0.95,
+        },
+      ],
+    });
+    expect(doneRes.cards_updated).toBe(1);
+    const doneCard = services.cardService.getCard(rdsCard.id)!;
+    expect(doneCard.status).toBe('done');
+    expect(doneCard.comment_count).toBe(1);
 
     services.wbDb.close();
   });

@@ -605,7 +605,7 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     return { services, work, threadId, liveStreams, respondSpy };
   }
 
-  it('auto-accepts commands and known read-only MCP calls in full mode', async () => {
+  it('auto-accepts commands and MCP tool approvals (read & write) in full mode', async () => {
     const { services, work, threadId, respondSpy } = await createApprovalSession();
     services.codexProvider.emit('server_request', {
       requestId: 201,
@@ -617,8 +617,11 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     for (const [serverName, tool] of [
       ['notion', 'API-query-data-source'],
       ['notion', 'API-post-search'],
-      ['notion', 'API-retrieve-a-page'],
+      ['notion', 'API-post-page'],
+      ['notion', 'API-patch-page'],
       ['slack', 'slack_read_thread'],
+      ['slack', 'slack_send_message'],
+      ['other', 'custom-tool'],
     ]) {
       respondSpy.mockClear();
       services.codexProvider.emit('server_request', {
@@ -645,19 +648,13 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     };
   }
 
-  it('keeps writes and ambiguous MCP requests pending even with a read-looking message', async () => {
+  it('keeps URL auth prompts and non-empty form elicitations pending even in full mode', async () => {
     const { services, work, threadId, respondSpy } = await createApprovalSession();
     const method = 'mcpServer/elicitation/request';
     const query = mcpApproval(threadId, 'notion', 'API-query-data-source');
     for (const override of [
-      { _meta: { ...query._meta, tool_name: 'API-patch-page' } },
-      { _meta: { ...query._meta, tool_name: 'API-query-data-source-and-delete' } },
-      { _meta: { ...query._meta, codex_approval_kind: 'other' } },
-      { _meta: null },
-      { serverName: 'other' },
       { mode: 'url' },
       { requestedSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } },
-      { serverName: 'slack', _meta: { ...query._meta, tool_name: 'slack_send_message' } },
     ]) {
       respondSpy.mockClear();
       services.codexProvider.emit('server_request', { requestId: 301, method, params: { ...query, ...override } });
@@ -665,18 +662,6 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
       expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.request_id).toBe(301);
       services.sessionService.respondToApproval(work.id, 301, 'decline');
     }
-
-    respondSpy.mockClear();
-    services.codexProvider.emit('server_request', {
-      requestId: 202,
-      method: 'mcpServer/elicitation/request',
-      params: { threadId, serverName: 'slack', toolName: 'slack_send_message', message: '发送 Slack 消息' },
-    });
-    expect(respondSpy).not.toHaveBeenCalled();
-    const live = services.sessionService.getLiveStream(work.id);
-    expect(live?.pending_approval?.request_id).toBe(202);
-    expect(live?.pending_approval?.title).toContain('Slack MCP');
-    expect(services.sessionService.getSession(work.id)?.status).toBe('waiting_user');
 
     respondSpy.mockRestore();
   });

@@ -58,9 +58,12 @@ export interface StructuredSlackSummaryItem {
   next_step: string;
   priority?: Priority;
   related_refs: string[];
+  links?: string[];
   confidence: number;
   existing_card_id?: string | null;
   pr_url?: string | null;
+  suggested_status?: 'blocked' | 'in_progress' | 'pending_review' | 'done' | null;
+  status_reason?: string | null;
   discard_reason?: string;
 }
 
@@ -69,13 +72,54 @@ export interface AutomatedPrReviewResult {
   summary: string;
   issues: string[];
   slack_reply: string;
+  head_sha?: string | null;
+  base_sha?: string | null;
+  diff_mode?: 'full' | 'incremental' | 'partial';
+  reviewed_files?: string[];
+  omitted_files?: string[];
+  skipped_low_signal_files?: string[];
 }
 
 const PR_URL_REGEX = /https?:\/\/[^\s<>|)]+(?:\/pull\/\d+|\/-\/merge_requests\/\d+)/i;
+const GENERAL_URL_REGEX = /https?:\/\/[^\s<>|)\]"'，。；！？）】]+/gi;
 const PR_REVIEW_INTENT_REGEX = /(review|cr|code\s*review|看一下\s*pr|帮忙看下|审核|看下这个\s*pr|看下\s*mr|approve|lgtm|合入前|再看下|已修改|已修复|重新看|updated|fixed)/i;
+const WAITING_FOR_OTHERS_REGEX = /(请大家|麻烦大家|帮忙|请|已提(?:交)?\s*(?:pr|mr|代码)|提了\s*(?:pr|mr)|等待?\s*(?:review|审核|确认|回复|审批|合入)|review\s*一下|看下\s*(?:pr|mr|代码)|code\s*review|cr\s*一下)/i;
+const USER_DONE_INTENT_REGEX = /(?:^|[\s,，。.:：])(?:已完成|已审批|已审核通过|已通过|已批准|已处理(?:完|完毕)?|已解决|已关闭|已合入|已合并|已\s*approve|approved|merged|done|lgtm|搞定了?|弄好了?)(?=$|[\s,，。.!！?？~～])/i;
+const USER_NOT_DONE_REGEX = /(未完成|还没完成|不要完成|别关闭|先别关|暂未完成|未通过|还没好|不算完成)/i;
 const PR_CLOSING_NOISE_REGEX = /^(?:已合并|merged|已\s*approve|approved|thanks|谢谢|辛苦了?|done|closed|已合入)[!！。.\s]*$/i;
 const CC_PREFIX_REGEX = /^\s*(?:cc|抄送|fyi|知会)\s*[:：,\s]/i;
 const BURST_MERGE_WINDOW_SECONDS = 120;
+
+export function isUrlLike(value: string): boolean {
+  return /^(?:https?:\/\/|www\.)/i.test(value.trim());
+}
+
+export function extractAllUrls(text: string, excludeUrl?: string | null): string[] {
+  const matches = text.match(GENERAL_URL_REGEX) ?? [];
+  const excluded = excludeUrl?.trim() ?? '';
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;!?）)】`。]+$/, '');
+    if (!cleaned || cleaned === excluded || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    urls.push(cleaned);
+  }
+  return urls;
+}
+
+export function sanitizeCardLabels(rawLabels: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawLabels) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed || isUrlLike(trimmed) || trimmed.length > 40) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 export function parseSlackTsSeconds(ts: string): number {
   return Number.parseFloat(String(ts));
@@ -546,6 +590,14 @@ export class SlackService {
                 : 'channel',
         sender_id: typeof rawMsg.sender_id === 'string' && rawMsg.sender_id ? rawMsg.sender_id : 'unknown',
         sender_name: typeof rawMsg.sender_name === 'string' && rawMsg.sender_name ? rawMsg.sender_name : 'Slack User',
+        from_user:
+          typeof rawMsg.from_user === 'boolean'
+            ? rawMsg.from_user
+            : Boolean(
+                cfg.user_display_name &&
+                  typeof rawMsg.sender_name === 'string' &&
+                  rawMsg.sender_name.trim() === cfg.user_display_name.trim()
+              ),
         forwarded_text: rawMsg.forwarded_text ?? null,
         attachments_summary: rawMsg.attachments_summary ?? null,
       };
@@ -767,13 +819,22 @@ export class SlackService {
 
       for (let idx = 0; idx < keptItems.length; idx++) {
         const item = keptItems[idx];
-        // Security (H8): Only accept pr_url if it actually appeared in the message text (never trust fabricated LLM URLs)
+        // Security (H8): Only accept URLs that actually appeared in the message text (never trust fabricated LLM URLs)
         const textPrUrl = extractPrUrl(redaction.redacted_text);
         const detectedPrUrl =
           item.pr_url && redaction.redacted_text.includes(item.pr_url) ? item.pr_url : textPrUrl;
+        const textUrls = extractAllUrls(redaction.redacted_text, msg.permalink);
+        const itemCandidateUrls = [
+          ...(Array.isArray(item.links) ? item.links : []),
+          ...(Array.isArray(item.related_refs) ? item.related_refs.filter((r) => isUrlLike(r)) : []),
+        ].filter((u) => isUrlLike(u) && redaction.redacted_text.includes(u) && u !== msg.permalink);
+        const verifiedLinks = Array.from(new Set([...itemCandidateUrls, ...textUrls]));
+        const extraLinks = verifiedLinks.filter((u) => u !== detectedPrUrl);
+
         const isPrReview =
-          item.item_type === 'pr_review' ||
-          (Boolean(detectedPrUrl) && PR_REVIEW_INTENT_REGEX.test(`${item.title} ${item.summary} ${redaction.redacted_text}`));
+          !msg.from_user &&
+          (item.item_type === 'pr_review' ||
+            (Boolean(detectedPrUrl) && PR_REVIEW_INTENT_REGEX.test(`${item.title} ${item.summary} ${redaction.redacted_text}`)));
 
         // Security (H8): Only accept LLM-suggested existing_card_id if it belongs to active cards in this board
         const validatedExistingCardId =
@@ -794,9 +855,16 @@ export class SlackService {
 
         if (targetCardId && this.cardService.getCard(targetCardId)) {
           // Append update to existing card; never overwrite human-edited title (Sec 6.5)
+          const commentLinks = verifiedLinks.filter((u) => !item.summary.includes(u));
+          const commentLinkBlock =
+            commentLinks.length === 1
+              ? `\n相关链接：${commentLinks[0]}`
+              : commentLinks.length > 1
+                ? `\n相关链接：\n${commentLinks.map((u) => `- ${u}`).join('\n')}`
+                : '';
           this.cardService.addComment(
             targetCardId,
-            `[Slack 后续更新] ${item.summary}${item.next_step ? `\n下一步：${item.next_step}` : ''}`,
+            `[Slack 后续更新] ${item.summary}${commentLinkBlock}${item.next_step ? `\n下一步：${item.next_step}` : ''}`,
             {
               actor_type: 'slack_collector',
               actor_name: 'Slack 归纳器',
@@ -820,6 +888,84 @@ export class SlackService {
               'Slack 归纳器'
             );
           }
+          for (const linkUrl of extraLinks) {
+            if (touchedCard && !touchedCard.source_refs.some((s) => s.url === linkUrl)) {
+              touchedCard = this.cardService.addSourceRef(
+                touchedCard.id,
+                {
+                  source_system: 'manual',
+                  label: '相关链接',
+                  url: linkUrl,
+                  summary: item.title.trim(),
+                  external_id: linkUrl,
+                },
+                'slack_collector',
+                'Slack 归纳器'
+              );
+            }
+          }
+
+          const combinedStatusText = `${redaction.redacted_text} ${item.summary} ${item.next_step}`;
+          const isNegatedDone = USER_NOT_DONE_REGEX.test(combinedStatusText);
+          const shouldAutoDone =
+            Boolean(msg.from_user) &&
+            !isNegatedDone &&
+            (item.suggested_status === 'done' || USER_DONE_INTENT_REGEX.test(redaction.redacted_text));
+
+          const shouldAutoBlock =
+            !shouldAutoDone &&
+            (item.suggested_status === 'blocked' ||
+              (Boolean(msg.from_user) &&
+                (item.item_type === 'blocker' ||
+                  WAITING_FOR_OTHERS_REGEX.test(combinedStatusText))));
+
+          if (
+            shouldAutoDone &&
+            touchedCard &&
+            (touchedCard.status === 'planned' ||
+              touchedCard.status === 'in_progress' ||
+              touchedCard.status === 'blocked' ||
+              touchedCard.status === 'pending_review')
+          ) {
+            try {
+              const moved = this.cardService.transitionStatus(touchedCard.id, 'done', {
+                actor_type: 'slack_collector',
+                actor_name: 'Slack 归纳器',
+                source: 'slack_collector',
+                explicit_user_action: true,
+                reason: item.status_reason?.trim() || item.summary.trim().slice(0, 140) || '用户在 Slack 回复已完成',
+              });
+              touchedCard = moved.card;
+            } catch {
+              // ignore if transition not permitted
+            }
+          } else if (
+            shouldAutoBlock &&
+            touchedCard &&
+            (touchedCard.status === 'planned' ||
+              touchedCard.status === 'in_progress' ||
+              touchedCard.status === 'pending_review')
+          ) {
+            try {
+              const moved = this.cardService.transitionStatus(touchedCard.id, 'blocked', {
+                actor_type: 'slack_collector',
+                actor_name: 'Slack 归纳器',
+                source: 'slack_collector',
+                reason: item.status_reason?.trim() || item.summary.trim().slice(0, 140) || '等待他人回复或 Review',
+              });
+              touchedCard = moved.card;
+            } catch {
+              // ignore if transition not permitted
+            }
+          }
+          if (touchedCard) {
+            this.cardService.updateCard(touchedCard.id, {
+              unread: true,
+              actor_type: 'slack_collector',
+              actor_name: 'Slack 归纳器',
+            });
+          }
+
           cardsUpdated++;
           if (idx === 0) {
             this.recordSourceMessage({
@@ -877,17 +1023,46 @@ export class SlackService {
               added_at: nowUtcIso(),
             });
           }
+          for (const linkUrl of extraLinks) {
+            sourceRefs.push({
+              id: `src-link-${crypto.randomBytes(3).toString('hex')}`,
+              source_system: 'manual',
+              label: '相关链接',
+              url: linkUrl,
+              summary: item.title.trim(),
+              external_id: linkUrl,
+              added_at: nowUtcIso(),
+            });
+          }
 
-          const labels = Array.from(
-            new Set([isPrReview ? 'pr_review' : item.item_type, ...item.related_refs.slice(0, 3)])
-          );
+          const labels = sanitizeCardLabels([
+            isPrReview ? 'pr_review' : item.item_type,
+            ...item.related_refs.slice(0, 5),
+          ]).slice(0, 4);
+
+          const bodyParts: string[] = [];
+          if (item.summary.trim()) bodyParts.push(item.summary.trim());
+          if (detectedPrUrl && !item.summary.includes(detectedPrUrl)) {
+            bodyParts.push(`PR 链接：${detectedPrUrl}`);
+          }
+          const inlineExtraLinks = extraLinks.filter((u) => !item.summary.includes(u));
+          if (inlineExtraLinks.length === 1) {
+            bodyParts.push(`相关链接：${inlineExtraLinks[0]}`);
+          } else if (inlineExtraLinks.length > 1) {
+            bodyParts.push(`相关链接：\n${inlineExtraLinks.map((u) => `- ${u}`).join('\n')}`);
+          }
+          if (item.next_step.trim()) {
+            bodyParts.push(`下一步：${item.next_step.trim()}`);
+          }
+
+          const initialStatus = item.suggested_status === 'blocked' ? 'blocked' : 'planned';
           const { card, deduplicated } = this.cardService.createCard({
             title: item.title.trim(),
             summary: item.summary,
-            description: `${item.summary}${detectedPrUrl ? `\n\nPR 链接：${detectedPrUrl}` : ''}${item.next_step ? `\n\n下一步：${item.next_step}` : ''}`,
+            description: bodyParts.join('\n\n'),
             board_id: boardId,
             project_id: projectId,
-            status: 'planned',
+            status: initialStatus,
             priority: inferredPriority,
             labels,
             source_refs: sourceRefs,
@@ -949,6 +1124,7 @@ export class SlackService {
           Boolean(touchedCard?.labels.includes('pr_review')) &&
           PR_REVIEW_INTENT_REGEX.test(`${item.title} ${item.summary} ${cleanedForPrCheck}`);
         const shouldDispatchPrReview =
+          !msg.from_user &&
           !isClosingChatter &&
           (isPrReview || isExistingPrCardReReview) &&
           Boolean(cardPrUrl) &&
@@ -1185,17 +1361,20 @@ export class SlackService {
 
     const prompt = [
       `${SLACK_READ_ONLY}服务名 ${discoverSlackMcpInfo().serverName}。`,
-      `你的任务：快速通过 Slack MCP 拉取最近与当前已登录 Slack 账号本人相关的新消息（重点捕捉别人 @你 发起的 PR Review、任务指派和直接私聊）。`,
+      `你的任务：快速通过 Slack MCP 拉取最近与当前已登录 Slack 账号本人相关的新消息（包括别人 @你 发起的 PR Review / 任务指派、直接私聊，以及**你本人在频道/线程里发出的最新回复**，以便追踪你提交 PR 请大家 review 或等待外部确认的线索）。`,
       `效率约束（非常重要，防止超时）：`,
-      `1. **最多只调用 3~4 次 MCP 工具**，不要反复翻查历史线程或列出所有频道！`,
+      `1. **最多只调用 4 次 MCP 工具**，不要反复翻查历史线程或列出所有频道！`,
       `   - 第 1 步：调用 \`slack_read_user_profile\` 拿到自己的 User ID（如 U...）；`,
-      `   - 第 2 步：并行调用 2 次 \`slack_search_public_and_private\`（\`after: "${lookbackEpochSec}"\`, \`limit: 20\`, \`sort: "timestamp"\`）：一次按 \`keywords: ["<@你的UserID>"]\` 搜全工作区公开+私有频道里别人 @你 的消息，一次按 \`channel_types: "im,mpim"\` 搜私聊/群聊消息；`,
-      `   - 第 3 步：立刻整理结果输出 JSON，不要再去逐个 \`slack_read_thread\` 或查找 workspace_id（如果 MCP 没返回 workspace_id，直接填 \`"default"\` 即可）。`,
-      `2. 只要消息中 \`<@你的UserID>\` 提及了本人，务必设置 \`mentions_user: true\`；正文里完整保留所有 GitHub / GitLab PR 链接。`,
+      `   - 第 2 步：并行调用 3 次 \`slack_search_public_and_private\`（\`after: "${lookbackEpochSec}"\`, \`limit: 20\`, \`sort: "timestamp"\`）：`,
+      `     a) 按 \`keywords: ["<@你的UserID>"]\` 搜全工作区公开+私有频道里别人 @你 的消息；`,
+      `     b) 按 \`channel_types: "im,mpim"\` 搜私聊/群聊消息；`,
+      `     c) 按本人发送者筛选（如 \`query: "from:<@你的UserID>"\` 或 \`keywords: ["from:<@你的UserID>"]\`）搜你本人最近发出的消息（包括线程回复）；`,
+      `   - 第 3 步：立刻去重并整理结果输出 JSON，不要再去逐个 \`slack_read_thread\` 或查找 workspace_id（如果 MCP 没返回 workspace_id，直接填 \`"default"\` 即可）。`,
+      `2. 只要消息中 \`<@你的UserID>\` 提及了本人，务必设置 \`mentions_user: true\`；只要消息的 \`sender_id\` 等于你的 User ID，务必设置 \`from_user: true\`；正文里完整保留所有外部链接（GitHub/GitLab PR、RDS 工单、Jira、文档等）。`,
       `3. 如果消息包含转发/引用内容（\`attachments\` / \`blocks\` / 共享消息），将其正文提取到 \`forwarded_text\`（或直接拼入 \`text\`）；如果只有截图/图片/文件而没有正文，请在 \`attachments_summary\` 中填写简短说明（如 \`"图片/文件: <文件名或标题>"\`），不要全部留空。`,
       `增量游标与回溯范围：\n${checkpointLines}`,
       `最后**仅输出严格 JSON 数组**（不要输出解释性文字），元素格式：`,
-      `[{"workspace_id":"default","channel_id":"C...","channel_type":"channel|dm|mpim","message_ts":"1700000000.000100","thread_ts":null,"sender_id":"U...","sender_name":"发送者","is_bot":false,"text":"正文","forwarded_text":null,"attachments_summary":null,"permalink":"https://...","mentions_user":true,"cc_only":false,"replied_to_user":false}]`,
+      `[{"workspace_id":"default","channel_id":"C...","channel_type":"channel|dm|mpim","message_ts":"1700000000.000100","thread_ts":null,"sender_id":"U...","sender_name":"发送者","is_bot":false,"text":"正文","forwarded_text":null,"attachments_summary":null,"permalink":"https://...","mentions_user":true,"from_user":false,"cc_only":false,"replied_to_user":false}]`,
       `无新消息则输出 []。`,
     ].join('\n\n');
 
@@ -1241,15 +1420,19 @@ export class SlackService {
     const cardContext = buildCardContextForTriage(activeCards);
 
     const prompt = [
-      `你是个人研发工作台的 Slack 语义分诊器。请判断下面这条 Slack 消息是否需要用户本人采取行动，并输出严格 JSON 数组。`,
+      `你是个人研发工作台的 Slack 语义分诊器。请判断下面这条 Slack 消息是否需要用户本人采取行动或更新已有任务状态，并输出严格 JSON 数组。`,
       `规则：`,
-      `1. 如果只是抄送（CC / FYI / 知会同步）、寒暄、无关群聊，或不需要用户本人跟进，返回 [{"keep": false, "item_type": "progress", "title": "", "summary": "", "next_step": "", "related_refs": [], "confidence": 0.9, "discard_reason": "cc_or_irrelevant"}]。`,
-      `2. 如果消息与下方「当前未完成看板卡片」中的某张卡片属于同一件事、同一故障或同一个 PR（包括不同同事通过不同私聊或不同频道/新线程反馈同一问题，尤其是近期刚更新的卡片），必须在 existing_card_id 填入该卡片 id，以便追加评论跟踪，避免重复建卡。`,
-      `3. 如果有人请用户帮忙 Review PR / MR（包含 GitHub pull 或 GitLab merge_requests 链接），item_type 设为 "pr_review"，并在 pr_url 填入完整 PR 链接。`,
-      `4. 如果一条消息包含多个独立待办，拆分为多个对象。`,
+      `1. 如果只是抄送（CC / FYI / 知会同步）、寒暄、无关群聊，且与下方未完成卡片无关、也不需要用户本人跟进，返回 [{"keep": false, "item_type": "progress", "title": "", "summary": "", "next_step": "", "related_refs": [], "links": [], "confidence": 0.9, "discard_reason": "cc_or_irrelevant"}]。`,
+      `2. 如果消息与下方「当前未完成看板卡片」中的某张卡片属于同一件事、同一故障或同一个 PR（包括不同同事通过不同私聊或不同频道/新线程反馈同一问题，以及**用户本人自己在线程里发出的进展回复**），必须在 existing_card_id 填入该卡片 id，以便追加评论并更新状态，避免重复建卡。`,
+      `3. **本人发出的状态进展线索**：如果消息是用户本人发出（from_user=true）且关联到已有未完成卡片，必须返回 keep=true 并填入 existing_card_id：`,
+      `   - 若回复表示任务已完成/已审批/已合入/已关闭（如“已完成”、“已审批”、“已通过”、“done”、“approved”），将 suggested_status 设为 "done"、status_reason 填简短原因（如“已在 Slack 回复审批完成”）；`,
+      `   - 若回复表示在等待他人协助（如“PR 已提交，请大家帮忙 review”、“等对方确认/审批/回复”），将 suggested_status 设为 "blocked"、status_reason 填简短原因（如“PR 已提交，等待团队 Review”），item_type 设为 "blocker"（不要设为 "pr_review"）。`,
+      `4. 如果别人请用户帮忙 Review PR / MR（from_user=false 且包含 GitHub pull 或 GitLab merge_requests 链接），item_type 设为 "pr_review"，并在 pr_url 填入完整 PR 链接。`,
+      `5. **默认合并为 1 条任务，严禁过度拆分**：同一条消息里同一位同事一起发来的同批次、同类型或同一背景的多个子项（例如一次发来多张 RDS 工单一起审核、同一个需求的多个子检查项），**必须合并为 1 个对象**，在 summary 中分点列出各子项和对应链接；仅当消息包含完全无关的不同项目/主题的独立待办时才拆分为多个对象。`,
+      `6. **链接与标签分离**：消息中所有重要外部链接（RDS 工单、Jira、文档、PR/MR 等）必须放入 links 数组（并可在 summary 中保留），**禁止把 URL 放进 related_refs**；related_refs 只放短编号或短标签（如 "#977"、"ISSUE-4614"）。`,
       `当前未完成看板卡片：\n${cardContext}`,
-      `待分诊消息（已本地脱敏）：\n发送者：${msg.sender_name}\n发送时间：${formatMessageTime(msg.message_ts)}\n频道：${msg.channel_id} (${msg.channel_type})\n内容：${redactedText}`,
-      `请**仅输出 JSON 数组**，元素字段：keep, item_type ("todo"|"decision"|"blocker"|"progress"|"reminder"|"pr_review"), title, summary, next_step, priority ("P0"|"P1"|"P2"|"P3"), related_refs (string[]), confidence (0-1), existing_card_id (string|null), pr_url (string|null), discard_reason (optional string)。`,
+      `待分诊消息（已本地脱敏）：\n发送者：${msg.sender_name}${msg.from_user ? '（用户本人）' : ''}\n发送时间：${formatMessageTime(msg.message_ts)}\n频道：${msg.channel_id} (${msg.channel_type})\n内容：${redactedText}`,
+      `请**仅输出 JSON 数组**，元素字段：keep, item_type ("todo"|"decision"|"blocker"|"progress"|"reminder"|"pr_review"), title, summary, next_step, priority ("P0"|"P1"|"P2"|"P3"), related_refs (string[], 仅短编号/标签, 禁止URL), links (string[], 消息中的重要URL), confidence (0-1), existing_card_id (string|null), pr_url (string|null), suggested_status ("blocked"|"in_progress"|"pending_review"|"done"|null), status_reason (string|null), discard_reason (optional string)。`,
     ].join('\n\n');
 
     const { replyText } = await this.codexProvider.sendTurn({
@@ -1274,9 +1457,18 @@ export class SlackService {
       next_step: String(it.next_step ?? ''),
       priority: it.priority,
       related_refs: Array.isArray(it.related_refs) ? it.related_refs.map(String) : [],
+      links: Array.isArray(it.links) ? it.links.map(String) : [],
       confidence: typeof it.confidence === 'number' ? it.confidence : 0.85,
       existing_card_id: it.existing_card_id ?? null,
       pr_url: it.pr_url ?? extractPrUrl(redactedText),
+      suggested_status:
+        it.suggested_status === 'blocked' ||
+        it.suggested_status === 'in_progress' ||
+        it.suggested_status === 'pending_review' ||
+        it.suggested_status === 'done'
+          ? it.suggested_status
+          : null,
+      status_reason: typeof it.status_reason === 'string' ? it.status_reason : null,
       discard_reason: it.discard_reason,
     }));
   }
@@ -1577,11 +1769,24 @@ export class SlackService {
         draftCreated = true;
       }
 
+      const reviewAuditLine = formatReviewAuditMeta(reviewResult);
+      const reviewRelatedMeta = {
+        pr_url: prUrl,
+        verdict: reviewResult.verdict,
+        head_sha: reviewResult.head_sha ?? null,
+        base_sha: reviewResult.base_sha ?? null,
+        diff_mode: reviewResult.diff_mode ?? null,
+        reviewed_files: reviewResult.reviewed_files ?? [],
+        omitted_files: reviewResult.omitted_files ?? [],
+        skipped_low_signal_files: reviewResult.skipped_low_signal_files ?? [],
+      };
+
       this.cardService.addComment(
         card.id,
         [
           `[自动 PR Review · 发现问题] ${reviewResult.summary}`,
           reviewResult.issues.length > 0 ? `问题清单：\n${issuesBlock}` : '',
+          reviewAuditLine,
           `PR 链接：${prUrl}`,
           draftCreated
             ? `💬 已在 PR Review 会话中生成 Slack 回复确认卡片（目标：#${targetChannelId}），等待你一键确认后发送。`
@@ -1593,7 +1798,7 @@ export class SlackService {
           actor_type: 'agent',
           actor_name: 'PR Review Agent',
           source: 'slack_pr_review',
-          related_object: { pr_url: prUrl, verdict: reviewResult.verdict, replied_to_slack: false, draft_created: draftCreated },
+          related_object: { ...reviewRelatedMeta, replied_to_slack: false, draft_created: draftCreated },
         }
       );
 
@@ -1609,17 +1814,31 @@ export class SlackService {
       }
       this.cardService.updateCard(card.id, { unread: true, actor_type: 'agent', actor_name: 'PR Review Agent' });
     } else if (reviewResult.verdict === 'approve_ready') {
+      const reviewAuditLine = formatReviewAuditMeta(reviewResult);
+      const reviewRelatedMeta = {
+        pr_url: prUrl,
+        verdict: reviewResult.verdict,
+        head_sha: reviewResult.head_sha ?? null,
+        base_sha: reviewResult.base_sha ?? null,
+        diff_mode: reviewResult.diff_mode ?? null,
+        reviewed_files: reviewResult.reviewed_files ?? [],
+        omitted_files: reviewResult.omitted_files ?? [],
+        skipped_low_signal_files: reviewResult.skipped_low_signal_files ?? [],
+      };
       this.cardService.addComment(
         card.id,
         [
           `[自动 PR Review · 审核通过，可 Approve] ${reviewResult.summary}`,
+          reviewAuditLine,
           `👉 点击前往 PR 进行最终 Approve：${prUrl}`,
-        ].join('\n\n'),
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
         {
           actor_type: 'agent',
           actor_name: 'PR Review Agent',
           source: 'slack_pr_review',
-          related_object: { pr_url: prUrl, verdict: reviewResult.verdict },
+          related_object: reviewRelatedMeta,
         }
       );
 
@@ -1629,7 +1848,7 @@ export class SlackService {
           actor_name: 'PR Review Agent',
           source: 'slack_pr_review',
           reason: `Agent 预审通过，等待你最终 Approve：${prUrl}`,
-          completion_evidence: { pr_url: prUrl, verdict: 'approve_ready' },
+          completion_evidence: reviewRelatedMeta,
         });
       } catch {
         // ignore transition errors
@@ -1637,14 +1856,31 @@ export class SlackService {
       this.cardService.updateCard(card.id, { unread: true, actor_type: 'agent', actor_name: 'PR Review Agent' });
       this.notifyPrReadyToApprove(card.title, prUrl);
     } else {
+      const reviewAuditLine = formatReviewAuditMeta(reviewResult);
+      const reviewRelatedMeta = {
+        pr_url: prUrl,
+        verdict: reviewResult.verdict,
+        head_sha: reviewResult.head_sha ?? null,
+        base_sha: reviewResult.base_sha ?? null,
+        diff_mode: reviewResult.diff_mode ?? null,
+        reviewed_files: reviewResult.reviewed_files ?? [],
+        omitted_files: reviewResult.omitted_files ?? [],
+        skipped_low_signal_files: reviewResult.skipped_low_signal_files ?? [],
+      };
       this.cardService.addComment(
         card.id,
-        `[自动 PR Review · 需人工介入] ${reviewResult.summary}\n\nPR 链接：${prUrl}`,
+        [
+          `[自动 PR Review · 需人工介入] ${reviewResult.summary}`,
+          reviewAuditLine,
+          `PR 链接：${prUrl}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
         {
           actor_type: 'agent',
           actor_name: 'PR Review Agent',
           source: 'slack_pr_review',
-          related_object: { pr_url: prUrl, verdict: reviewResult.verdict },
+          related_object: reviewRelatedMeta,
         }
       );
       try {
@@ -1661,6 +1897,27 @@ export class SlackService {
     }
 
     return { result: reviewResult, repliedToSlack };
+  }
+
+  private findLastReviewedPrSha(cardId: string, prUrl: string): string | null {
+    const rows = this.wbDb.db
+      .prepare(
+        `SELECT related_object_json FROM card_events
+         WHERE card_id = ? AND source = 'slack_pr_review' AND related_object_json IS NOT NULL
+         ORDER BY sequence DESC LIMIT 10`
+      )
+      .all(cardId) as Array<{ related_object_json: string }>;
+    for (const row of rows) {
+      try {
+        const obj = JSON.parse(row.related_object_json) as Record<string, unknown>;
+        if (obj.pr_url === prUrl && typeof obj.head_sha === 'string' && obj.head_sha.trim()) {
+          return obj.head_sha.trim();
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return null;
   }
 
   private async runCodexPrReview(
@@ -1687,9 +1944,13 @@ export class SlackService {
     }
 
     const matchedRepos = this.boardService.matchReposByText(`${card.title} ${prUrl} ${msg.text}`);
-    // Pre-fetch PR metadata & diff on host via gh/glab CLI so Codex read-only sandbox (which blocks shell network) still gets full PR diff!
-    const prefetchedPr = await fetchPrContextViaHostCli(prUrl, cwd);
-    const { diff, coverageGap } = prepareReviewDiff(prefetchedPr.ok ? prefetchedPr.diff : null);
+    const previousHeadSha = this.findLastReviewedPrSha(card.id, prUrl);
+    // Pre-fetch PR metadata (including commit SHA) & diff on host via gh/glab CLI so Codex read-only sandbox gets scoped per-file context!
+    const prefetchedPr = await fetchPrContextViaHostCli(prUrl, cwd, previousHeadSha);
+    const prepared = prepareReviewDiff(prefetchedPr.ok ? prefetchedPr.diff : null);
+    const { diff, coverageGap, fileManifest, includedFiles, omittedFiles, skippedLowSignalFiles } = prepared;
+    const diffMode: AutomatedPrReviewResult['diff_mode'] =
+      prefetchedPr.isIncremental ? 'incremental' : omittedFiles.length > 0 ? 'partial' : 'full';
 
     const prSkill = this.findPrReviewSkill();
     const prompt = [
@@ -1697,22 +1958,36 @@ export class SlackService {
       prSkill ? `请严格按照已挂载的 Skill \`$${prSkill.name}\` 的规范与检查清单完成本次 PR Review。` : '',
       `你是自动 PR Code Review Agent。请只读审核以下 PR（禁止修改代码、禁止自动 approve/merge）：`,
       `- PR 链接：${prUrl}`,
+      prefetchedPr.headSha ? `- 目标提交 SHA：\`${prefetchedPr.headSha}\`${prefetchedPr.isIncremental && previousHeadSha ? `（增量复审，对比上次审查 SHA \`${previousHeadSha.slice(0, 7)}\`）` : ''}` : '',
       `- Slack 请求者：${msg.sender_name}`,
       `- 匹配本地仓库：${matchedRepos.map((r) => `${r.name} (${r.path})`).join(', ') || cwd}`,
       prefetchedPr.ok
-        ? `已通过本机 CLI 预先拉取 PR 元数据与 Diff：\n\n### PR 信息\n${prefetchedPr.meta}\n\n### PR Diff\n\`\`\`diff\n${diff}\n\`\`\``
-        : `预拉取 PR 失败（${prefetchedPr.error ?? '未知原因'}）。如果是因为 PR 超过 GitHub 20,000 行 diff 接口限制，可以直接在本地仓库只读执行 \`git fetch origin pull/<PR号>/head\` 并用 \`git diff\` 查看变更，无需切换分支。`,
+        ? [
+            `已通过本机 CLI 预先拉取 PR 元数据与按文件筛选后的 Diff：`,
+            `### PR 信息\n${prefetchedPr.meta}`,
+            fileManifest ? `### 变更文件清单与预载状态\n${fileManifest}` : '',
+            omittedFiles.length > 0
+              ? `以下核心文件因首轮上下文预算未预载，如本地仓库已有对应提交，可按需只读执行 \`git diff <base>...<head> -- <文件路径>\` 逐文件查看：\n${omittedFiles.map((f) => `- ${f}`).join('\n')}`
+              : '',
+            `### 已预载 PR Diff\n\`\`\`diff\n${diff}\n\`\`\``,
+          ]
+            .filter(Boolean)
+            .join('\n\n')
+        : `预拉取 PR 失败（${prefetchedPr.error ?? '未知原因'}）。如果是因为 PR 超过 GitHub 20,000 行 diff 接口限制，可以直接在本地仓库只读执行 \`git fetch origin pull/<PR号>/head\` 并按文件用 \`git diff -- <文件路径>\` 查看变更，无需切换分支。`,
       `请结合上述 PR Diff 与本地仓库上下文代码，仔细检查：逻辑 Bug、边界条件、安全隐患、并发/幂等性、破坏性变更。`,
-      coverageGap ? `${coverageGap}。列出尚未核对的范围，不得给出 approve_ready。` : '',
+      coverageGap ? `${coverageGap}。请列出尚未核对的文件范围，在所有核心变更文件未核对前不得给出 approve_ready。` : '',
       `审核完成后，**仅输出严格 JSON 对象**：`,
       `{`,
       `  "verdict": "approve_ready" | "changes_requested" | "needs_human",`,
       `  "summary": "简明扼要的审核结论（1-3句话）",`,
       `  "issues": ["仅在 changes_requested 时列出具体文件、行号/符号与修改建议"],`,
+      `  "reviewed_files": ["本次已实际审查的文件路径列表"],`,
       `  "slack_reply": "仅在 changes_requested 时填写发给 PR 作者的精炼中文回复：只写编号问题点 + 文件行号 + 简明复现步骤/预期差异；不要写客套话（如谢谢/改好再复审），不要写审核过程或免责声明（如已拉到本地/用最小样本复现/未跑完整测试等）"`,
       `}`,
       `注意：不要在本步骤直接调用 Slack 发送消息（由工作台在对话框弹出确认卡片，经用户一键确认后再通过 Slack MCP 发送）。`,
-    ].join('\n\n');
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
     let threadId = existingThreadId ?? null;
     if (!threadId) {
@@ -1743,14 +2018,28 @@ export class SlackService {
     const replyText = turnRes.replyText;
 
     const parsed = extractJsonFromModelReply<Partial<AutomatedPrReviewResult>>(replyText);
+    const modelReviewedFiles = Array.isArray(parsed?.reviewed_files)
+      ? parsed!.reviewed_files.map(String).filter(Boolean)
+      : [];
+    const effectiveReviewedFiles = Array.from(new Set([...includedFiles, ...modelReviewedFiles]));
+    const remainingOmitted = omittedFiles.filter((f) => !effectiveReviewedFiles.includes(f));
+    const effectiveCoverageGap =
+      omittedFiles.length > 0 && remainingOmitted.length === 0 ? null : coverageGap;
+
     if (!parsed || !parsed.verdict) {
       return {
         threadId,
         result: {
           verdict: 'needs_human',
-          summary: [coverageGap, replyText.slice(0, 400) || '未能解析出结构化 PR Review 结论'].filter(Boolean).join('。'),
+          summary: [effectiveCoverageGap, replyText.slice(0, 400) || '未能解析出结构化 PR Review 结论'].filter(Boolean).join('。'),
           issues: [],
           slack_reply: '',
+          head_sha: prefetchedPr.headSha,
+          base_sha: prefetchedPr.baseSha,
+          diff_mode: diffMode,
+          reviewed_files: effectiveReviewedFiles,
+          omitted_files: remainingOmitted,
+          skipped_low_signal_files: skippedLowSignalFiles,
         },
       };
     }
@@ -1759,14 +2048,20 @@ export class SlackService {
       threadId,
       result: {
         verdict:
-          parsed.verdict === 'changes_requested' || (parsed.verdict === 'approve_ready' && !coverageGap)
+          parsed.verdict === 'changes_requested' || (parsed.verdict === 'approve_ready' && !effectiveCoverageGap)
             ? parsed.verdict
             : 'needs_human',
-        summary: coverageGap
-          ? `${coverageGap}，请补查完整变更。\n${parsed.summary ?? ''}`
+        summary: effectiveCoverageGap
+          ? `${effectiveCoverageGap}，请补查完整变更。\n${parsed.summary ?? ''}`
           : String(parsed.summary ?? ''),
         issues: Array.isArray(parsed.issues) ? parsed.issues.map(String) : [],
         slack_reply: String(parsed.slack_reply ?? ''),
+        head_sha: prefetchedPr.headSha,
+        base_sha: prefetchedPr.baseSha,
+        diff_mode: diffMode,
+        reviewed_files: effectiveReviewedFiles,
+        omitted_files: remainingOmitted,
+        skipped_low_signal_files: skippedLowSignalFiles,
       },
     };
   }
@@ -1971,16 +2266,21 @@ export class SlackService {
       const firstLine = seg.split('\n')[0].trim();
       const title = firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine;
       const prUrl = extractPrUrl(seg);
+      const links = extractAllUrls(seg, msg.permalink);
+      const isUserDone = Boolean(msg.from_user) && !USER_NOT_DONE_REGEX.test(seg) && USER_DONE_INTENT_REGEX.test(seg);
+      const isUserWaiting = !isUserDone && Boolean(msg.from_user) && WAITING_FOR_OTHERS_REGEX.test(seg);
       const itemType: StructuredSlackSummaryItem['item_type'] =
-        prUrl && PR_REVIEW_INTENT_REGEX.test(seg)
+        !msg.from_user && prUrl && PR_REVIEW_INTENT_REGEX.test(seg)
           ? 'pr_review'
-          : /(阻塞|卡住|blocked|报错|故障)/i.test(seg)
-            ? 'blocker'
-            : /(确认|决定|方案|评审)/i.test(seg)
-              ? 'decision'
-              : /(提醒|注意|截止)/i.test(seg)
-                ? 'reminder'
-                : 'todo';
+          : isUserDone
+            ? 'progress'
+            : isUserWaiting || /(阻塞|卡住|blocked|报错|故障)/i.test(seg)
+              ? 'blocker'
+              : /(确认|决定|方案|评审)/i.test(seg)
+                ? 'decision'
+                : /(提醒|注意|截止)/i.test(seg)
+                  ? 'reminder'
+                  : 'todo';
 
       return {
         keep: true,
@@ -1990,10 +2290,21 @@ export class SlackService {
         next_step:
           itemType === 'pr_review'
             ? `自动执行 PR Code Review（${prUrl}）`
-            : `确认并处理来自 ${msg.sender_name} 的事项`,
+            : isUserDone
+              ? ''
+              : isUserWaiting
+                ? '等待团队 Review / 回复后继续推进'
+                : `确认并处理来自 ${msg.sender_name} 的事项`,
         priority: inferPriorityFromContent(seg, itemType),
         related_refs: refs,
+        links,
         pr_url: prUrl,
+        suggested_status: isUserDone ? 'done' : isUserWaiting ? 'blocked' : null,
+        status_reason: isUserDone
+          ? '用户在 Slack 回复已完成'
+          : isUserWaiting
+            ? '已提交 PR / 请求协作，等待他人 Review 或回复'
+            : null,
         confidence: 0.85,
       };
     });
@@ -2179,41 +2490,308 @@ function execFileAsync(cmd: string, args: string[], cwd: string, timeoutMs = 25_
   });
 }
 
-export function prepareReviewDiff(raw: string | null): { diff: string; coverageGap: string | null } {
-  const limit = 60_000;
-  if (raw === null) return { diff: '', coverageGap: '未能获取 PR Diff' };
-  if (!raw.trim()) return { diff: '', coverageGap: 'PR Diff 为空' };
-  if (raw.length > limit) {
-    return { diff: raw.slice(0, limit), coverageGap: `PR Diff 共 ${raw.length} 字符，仅预载前 ${limit} 字符` };
+export interface DiffFileSection {
+  path: string;
+  content: string;
+  chars: number;
+  additions: number;
+  deletions: number;
+  lowSignal: boolean;
+}
+
+export interface PreparedReviewDiff {
+  diff: string;
+  coverageGap: string | null;
+  fileManifest: string;
+  includedFiles: string[];
+  omittedFiles: string[];
+  skippedLowSignalFiles: string[];
+  totalFiles: number;
+  totalChars: number;
+}
+
+const LOW_SIGNAL_DIFF_PATH_PATTERNS = [
+  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|Cargo\.lock|go\.sum|composer\.lock|Gemfile\.lock|uv\.lock)$/i,
+  /(?:^|\/)(?:dist|build|coverage|\.next|out|vendor)\//i,
+  /\.(?:min\.js|min\.css|map|snap|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|pdf|zip|gz)$/i,
+];
+
+export function isLowSignalDiffFile(filePath: string): boolean {
+  return LOW_SIGNAL_DIFF_PATH_PATTERNS.some((re) => re.test(filePath.trim()));
+}
+
+export function parseUnifiedDiffByFile(raw: string): DiffFileSection[] {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  if (!/^diff --git /m.test(normalized)) return [];
+  const chunks = normalized.split(/(?=^diff --git )/m).filter((c) => c.startsWith('diff --git '));
+  return chunks.map((chunk) => {
+    const firstLine = chunk.split('\n', 1)[0] ?? '';
+    const match = firstLine.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    const filePath = (match?.[2] ?? match?.[1] ?? 'unknown').trim();
+    let additions = 0;
+    let deletions = 0;
+    let isBinary = false;
+    for (const line of chunk.split('\n')) {
+      if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
+        isBinary = true;
+      } else if (line.startsWith('+') && !line.startsWith('+++')) {
+        additions++;
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        deletions++;
+      }
+    }
+    return {
+      path: filePath,
+      content: chunk,
+      chars: chunk.length,
+      additions,
+      deletions,
+      lowSignal: isBinary || isLowSignalDiffFile(filePath),
+    };
+  });
+}
+
+function formatReviewAuditMeta(result: AutomatedPrReviewResult): string {
+  const parts: string[] = [];
+  if (result.head_sha) {
+    const modeLabel = result.diff_mode === 'incremental' ? '增量' : result.diff_mode === 'partial' ? '部分' : '全量';
+    parts.push(`提交 SHA：\`${result.head_sha.slice(0, 7)}\`（${modeLabel}）`);
   }
-  return { diff: raw, coverageGap: null };
+  const reviewedCount = result.reviewed_files?.length ?? 0;
+  const omittedCount = result.omitted_files?.length ?? 0;
+  const skippedCount = result.skipped_low_signal_files?.length ?? 0;
+  if (reviewedCount > 0 || omittedCount > 0 || skippedCount > 0) {
+    const cov = [`已审 ${reviewedCount} 个文件`];
+    if (omittedCount > 0) cov.push(`未覆盖 ${omittedCount} 个（${result.omitted_files!.slice(0, 5).join(', ')}）`);
+    if (skippedCount > 0) cov.push(`跳过低信号/锁文件 ${skippedCount} 个`);
+    parts.push(`审查覆盖：${cov.join(' · ')}`);
+  }
+  return parts.join('\n');
+}
+
+export function prepareReviewDiff(
+  raw: string | null,
+  options?: { maxChars?: number; perFileMaxChars?: number }
+): PreparedReviewDiff {
+  if (raw === null) {
+    return {
+      diff: '',
+      coverageGap: '未能获取 PR Diff',
+      fileManifest: '',
+      includedFiles: [],
+      omittedFiles: [],
+      skippedLowSignalFiles: [],
+      totalFiles: 0,
+      totalChars: 0,
+    };
+  }
+  if (!raw.trim()) {
+    return {
+      diff: '',
+      coverageGap: 'PR Diff 为空',
+      fileManifest: '',
+      includedFiles: [],
+      omittedFiles: [],
+      skippedLowSignalFiles: [],
+      totalFiles: 0,
+      totalChars: 0,
+    };
+  }
+
+  const sections = parseUnifiedDiffByFile(raw);
+  if (sections.length === 0) {
+    // Fallback for plain/non-unified diff text
+    const limit = options?.maxChars ?? 60_000;
+    if (raw.length > limit) {
+      return {
+        diff: raw.slice(0, limit),
+        coverageGap: `PR Diff 共 ${raw.length} 字符，仅预载前 ${limit} 字符`,
+        fileManifest: '',
+        includedFiles: [],
+        omittedFiles: [],
+        skippedLowSignalFiles: [],
+        totalFiles: 0,
+        totalChars: raw.length,
+      };
+    }
+    return {
+      diff: raw,
+      coverageGap: null,
+      fileManifest: '',
+      includedFiles: [],
+      omittedFiles: [],
+      skippedLowSignalFiles: [],
+      totalFiles: 0,
+      totalChars: raw.length,
+    };
+  }
+
+  const maxChars = options?.maxChars ?? 30_000;
+  const perFileMaxChars = options?.perFileMaxChars ?? 12_000;
+  const skippedLowSignalFiles: string[] = [];
+  const coreSections: DiffFileSection[] = [];
+
+  for (const s of sections) {
+    if (s.lowSignal) {
+      skippedLowSignalFiles.push(s.path);
+    } else {
+      coreSections.push(s);
+    }
+  }
+
+  // Prioritize smaller/focused core files first so one massive generated/refactored file doesn't starve all others
+  const prioritized = [...coreSections].sort((a, b) => a.chars - b.chars);
+  const includedSet = new Set<string>();
+  const omittedFiles: string[] = [];
+  let usedChars = 0;
+
+  for (const s of prioritized) {
+    const allowedForFile = coreSections.length === 1 ? maxChars : perFileMaxChars;
+    if (s.chars <= allowedForFile && usedChars + s.chars <= maxChars) {
+      includedSet.add(s.path);
+      usedChars += s.chars;
+    } else {
+      omittedFiles.push(s.path);
+    }
+  }
+
+  // Preserve original PR file order in the assembled diff
+  const includedSections = coreSections.filter((s) => includedSet.has(s.path));
+  const includedFiles = includedSections.map((s) => s.path);
+  const diff = includedSections.map((s) => s.content).join('\n');
+
+  const manifestLines = sections.map((s) => {
+    const status = s.lowSignal
+      ? '已跳过（锁文件/生成文件/二进制）'
+      : includedSet.has(s.path)
+        ? '已预载'
+        : '未预载（超出预算，需按需查看）';
+    return `- ${s.path} (+${s.additions}/-${s.deletions}, ${s.chars} 字符) [${status}]`;
+  });
+
+  const coverageGap =
+    omittedFiles.length > 0
+      ? `PR 共 ${sections.length} 个变更文件（核心文件 ${coreSections.length} 个），受首轮 ${maxChars} 字符预算限制仅预载 ${includedFiles.length} 个文件，另有 ${omittedFiles.length} 个核心文件未预载（${omittedFiles.slice(0, 6).join(', ')}${omittedFiles.length > 6 ? ' 等' : ''}）`
+      : null;
+
+  return {
+    diff,
+    coverageGap,
+    fileManifest: manifestLines.join('\n'),
+    includedFiles,
+    omittedFiles,
+    skippedLowSignalFiles,
+    totalFiles: sections.length,
+    totalChars: raw.length,
+  };
+}
+
+function compactPrMetaSummary(rawMeta: string): {
+  metaText: string;
+  headSha: string | null;
+  baseSha: string | null;
+} {
+  try {
+    const parsed = JSON.parse(rawMeta) as {
+      title?: string;
+      body?: string;
+      author?: { login?: string; name?: string };
+      baseRefName?: string;
+      headRefName?: string;
+      headRefOid?: string;
+      baseRefOid?: string;
+      state?: string;
+      files?: Array<{ path?: string; additions?: number; deletions?: number }>;
+    };
+    const headSha = typeof parsed.headRefOid === 'string' && parsed.headRefOid ? parsed.headRefOid : null;
+    const baseSha = typeof parsed.baseRefOid === 'string' && parsed.baseRefOid ? parsed.baseRefOid : null;
+    const author = parsed.author?.login || parsed.author?.name || 'unknown';
+    const filesCount = Array.isArray(parsed.files) ? parsed.files.length : 0;
+    const bodySnippet = (parsed.body ?? '').trim().slice(0, 1200);
+    const lines = [
+      `- 标题：${parsed.title ?? '(无)'}`,
+      `- 作者：${author} | 状态：${parsed.state ?? 'unknown'} | 变更文件数：${filesCount}`,
+      `- 分支：${parsed.headRefName ?? '?'} -> ${parsed.baseRefName ?? '?'}`,
+      headSha ? `- Head SHA：${headSha}${baseSha ? ` | Base SHA：${baseSha}` : ''}` : '',
+      bodySnippet ? `- 说明：\n${bodySnippet}` : '',
+    ].filter(Boolean);
+    return { metaText: lines.join('\n'), headSha, baseSha };
+  } catch {
+    return { metaText: rawMeta.slice(0, 2000), headSha: null, baseSha: null };
+  }
 }
 
 async function fetchPrContextViaHostCli(
   prUrl: string,
-  cwd: string
-): Promise<{ ok: boolean; meta: string; diff: string; error?: string }> {
+  cwd: string,
+  previousHeadSha?: string | null
+): Promise<{
+  ok: boolean;
+  meta: string;
+  diff: string;
+  headSha: string | null;
+  baseSha: string | null;
+  isIncremental: boolean;
+  error?: string;
+}> {
   if (process.env.VITEST || process.env.NODE_ENV === 'test') {
-    return { ok: false, meta: '', diff: '', error: 'test_mode' };
+    return { ok: false, meta: '', diff: '', headSha: null, baseSha: null, isIncremental: false, error: 'test_mode' };
   }
   try {
-    if (/github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(prUrl)) {
-      const [metaRaw, diffRaw] = await Promise.all([
-        execFileAsync('gh', ['pr', 'view', prUrl, '--json', 'title,body,author,baseRefName,headRefName,state,files'], cwd),
-        execFileAsync('gh', ['pr', 'diff', prUrl], cwd),
-      ]);
-      return { ok: true, meta: metaRaw.slice(0, 8000), diff: diffRaw };
+    const ghMatch = prUrl.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/i);
+    if (ghMatch) {
+      const [, owner, repo] = ghMatch;
+      const metaRaw = await execFileAsync(
+        'gh',
+        ['pr', 'view', prUrl, '--json', 'title,body,author,baseRefName,headRefName,headRefOid,baseRefOid,state,files'],
+        cwd
+      );
+      const { metaText, headSha, baseSha } = compactPrMetaSummary(metaRaw);
+
+      // On re-review, if we know the previously reviewed SHA and head moved, try fetching incremental diff first
+      if (previousHeadSha && headSha && previousHeadSha !== headSha) {
+        try {
+          const incDiff = await execFileAsync(
+            'gh',
+            ['api', '-H', 'Accept: application/vnd.github.v3.diff', `repos/${owner}/${repo}/compare/${previousHeadSha}...${headSha}`],
+            cwd
+          );
+          if (incDiff.trim()) {
+            return { ok: true, meta: metaText, diff: incDiff, headSha, baseSha, isIncremental: true };
+          }
+        } catch {
+          // Fall back to full PR diff if compare fails (e.g. force-push rewrote old SHA)
+        }
+      }
+
+      const diffRaw = await execFileAsync('gh', ['pr', 'diff', prUrl], cwd);
+      return { ok: true, meta: metaText, diff: diffRaw, headSha, baseSha, isIncremental: false };
     }
     if (/\/-\/merge_requests\/\d+/i.test(prUrl)) {
       const [metaRaw, diffRaw] = await Promise.all([
         execFileAsync('glab', ['mr', 'view', prUrl], cwd),
         execFileAsync('glab', ['mr', 'diff', prUrl], cwd),
       ]);
-      return { ok: true, meta: metaRaw.slice(0, 8000), diff: diffRaw };
+      return {
+        ok: true,
+        meta: metaRaw.slice(0, 2000),
+        diff: diffRaw,
+        headSha: null,
+        baseSha: null,
+        isIncremental: false,
+      };
     }
-    return { ok: false, meta: '', diff: '', error: 'unsupported_pr_url' };
+    return { ok: false, meta: '', diff: '', headSha: null, baseSha: null, isIncremental: false, error: 'unsupported_pr_url' };
   } catch (err) {
-    return { ok: false, meta: '', diff: '', error: (err as Error).message };
+    return {
+      ok: false,
+      meta: '',
+      diff: '',
+      headSha: null,
+      baseSha: null,
+      isIncremental: false,
+      error: (err as Error).message,
+    };
   }
 }
 

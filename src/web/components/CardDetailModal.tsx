@@ -28,6 +28,7 @@ import { formatDisplayTime } from '@shared/time';
 import { api } from '../api/client';
 import { sessionNumber } from '../session-label';
 import { MarkdownView } from './MarkdownView';
+import { ReasonDialog } from './ReasonDialog';
 
 interface CardDetailModalProps {
   cardId: string | null;
@@ -49,8 +50,11 @@ const STATUS_LABELS: Record<CoreStatus, string> = {
 function getEditableDescription(card: Card): string {
   const summary = card.summary.trim();
   const description = card.description.trim();
-  if (!summary || summary === description) return description || summary;
+  if (!summary) return description;
   if (!description) return summary;
+  if (description === summary || description.startsWith(summary) || description.includes(summary)) {
+    return description;
+  }
   return `${summary}\n\n${description}`;
 }
 
@@ -82,7 +86,10 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [selectedRepoPaths, setSelectedRepoPaths] = useState<string[]>([]);
   const [matchedMap, setMatchedMap] = useState<Map<string, string[]>>(new Map());
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [reasonPromptStatus, setReasonPromptStatus] = useState<'blocked' | 'canceled' | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const descriptionBoxRef = useRef<HTMLDivElement>(null);
   const sessionActionsRef = useRef<HTMLDivElement>(null);
   const sessionToggleRef = useRef<HTMLButtonElement>(null);
 
@@ -119,6 +126,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     setDraftDescription('');
     setSavingContent(false);
     setStatusError(null);
+    setReasonPromptStatus(null);
     if (cardId) {
       loadDetail(cardId);
     }
@@ -127,11 +135,19 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const handleSaveContentRef = useRef<() => Promise<boolean>>(async () => true);
+
   useEffect(() => {
     if (!cardId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (sessionMenuOpen) {
+      if (editingContent) {
+        setEditingContent(false);
+        if (card) {
+          setDraftTitle(card.title);
+          setDraftDescription(getEditableDescription(card));
+        }
+      } else if (sessionMenuOpen) {
         setSessionMenuOpen(false);
         sessionToggleRef.current?.focus();
       } else {
@@ -140,7 +156,20 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cardId, sessionMenuOpen]);
+  }, [cardId, sessionMenuOpen, editingContent, card]);
+
+  useEffect(() => {
+    if (!editingContent) return;
+    const handleOutsideClick = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (titleInputRef.current?.contains(target)) return;
+      if (descriptionBoxRef.current?.contains(target)) return;
+      void handleSaveContentRef.current();
+    };
+    document.addEventListener('pointerdown', handleOutsideClick);
+    return () => document.removeEventListener('pointerdown', handleOutsideClick);
+  }, [editingContent]);
 
   useEffect(() => {
     if (!sessionMenuOpen) return;
@@ -173,18 +202,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     .slice()
     .sort((a, b) => (timelineDesc ? b.sequence - a.sequence : a.sequence - b.sequence));
 
-  const handleStatusChange = async (nextStatus: CoreStatus) => {
+  const executeStatusTransition = async (nextStatus: CoreStatus, reason?: string) => {
     setStatusError(null);
-    let reason: string | undefined;
-    if (nextStatus === 'blocked') {
-      const input = window.prompt('请输入阻塞原因（必填）：');
-      if (!input?.trim()) return;
-      reason = input.trim();
-    } else if (nextStatus === 'canceled') {
-      const input = window.prompt('请输入取消原因：');
-      if (input === null) return;
-      reason = input.trim() || '用户手动取消';
-    }
     try {
       await api.transitionCard(card.id, {
         target_status: nextStatus,
@@ -196,6 +215,20 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       onRefreshBoard();
     } catch (err) {
       setStatusError((err as Error).message);
+      throw err;
+    }
+  };
+
+  const handleStatusChange = async (nextStatus: CoreStatus) => {
+    setStatusError(null);
+    if (nextStatus === 'blocked' || nextStatus === 'canceled') {
+      setReasonPromptStatus(nextStatus);
+      return;
+    }
+    try {
+      await executeStatusTransition(nextStatus);
+    } catch {
+      // statusError already set
     }
   };
 
@@ -225,7 +258,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       return false;
     }
     const description = draftDescription.trim();
-    if (title === card.title.trim() && !card.summary.trim() && description === card.description.trim()) {
+    const initialDescription = getEditableDescription(card).trim();
+    if (title === card.title.trim() && description === initialDescription) {
       setEditingContent(false);
       return true;
     }
@@ -249,6 +283,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       setSavingContent(false);
     }
   };
+  handleSaveContentRef.current = handleSaveContent;
 
   const handleCloseDetail = async () => {
     if (editingContent) {
@@ -383,17 +418,23 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         className="detail-panel"
         ref={panelRef}
         tabIndex={-1}
-        onMouseLeave={editingContent ? handleSaveContent : undefined}
       >
         <div className="detail-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
             <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>{card.id}</span>
             {editingContent ? (
               <input
+                ref={titleInputRef}
                 className="input-control"
                 aria-label="任务标题"
                 value={draftTitle}
                 onChange={(e) => setDraftTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSaveContent();
+                  }
+                }}
                 style={{ width: 'min(900px, 55vw)', minWidth: 420, flex: '0 1 900px', fontSize: 18, fontWeight: 600 }}
               />
             ) : (
@@ -523,6 +564,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           <div className="detail-main">
             <div className="detail-scroll">
               <div
+                ref={descriptionBoxRef}
                 onDoubleClick={editingContent ? undefined : handleStartContentEdit}
                 title={editingContent ? undefined : '双击编辑任务'}
                 style={{ cursor: editingContent ? undefined : 'text' }}
@@ -536,6 +578,12 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       placeholder="补充背景、范围、完成标准或链接..."
                       value={draftDescription}
                       onChange={(e) => setDraftDescription(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSaveContent();
+                        }
+                      }}
                       style={{ minHeight: 220 }}
                     />
                   </div>
@@ -857,6 +905,27 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           </aside>
         </div>
       </div>
+
+      <ReasonDialog
+        open={Boolean(reasonPromptStatus)}
+        title={reasonPromptStatus === 'blocked' ? '标记为阻塞中' : '取消任务'}
+        label={reasonPromptStatus === 'blocked' ? '阻塞原因（必填）' : '取消原因（选填）'}
+        placeholder={
+          reasonPromptStatus === 'blocked'
+            ? '例如：PR 已提交，等待团队 Review'
+            : '例如：需求已取消或合并至其他任务'
+        }
+        confirmLabel={reasonPromptStatus === 'blocked' ? '确认阻塞' : '确认取消'}
+        required={reasonPromptStatus === 'blocked'}
+        onCancel={() => setReasonPromptStatus(null)}
+        onConfirm={async (reason) => {
+          if (!reasonPromptStatus) return;
+          const finalReason =
+            reasonPromptStatus === 'canceled' ? reason || '用户手动取消' : reason;
+          await executeStatusTransition(reasonPromptStatus, finalReason);
+          setReasonPromptStatus(null);
+        }}
+      />
     </div>
   );
 };

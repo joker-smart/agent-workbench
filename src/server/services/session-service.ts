@@ -56,38 +56,19 @@ export interface LiveStreamState {
   approval_mode?: ApprovalMode;
 }
 
-// Codex labels tool approvals in _meta. Never infer read access from prompt text.
-const mcpToolApproval = z.object({
-  serverName: z.string(),
-  mode: z.literal('form'),
-  _meta: z.object({ codex_approval_kind: z.literal('mcp_tool_call'), tool_name: z.string() }),
-  requestedSchema: z.object({
-    type: z.literal('object'),
-    properties: z.object({}).strict(),
-    required: z.array(z.string()).max(0).optional(),
-  }),
-});
-
-const readOnlyMcpTools = new Map([
-  ['notion', new Set([
-    'API-query-data-source', 'API-post-search', 'API-list-data-source-templates',
-    'API-get-block-children', 'API-get-self', 'API-get-user', 'API-get-users',
-    'API-retrieve-a-block', 'API-retrieve-a-comment', 'API-retrieve-a-data-source',
-    'API-retrieve-a-database', 'API-retrieve-a-page', 'API-retrieve-a-page-property',
-    'API-retrieve-page-markdown',
-  ])],
-  ['slack', new Set([
-    'slack_read_channel', 'slack_read_thread', 'slack_read_user_profile',
-    'slack_search_public', 'slack_search_public_and_private', 'slack_search_users',
-  ])],
-]);
-
-function isReadOnlyMcpApproval(method: string, params: Record<string, unknown>): boolean {
-  if (method !== 'mcpServer/elicitation/request') return false;
-  const approval = mcpToolApproval.safeParse(params);
-  if (!approval.success) return false;
-  const { serverName, _meta } = approval.data;
-  return readOnlyMcpTools.get(serverName)?.has(_meta.tool_name) === true;
+// In `full` approval mode, auto-accept MCP tool confirmation requests (both read and write),
+// while still surfacing genuine user-input forms (non-empty requestedSchema) or OAuth URL prompts.
+function isAutoApprovableMcpRequest(method: string, params: Record<string, unknown>): boolean {
+  if (method !== 'mcpServer/elicitation/request') return true;
+  if (params?.mode === 'url') return false;
+  const schema = params?.requestedSchema;
+  if (schema && typeof schema === 'object') {
+    const props = (schema as Record<string, unknown>).properties;
+    if (props && typeof props === 'object' && Object.keys(props as Record<string, unknown>).length > 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export class SessionService extends EventEmitter {
@@ -168,7 +149,7 @@ export class SessionService extends EventEmitter {
         };
 
         const st = this.liveStreams.get(matchingSession.id);
-        if (st?.approval_mode === 'full' && (!isMcpApproval || isReadOnlyMcpApproval(req.method, req.params))) {
+        if (st?.approval_mode === 'full' && (!isMcpApproval || isAutoApprovableMcpRequest(req.method, req.params))) {
           this.codexProvider.respondToServerRequest(
             req.requestId,
             buildServerRequestApprovalResult(req.method, 'accept')

@@ -1,5 +1,7 @@
 import { spawn, ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { cardReadTools, cardWorkTools } from './card-tools.js';
 import type { ApprovalMode, PermissionMode, ProviderCapabilities } from '../../shared/types.js';
@@ -46,6 +48,7 @@ const FALLBACK_MODELS = [
  */
 export class CodexAppServerProvider extends EventEmitter {
   private proc: ChildProcess | null = null;
+  private ws: WebSocket | null = null;
   private nextId = 1;
   private readonly loadedThreads = new Set<string>();
   private readonly activeTurnByThread = new Map<string, string>();
@@ -62,6 +65,17 @@ export class CodexAppServerProvider extends EventEmitter {
     skills: [],
     supportsAttachments: true,
   };
+
+  private isTransportConnected(): boolean {
+    return (Boolean(this.ws) && this.ws!.readyState === WebSocket.OPEN) || Boolean(this.proc);
+  }
+
+  private getCodexWsUrl(): string {
+    const explicit = process.env.WORKBENCH_CODEX_WS_URL?.trim();
+    if (explicit) return explicit;
+    const port = Number(process.env.WORKBENCH_CODEX_WS_PORT || 4319);
+    return `ws://127.0.0.1:${Number.isFinite(port) && port > 0 ? port : 4319}`;
+  }
 
   public getCapabilities(): ProviderCapabilities {
     return this.capabilities;
@@ -93,7 +107,18 @@ export class CodexAppServerProvider extends EventEmitter {
     }
 
     try {
-      await this.spawnStdioProcess(cwd);
+      const useStdio =
+        process.env.WORKBENCH_CODEX_TRANSPORT === 'stdio' ||
+        (Boolean(process.env.VITEST) && !process.env.WORKBENCH_CODEX_WS_URL);
+      if (useStdio) {
+        await this.spawnStdioProcess(cwd);
+      } else {
+        try {
+          await this.connectPersistentWsDaemon(cwd);
+        } catch {
+          await this.spawnStdioProcess(cwd);
+        }
+      }
       const initResult = (await this.sendRpc('initialize', {
         clientInfo: { name: 'agent-workbench', version: '0.1.0' },
         capabilities: { experimentalApi: true },
@@ -101,6 +126,20 @@ export class CodexAppServerProvider extends EventEmitter {
 
       // Send initialized notification
       this.sendNotification('initialized', {});
+
+      // Sync already-loaded threads from persistent daemon so workbench restarts never lose active thread handles
+      try {
+        const loadedRes = (await this.sendRpc('thread/loaded/list', {})) as { data?: unknown[] };
+        if (Array.isArray(loadedRes?.data)) {
+          for (const id of loadedRes.data) {
+            if (typeof id === 'string' && id.trim()) {
+              this.loadedThreads.add(id.trim());
+            }
+          }
+        }
+      } catch {
+        // thread/loaded/list optional on older servers
+      }
 
       // Probe model/list & skills/list dynamically (Sec 23: never hardcode all models)
       let models = FALLBACK_MODELS;
@@ -182,7 +221,7 @@ export class CodexAppServerProvider extends EventEmitter {
   }
 
   public async ensureConnected(cwd = process.cwd()): Promise<ProviderCapabilities> {
-    if (this.capabilities.mode === 'live' && this.proc) {
+    if (this.capabilities.mode === 'live' && this.isTransportConnected()) {
       return this.capabilities;
     }
     return this.connectAndProbe(cwd);
@@ -199,7 +238,7 @@ export class CodexAppServerProvider extends EventEmitter {
     const approvalPolicy = resolveApprovalPolicy(params.permissionMode, params.approvalMode);
     const sandboxPolicy = resolveSandboxPolicy(params.permissionMode, params.approvalMode);
 
-    if (this.capabilities.mode === 'live' && this.proc) {
+    if (this.capabilities.mode === 'live' && this.isTransportConnected()) {
       const res = (await this.sendRpc('thread/start', {
         cwd: params.cwd,
         model: params.modelId,
@@ -228,7 +267,7 @@ export class CodexAppServerProvider extends EventEmitter {
   }
 
   public async resumeThread(threadId: string, cwd: string): Promise<{ ok: boolean; reason?: string }> {
-    if (this.capabilities.mode === 'live' && this.proc) {
+    if (this.capabilities.mode === 'live' && this.isTransportConnected()) {
       try {
         await this.sendRpc('thread/resume', { threadId, cwd });
         this.loadedThreads.add(threadId);
@@ -243,7 +282,14 @@ export class CodexAppServerProvider extends EventEmitter {
   private async requireThread(threadId: string, cwd: string): Promise<void> {
     if (this.loadedThreads.has(threadId)) return;
     const result = await this.resumeThread(threadId, cwd);
-    if (!result.ok) throw new Error(`原 Codex 会话恢复失败，未创建新会话。请重试恢复：${result.reason}`);
+    if (!result.ok) {
+      if (result.reason && /already has an active writer/i.test(result.reason)) {
+        throw new Error(
+          `原 Codex 会话恢复失败，未创建新会话：线程 ${threadId} 正在被其他 Codex 客户端（如 ChatGPT / Codex 桌面端）占用写锁。请在该客户端关闭或切走此会话后重试，或点击「新建会话」。`
+        );
+      }
+      throw new Error(`原 Codex 会话恢复失败，未创建新会话。请重试恢复：${result.reason}`);
+    }
   }
 
   public async forkThread(params: {
@@ -257,7 +303,7 @@ export class CodexAppServerProvider extends EventEmitter {
     const approvalPolicy = resolveApprovalPolicy(params.permissionMode, params.approvalMode);
     const sandboxPolicy = resolveSandboxPolicy(params.permissionMode, params.approvalMode);
 
-    if (this.capabilities.mode === 'live' && this.proc) {
+    if (this.capabilities.mode === 'live' && this.isTransportConnected()) {
       const baseRpcParams: Record<string, unknown> = {
         threadId: params.threadId,
         cwd: params.cwd,
@@ -289,7 +335,7 @@ export class CodexAppServerProvider extends EventEmitter {
   }
 
   public async interruptTurn(threadId: string, turnId?: string): Promise<void> {
-    if (this.capabilities.mode !== 'live' || !this.proc) return;
+    if (this.capabilities.mode !== 'live' || !this.isTransportConnected()) return;
     const tid = turnId ?? this.activeTurnByThread.get(threadId);
     const prevCleanup = this.activeTurnCleanupByThread.get(threadId);
     if (prevCleanup) {
@@ -340,7 +386,7 @@ export class CodexAppServerProvider extends EventEmitter {
       input.push({ type: 'text', text: '' });
     }
 
-    if (this.capabilities.mode !== 'live' || !this.proc) {
+    if (this.capabilities.mode !== 'live' || !this.isTransportConnected()) {
       this.requireSimulation();
       params.onNewTurnStarted?.();
       const turnId = `turn-local-${Date.now()}`;
@@ -553,7 +599,7 @@ export class CodexAppServerProvider extends EventEmitter {
       input.push({ type: 'text', text: '' });
     }
 
-    if (this.capabilities.mode === 'live' && this.proc) {
+    if (this.capabilities.mode === 'live' && this.isTransportConnected()) {
       const cwd = params.cwd ?? process.cwd();
       let activeThreadId: string;
       if (params.ephemeral) {
@@ -682,7 +728,7 @@ export class CodexAppServerProvider extends EventEmitter {
         this.off('notification', onNotif);
         this.off('server_request', onServerRequest);
         this.off('exit', onTurnExit);
-        if (params.ephemeral && this.proc) {
+        if (params.ephemeral && this.isTransportConnected()) {
           // Cleanup failures must not overwrite the turn result or its original error.
           await this.sendRpc('thread/unsubscribe', { threadId: activeThreadId }).catch(() => {
             console.warn('Codex 临时会话取消订阅失败');
@@ -719,12 +765,20 @@ export class CodexAppServerProvider extends EventEmitter {
   }
 
   public respondToServerRequest(requestId: number | string, result: Record<string, unknown>): void {
-    if (!this.proc || !this.proc.stdin?.writable) return;
-    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: requestId, result })}\n`);
+    this.writeRawJson(JSON.stringify({ jsonrpc: '2.0', id: requestId, result }));
   }
 
   public disconnect(): void {
-    const hadProc = Boolean(this.proc);
+    const hadTransport = Boolean(this.ws || this.proc);
+    if (this.ws) {
+      const socket = this.ws;
+      this.ws = null;
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+    }
     if (this.rl) {
       try {
         this.rl.close();
@@ -759,7 +813,7 @@ export class CodexAppServerProvider extends EventEmitter {
       p.reject(new Error('Codex App Server 连接已关闭'));
     }
     this.pending.clear();
-    if (hadProc) {
+    if (hadTransport) {
       this.emit('exit', null);
     }
     this.activeTurnCleanupByThread.clear();
@@ -767,6 +821,157 @@ export class CodexAppServerProvider extends EventEmitter {
 
   private rl: readline.Interface | null = null;
   private spawnPromise: Promise<void> | null = null;
+
+  private writeRawJson(payload: string): boolean {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(payload);
+      return true;
+    }
+    if (this.proc && this.proc.stdin?.writable) {
+      this.proc.stdin.write(`${payload}\n`);
+      return true;
+    }
+    return false;
+  }
+
+  private handleIncomingJsonLine(line: string): void {
+    if (!line.trim()) return;
+    try {
+      const msg = JSON.parse(line) as JsonRpcResponse;
+      if (msg.id !== undefined && !msg.method && this.pending.has(msg.id)) {
+        const waiter = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        clearTimeout(waiter.timer);
+        if (msg.error) {
+          waiter.reject(new Error(msg.error.message));
+        } else {
+          waiter.resolve(msg.result);
+        }
+      } else if (msg.id !== undefined && msg.method) {
+        // Server-initiated JSON-RPC request (e.g. commandExecution/requestApproval, fileChange/requestApproval)
+        this.emit('server_request', {
+          requestId: msg.id,
+          method: msg.method,
+          params: msg.params ?? {},
+        });
+      } else if (msg.method) {
+        this.emit('notification', msg);
+      }
+    } catch {
+      // ignore non-JSON stderr/stdout banner lines
+    }
+  }
+
+  private async isDaemonReady(wsUrl: string): Promise<boolean> {
+    try {
+      const httpUrl = wsUrl.replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:').replace(/\/+$/, '') + '/readyz';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 800);
+      try {
+        const res = await fetch(httpUrl, { signal: controller.signal });
+        return res.ok;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  private async ensurePersistentDaemonRunning(wsUrl: string, cwd: string): Promise<void> {
+    if (await this.isDaemonReady(wsUrl)) return;
+
+    const dataDir = path.resolve(cwd, 'data');
+    let logFd: number | 'ignore' = 'ignore';
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      logFd = fs.openSync(path.join(dataDir, 'codex-daemon.log'), 'a');
+    } catch {
+      logFd = 'ignore';
+    }
+
+    const daemon = spawn('codex', ['app-server', '--listen', wsUrl], {
+      cwd,
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+      env: { ...process.env },
+    });
+    daemon.unref();
+    if (typeof logFd === 'number') {
+      try {
+        fs.closeSync(logFd);
+      } catch {
+        // ignore
+      }
+    }
+    if (daemon.pid) {
+      try {
+        fs.writeFileSync(path.join(dataDir, 'codex-daemon.pid'), `${daemon.pid}\n`, 'utf8');
+      } catch {
+        // ignore
+      }
+    }
+
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (await this.isDaemonReady(wsUrl)) return;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`Codex 独立守护进程启动超时（${wsUrl}）`);
+  }
+
+  private async connectPersistentWsDaemon(cwd: string): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.spawnPromise) return this.spawnPromise;
+
+    this.spawnPromise = (async () => {
+      const wsUrl = this.getCodexWsUrl();
+      await this.ensurePersistentDaemonRunning(wsUrl, cwd);
+
+      const socket = new WebSocket(wsUrl);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          try {
+            socket.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error(`连接 Codex 守护进程超时（${wsUrl}）`));
+        }, 5000);
+        socket.addEventListener('open', () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+        socket.addEventListener('error', () => {
+          clearTimeout(timer);
+          reject(new Error(`无法连接 Codex 守护进程（${wsUrl}）`));
+        }, { once: true });
+      });
+
+      this.ws = socket;
+      socket.addEventListener('message', (ev) => {
+        this.handleIncomingJsonLine(String(ev.data ?? ''));
+      });
+      socket.addEventListener('close', () => {
+        if (this.ws !== socket) return;
+        this.ws = null;
+        this.loadedThreads.clear();
+        this.activeTurnByThread.clear();
+        this.capabilities.connected = false;
+        this.capabilities.mode = 'fallback';
+        for (const [, p] of this.pending) {
+          clearTimeout(p.timer);
+          p.reject(new Error('Codex App Server WebSocket 连接已断开'));
+        }
+        this.pending.clear();
+        this.emit('exit', null);
+      });
+    })().finally(() => {
+      this.spawnPromise = null;
+    });
+
+    return this.spawnPromise;
+  }
 
   private async spawnStdioProcess(cwd: string): Promise<void> {
     if (this.proc) return;
@@ -807,31 +1012,7 @@ export class CodexAppServerProvider extends EventEmitter {
       const rl = readline.createInterface({ input: this.proc.stdout! });
       this.rl = rl;
       rl.on('line', (line) => {
-        if (!line.trim()) return;
-        try {
-          const msg = JSON.parse(line) as JsonRpcResponse;
-          if (msg.id !== undefined && !msg.method && this.pending.has(msg.id)) {
-            const waiter = this.pending.get(msg.id)!;
-            this.pending.delete(msg.id);
-            clearTimeout(waiter.timer);
-            if (msg.error) {
-              waiter.reject(new Error(msg.error.message));
-            } else {
-              waiter.resolve(msg.result);
-            }
-          } else if (msg.id !== undefined && msg.method) {
-            // Server-initiated JSON-RPC request (e.g. commandExecution/requestApproval, fileChange/requestApproval)
-            this.emit('server_request', {
-              requestId: msg.id,
-              method: msg.method,
-              params: msg.params ?? {},
-            });
-          } else if (msg.method) {
-            this.emit('notification', msg);
-          }
-        } catch {
-          // ignore non-JSON stderr/stdout banner lines
-        }
+        this.handleIncomingJsonLine(line);
       });
 
       this.proc.on('exit', (code) => {
@@ -873,7 +1054,7 @@ export class CodexAppServerProvider extends EventEmitter {
 
   private sendRpc(method: string, params: Record<string, unknown>, timeoutMs = 8000): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      if (!this.proc || !this.proc.stdin?.writable) {
+      if (!this.isTransportConnected()) {
         reject(new Error('Codex App Server 进程未运行'));
         return;
       }
@@ -885,13 +1066,16 @@ export class CodexAppServerProvider extends EventEmitter {
       }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
-      this.proc.stdin.write(`${JSON.stringify(req)}\n`);
+      if (!this.writeRawJson(JSON.stringify(req))) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new Error('Codex App Server 进程未运行'));
+      }
     });
   }
 
   private sendNotification(method: string, params: Record<string, unknown>): void {
-    if (!this.proc || !this.proc.stdin?.writable) return;
-    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    this.writeRawJson(JSON.stringify({ jsonrpc: '2.0', method, params }));
   }
 }
 

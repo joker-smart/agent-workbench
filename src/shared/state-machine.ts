@@ -70,11 +70,11 @@ export function validateStatusTransition(
       if (to === 'in_progress') {
         return { allowed: true, requiresConfirmation: !options.explicitUserAction };
       }
-      if (to === 'blocked' && options.explicitUserAction && options.actorType === 'user') {
+      if (to === 'blocked' && ((options.explicitUserAction && options.actorType === 'user') || options.actorType === 'slack_collector')) {
         return { allowed: true, requiresConfirmation: false };
       }
-      if (to === 'done' && options.explicitUserAction && options.actorType === 'user') {
-        return { allowed: true, requiresConfirmation: true };
+      if (to === 'done' && options.explicitUserAction && (options.actorType === 'user' || options.actorType === 'slack_collector')) {
+        return { allowed: true, requiresConfirmation: options.actorType === 'user' };
       }
       return { allowed: false, requiresConfirmation: true, reason: `非法状态转换：${from} -> ${to}` };
 
@@ -96,8 +96,8 @@ export function validateStatusTransition(
             reason: 'Agent 报告完成后必须先进入待验收，不能直接标记为已完成',
           };
         }
-        if (options.explicitUserAction && options.actorType === 'user') {
-          return { allowed: true, requiresConfirmation: true };
+        if (options.explicitUserAction && (options.actorType === 'user' || options.actorType === 'slack_collector')) {
+          return { allowed: true, requiresConfirmation: options.actorType === 'user' };
         }
         return { allowed: false, requiresConfirmation: true, reason: '请先进入待验收或由用户明确完成' };
       }
@@ -110,8 +110,8 @@ export function validateStatusTransition(
       if (to === 'planned' && options.explicitUserAction && options.actorType === 'user') {
         return { allowed: true, requiresConfirmation: false };
       }
-      if (to === 'done' && options.explicitUserAction && options.actorType === 'user') {
-        return { allowed: true, requiresConfirmation: true };
+      if (to === 'done' && options.explicitUserAction && (options.actorType === 'user' || options.actorType === 'slack_collector')) {
+        return { allowed: true, requiresConfirmation: options.actorType === 'user' };
       }
       return { allowed: false, requiresConfirmation: true, reason: `非法状态转换：${from} -> ${to}` };
 
@@ -134,14 +134,14 @@ export function validateStatusTransition(
           }
           return { allowed: true, requiresConfirmation: false };
         }
-        if (options.actorType !== 'user') {
+        if (options.actorType !== 'user' && !(options.actorType === 'slack_collector' && options.explicitUserAction)) {
           return {
             allowed: false,
             requiresConfirmation: true,
             reason: '仅用户本人（或经授权且具备完成证据的 Agent）可将待验收卡片标记为已完成',
           };
         }
-        return { allowed: true, requiresConfirmation: true };
+        return { allowed: true, requiresConfirmation: options.actorType === 'user' };
       }
       if (to === 'in_progress') {
         return { allowed: true, requiresConfirmation: false };
