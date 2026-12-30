@@ -160,6 +160,17 @@ export const App: React.FC = () => {
           await api.controlSession(sessionId, action);
           await refreshData();
         }}
+        onStartStandaloneSession={async (kind) => {
+          setToastError(null);
+          try {
+            const res = await api.startStandaloneSession({ session_kind: kind });
+            setActiveSessionId(res.session.id);
+            setSessionPaneOpen(true);
+            await refreshData();
+          } catch (err) {
+            setToastError((err as Error).message);
+          }
+        }}
       />
 
       <main className="main-pane">
@@ -220,7 +231,7 @@ export const App: React.FC = () => {
           />
           <SessionPane
             session={activeSession}
-            card={activeSession ? cardsById.get(activeSession.card_id) ?? null : null}
+            card={activeSession?.card_id ? cardsById.get(activeSession.card_id) ?? null : null}
             capabilities={capabilities}
             resources={resources}
             drafts={sessionDrafts}

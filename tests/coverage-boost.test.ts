@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbenchApp } from '../src/server/index.js';
-import { WorkbenchDatabase } from '../src/server/db/database.js';
+import { CURRENT_SCHEMA_VERSION, WorkbenchDatabase } from '../src/server/db/database.js';
 import { CodexAppServerProvider } from '../src/server/services/codex-provider.js';
 import { KeychainService } from '../src/server/services/keychain.js';
 import { parseNaturalLanguageStatusIntent, validateStatusTransition } from '../src/shared/state-machine.js';
@@ -243,7 +243,7 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
 
     const wbDb = new WorkbenchDatabase(dbPath, backupsDir);
     openDbs.push(wbDb);
-    expect(wbDb.getSchemaVersion()).toBe(4);
+    expect(wbDb.getSchemaVersion()).toBe(CURRENT_SCHEMA_VERSION);
 
     const migratedCard = wbDb.db.prepare("SELECT status FROM cards WHERE id = 'CARD-V1'").get() as { status: string };
     expect(migratedCard.status).toBe('planned');
@@ -251,7 +251,7 @@ describe('Coverage Boost: Codex Live RPC, Migrations, Slack, Sessions, Webhook &
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='knowledge_notes'")
       .get();
     expect(legacyTable).toBeUndefined();
-    expect(fs.readdirSync(backupsDir).some((f) => f.startsWith('pre-migration-v1-to-v4-'))).toBe(true);
+    expect(fs.readdirSync(backupsDir).some((f) => f.startsWith(`pre-migration-v1-to-v${CURRENT_SCHEMA_VERSION}-`))).toBe(true);
   });
 
   it('covers Slack pre-filter edge cases, full redaction patterns, remote API rules & mocked LLM summarizer', async () => {

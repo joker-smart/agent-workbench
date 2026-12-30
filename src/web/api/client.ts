@@ -6,16 +6,21 @@ import type {
   Card,
   CardEvent,
   CoreStatus,
+  KnowledgeDraft,
   ModelProfile,
   Priority,
   Project,
   ProviderCapabilities,
+  PrStatusSnapshot,
   RepoIndexEntry,
+  SessionContextInspection,
   SessionEvent,
   SlackRemoteRule,
   SlackScanConfig,
   UsageModelRow,
   UsageSnapshot,
+  WorkflowRun,
+  WorktreeBinding,
 } from '@shared/types';
 
 export class ContextRefreshRequired extends Error {
@@ -119,6 +124,43 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  startStandaloneSession: (body: {
+    title?: string;
+    session_kind?: 'standalone' | 'review' | 'question';
+    cwd?: string;
+    repo_paths?: string[];
+    model_id?: string;
+    reasoning_effort?: string;
+    permission_mode?: string;
+    approval_mode?: string;
+  } = {}) =>
+    request<{ session: AgentSession }>('/api/sessions/standalone', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  convertSessionToCard: (sessionId: string, body: Record<string, unknown> = {}) =>
+    request<{ card: Card; session: AgentSession; alreadyConverted: boolean }>(
+      `/api/sessions/${sessionId}/convert-to-card`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  ensureSessionWorktrees: (sessionId: string, body: { repo_paths?: string[]; base_branch?: string } = {}) =>
+    request<{ session: AgentSession; bindings: WorktreeBinding[] }>(`/api/sessions/${sessionId}/worktrees/ensure`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  validateSessionWorktrees: (sessionId: string) =>
+    request<{ all_valid: boolean; results: Array<WorktreeBinding & { valid: boolean; error?: string }> }>(
+      `/api/sessions/${sessionId}/worktrees/validate`
+    ),
+  recoverSessionWorktrees: (sessionId: string) =>
+    request<{ session: AgentSession; recovered: string[]; failed: Array<{ worktree_path: string; error: string }> }>(
+      `/api/sessions/${sessionId}/worktrees/recover`,
+      { method: 'POST', body: '{}' }
+    ),
+  getSessionContext: (sessionId: string, approvalMode?: string) =>
+    request<{ context: SessionContextInspection }>(
+      `/api/sessions/${sessionId}/context${approvalMode ? `?approvalMode=${encodeURIComponent(approvalMode)}` : ''}`
+    ),
   createQuestionSession: (cardId: string, body: Record<string, unknown> = {}) =>
     request<{ session: AgentSession }>(`/api/cards/${cardId}/sessions/question`, {
       method: 'POST',
@@ -237,6 +279,46 @@ export const api = {
   // Backups
   getBackups: () => request<{ backups: Array<{ backupDir: string; manifest: Record<string, unknown> }> }>('/api/backups'),
   createBackup: () => request<{ backupDir: string; manifest: Record<string, unknown> }>('/api/backups', { method: 'POST' }),
+
+  // Feature 11: PR Status
+  getCardPrStatuses: (cardId: string) => request<{ statuses: PrStatusSnapshot[] }>(`/api/cards/${cardId}/pr-status`),
+  syncCardPrStatus: (cardId: string, prUrl?: string) =>
+    request<{ status: PrStatusSnapshot }>(`/api/cards/${cardId}/pr-status/sync`, {
+      method: 'POST',
+      body: JSON.stringify(prUrl ? { pr_url: prUrl } : {}),
+    }),
+
+  // Feature 12: Workflows
+  getWorkflows: (cardId?: string) =>
+    request<{ definitions: unknown[]; runs: WorkflowRun[] }>(`/api/workflows${cardId ? `?cardId=${cardId}` : ''}`),
+  startWorkflowRun: (workflowName: string, cardId?: string, input?: Record<string, unknown>) =>
+    request<{ run: WorkflowRun }>('/api/workflows/runs', {
+      method: 'POST',
+      body: JSON.stringify({ workflow_name: workflowName, card_id: cardId, input }),
+    }),
+  confirmWorkflowStep: (runId: string, stepId: string, approved: boolean) =>
+    request<{ run: WorkflowRun }>(`/api/workflows/runs/${runId}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify({ step_id: stepId, approved }),
+    }),
+  resumeWorkflowRun: (runId: string) =>
+    request<{ run: WorkflowRun }>(`/api/workflows/runs/${runId}/resume`, { method: 'POST', body: '{}' }),
+
+  // Feature 13: Knowledge Drafts
+  getKnowledgeDrafts: (cardId?: string) =>
+    request<{ drafts: KnowledgeDraft[] }>(`/api/knowledge/drafts${cardId ? `?cardId=${cardId}` : ''}`),
+  extractKnowledgeDraft: (cardId: string) =>
+    request<{ draft: KnowledgeDraft }>(`/api/cards/${cardId}/knowledge-draft`, { method: 'POST', body: '{}' }),
+  publishKnowledgeDraft: (
+    draftId: string,
+    body: { confirm: boolean; markdown_body?: string; target_path?: string; overwrite?: boolean }
+  ) =>
+    request<{ draft: KnowledgeDraft; alreadyPublished: boolean }>(`/api/knowledge/drafts/${draftId}/publish`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  dismissKnowledgeDraft: (draftId: string) =>
+    request<{ draft: KnowledgeDraft }>(`/api/knowledge/drafts/${draftId}/dismiss`, { method: 'POST', body: '{}' }),
 
   // API Usage Dashboard
   getUsageKeys: (signal?: AbortSignal) =>

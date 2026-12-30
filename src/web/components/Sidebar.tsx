@@ -6,8 +6,10 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Eye,
   LayoutGrid,
   Loader2,
+  MessageSquarePlus,
   Pin,
   Settings,
   Terminal,
@@ -26,6 +28,7 @@ interface SidebarProps {
   activeSessionId: string | null;
   onSelectSession: (session: AgentSession) => void;
   onSessionAction: (sessionId: string, action: 'pin' | 'unpin' | 'archive' | 'unarchive') => Promise<void>;
+  onStartStandaloneSession?: (kind: 'standalone' | 'review') => Promise<void>;
 }
 
 function renderStatusBadge(status: AgentSession['status']) {
@@ -77,6 +80,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSessionId,
   onSelectSession,
   onSessionAction,
+  onStartStandaloneSession,
 }) => {
   const [showArchived, setShowArchived] = useState(false);
 
@@ -84,7 +88,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const archivedSessions = sessions.filter((s) => s.archived || s.status === 'closed');
 
   const renderSessionRow = (sess: AgentSession, isArchivedRow: boolean) => {
-    const card = cardsById.get(sess.card_id);
+    const card = sess.card_id ? cardsById.get(sess.card_id) : undefined;
+    const displayTitle = card?.title ?? sess.title ?? sess.card_id ?? '自由对话';
     const isActive = activeSessionId === sess.id;
 
     return (
@@ -165,10 +170,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
           }}
-          title={card?.title ?? sess.card_id}
+          title={displayTitle}
         >
           {sess.pinned && <span style={{ color: 'var(--color-primary)', marginRight: 4 }}>•</span>}
-          {card?.title ?? sess.card_id}
+          {sess.session_kind === 'standalone' && (
+            <span style={{ fontSize: 10, padding: '1px 4px', borderRadius: 4, background: 'var(--color-surface-muted)', color: 'var(--color-text-secondary)', marginRight: 4 }}>
+              对话
+            </span>
+          )}
+          {(sess.permission_mode === 'read_only' || sess.session_kind === 'review' || sess.session_kind === 'question') && (
+            <span style={{ fontSize: 10, padding: '1px 4px', borderRadius: 4, background: '#EFF6FF', color: '#1D4ED8', marginRight: 4 }}>
+              只读
+            </span>
+          )}
+          {displayTitle}
         </div>
 
         <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
@@ -225,6 +240,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>会话</span>
             <span>{visibleSessions.length}</span>
           </div>
+          {onStartStandaloneSession && (
+            <div style={{ display: 'flex', gap: 6, padding: '0 4px 8px' }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ flex: 1, minHeight: 28, fontSize: 12, padding: '0 6px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}
+                onClick={() => void onStartStandaloneSession('standalone')}
+              >
+                <MessageSquarePlus size={13} />
+                <span>新建对话</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ flex: 1, minHeight: 28, fontSize: 12, padding: '0 6px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}
+                onClick={() => void onStartStandaloneSession('review')}
+              >
+                <Eye size={13} />
+                <span>只读分析</span>
+              </button>
+            </div>
+          )}
           {visibleSessions.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', padding: '4px 8px' }}>
               暂无会话

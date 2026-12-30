@@ -11,10 +11,13 @@ import { BackupService } from '../db/backup.js';
 import { BoardService } from '../services/board-service.js';
 import { CardService, VersionConflictError } from '../services/card-service.js';
 import { CodexAppServerProvider } from '../services/codex-provider.js';
+import { KnowledgeService } from '../services/knowledge-service.js';
+import { PrStatusService } from '../services/pr-status-service.js';
 import { ContextRefreshRequired, SessionService } from '../services/session-service.js';
 import { SlackService } from '../services/slack-service.js';
 import { UsageService, UsageServiceError } from '../services/usage-service.js';
 import { WebhookService } from '../services/webhook-service.js';
+import { WorkflowService } from '../services/workflow-service.js';
 import { WorktreeService } from '../services/worktree-service.js';
 import { nowUtcIso } from '../../shared/time.js';
 import type { CoreStatus, Priority } from '../../shared/types.js';
@@ -47,6 +50,24 @@ export interface WorkbenchServices {
   slackService: SlackService;
   usageService: UsageService;
   webhookService: WebhookService;
+  prStatusService: PrStatusService;
+  workflowService: WorkflowService;
+  knowledgeService: KnowledgeService;
+}
+
+function requireStrictBoolean(value: unknown, fieldName: string): boolean {
+  if (typeof value !== 'boolean') {
+    throw new Error(`参数 ${fieldName} 必须为布尔值（true/false），禁止传入字符串或其他类型`);
+  }
+  return value;
+}
+
+function optionalStrictBoolean(value: unknown, fieldName: string, defaultValue = false): boolean {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== 'boolean') {
+    throw new Error(`参数 ${fieldName} 必须为布尔值（true/false），禁止传入字符串或其他类型`);
+  }
+  return value;
 }
 
 export function createApiRouter(svc: WorkbenchServices): Router {
@@ -285,6 +306,134 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       const result = await svc.slackService.triggerCardPrReview(req.params.id);
       broadcast('card_updated', result.card);
       res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Feature 11: PR, CI, Review, Merge & Deployment Status ---
+  router.get('/cards/:id/pr-status', (req, res) => {
+    try {
+      const statuses = svc.prStatusService.listCardPrStatuses(req.params.id);
+      res.json({ statuses });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/pr-status/sync', async (req, res) => {
+    try {
+      const status = await svc.prStatusService.syncCardPrStatus(req.params.id, {
+        prUrl: typeof req.body?.pr_url === 'string' ? req.body.pr_url : undefined,
+      });
+      res.json({ status });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Feature 12: Resumable Code-Defined Workflows ---
+  router.get('/workflows', (req, res) => {
+    try {
+      res.json({
+        definitions: svc.workflowService.listDefinitions(),
+        runs: svc.workflowService.listRuns(req.query.cardId ? String(req.query.cardId) : undefined),
+      });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/workflows/runs', async (req, res) => {
+    try {
+      const run = await svc.workflowService.startRun({
+        workflowName: String(req.body?.workflow_name ?? ''),
+        cardId: typeof req.body?.card_id === 'string' ? req.body.card_id : null,
+        input: req.body?.input && typeof req.body.input === 'object' ? req.body.input : {},
+      });
+      res.status(201).json({ run });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/workflows/runs/:id', (req, res) => {
+    const run = svc.workflowService.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '工作流运行实例不存在' });
+      return;
+    }
+    res.json({ run });
+  });
+
+  router.post('/workflows/runs/:id/confirm', async (req, res) => {
+    try {
+      const approved = requireStrictBoolean(req.body?.approved, 'approved');
+      const run = await svc.workflowService.confirmStep(req.params.id, String(req.body?.step_id ?? ''), {
+        approved,
+        confirmedBy: typeof req.body?.confirmed_by === 'string' ? req.body.confirmed_by : '我',
+      });
+      res.json({ run });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/workflows/runs/:id/resume', async (req, res) => {
+    try {
+      const run = await svc.workflowService.resumeRun(req.params.id);
+      res.json({ run });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // --- Feature 13: Project Knowledge Drafts ---
+  router.get('/knowledge/drafts', (req, res) => {
+    try {
+      const drafts = svc.knowledgeService.listDrafts({
+        cardId: req.query.cardId ? String(req.query.cardId) : undefined,
+        status: req.query.status ? (String(req.query.status) as never) : undefined,
+      });
+      res.json({ drafts });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/cards/:id/knowledge-draft', (req, res) => {
+    try {
+      const allowIncomplete = optionalStrictBoolean(req.body?.allow_incomplete, 'allow_incomplete', false);
+      const draft = svc.knowledgeService.extractDraftFromCard(req.params.id, {
+        allowIncomplete,
+      });
+      res.status(201).json({ draft });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/knowledge/drafts/:id/publish', (req, res) => {
+    try {
+      const confirm = requireStrictBoolean(req.body?.confirm, 'confirm');
+      const overwrite = optionalStrictBoolean(req.body?.overwrite, 'overwrite', false);
+      const result = svc.knowledgeService.confirmAndPublishDraft(req.params.id, {
+        confirm,
+        confirmedBy: typeof req.body?.confirmed_by === 'string' ? req.body.confirmed_by : '我',
+        editedMarkdown: typeof req.body?.markdown_body === 'string' ? req.body.markdown_body : undefined,
+        targetPath: typeof req.body?.target_path === 'string' ? req.body.target_path : undefined,
+        overwrite,
+      });
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/knowledge/drafts/:id/dismiss', (req, res) => {
+    try {
+      const draft = svc.knowledgeService.dismissDraft(req.params.id);
+      res.json({ draft });
     } catch (err) {
       handleError(res, err);
     }
@@ -533,8 +682,95 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         parentSessionId: req.body.parent_session_id,
         modelId: req.body.model_id,
         reasoningEffort: req.body.reasoning_effort,
+        repoPaths: Array.isArray(req.body.repo_paths) ? req.body.repo_paths : undefined,
       });
       res.status(201).json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/standalone', async (req, res) => {
+    try {
+      const allowedKinds = new Set(['standalone', 'review', 'question']);
+      const kind = req.body.session_kind ?? 'standalone';
+      if (!allowedKinds.has(kind)) {
+        res.status(400).json({ error: `非法的独立会话类型：${String(kind)}` });
+        return;
+      }
+      const session = await svc.sessionService.startStandaloneSession({
+        title: typeof req.body.title === 'string' ? req.body.title : undefined,
+        sessionKind: kind,
+        cwd: typeof req.body.cwd === 'string' ? req.body.cwd : undefined,
+        repoPaths: Array.isArray(req.body.repo_paths) ? req.body.repo_paths : undefined,
+        modelId: typeof req.body.model_id === 'string' ? req.body.model_id : undefined,
+        reasoningEffort: typeof req.body.reasoning_effort === 'string' ? req.body.reasoning_effort : undefined,
+        permissionMode: req.body.permission_mode,
+        approvalMode: req.body.approval_mode,
+      });
+      res.status(201).json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/convert-to-card', (req, res) => {
+    try {
+      const result = svc.sessionService.convertStandaloneToCard(req.params.id, {
+        title: typeof req.body.title === 'string' ? req.body.title : undefined,
+        description: typeof req.body.description === 'string' ? req.body.description : undefined,
+        boardId: typeof req.body.board_id === 'string' ? req.body.board_id : undefined,
+        projectId: typeof req.body.project_id === 'string' ? req.body.project_id : undefined,
+        status: req.body.status,
+        priority: req.body.priority,
+        repoPaths: Array.isArray(req.body.repo_paths) ? req.body.repo_paths : undefined,
+        leaseOwner: typeof req.body.lease_owner === 'string' ? req.body.lease_owner : undefined,
+      });
+      broadcast('card_updated', result.card);
+      res.status(result.alreadyConverted ? 200 : 201).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/worktrees/ensure', (req, res) => {
+    try {
+      const result = svc.sessionService.ensureEditWorktrees(req.params.id, {
+        repoPaths: Array.isArray(req.body.repo_paths) ? req.body.repo_paths : undefined,
+        baseBranch: typeof req.body.base_branch === 'string' ? req.body.base_branch : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/worktrees/validate', (req, res) => {
+    try {
+      res.json(svc.sessionService.validateSessionWorktrees(req.params.id));
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/worktrees/recover', (req, res) => {
+    try {
+      res.json(svc.sessionService.recoverSessionWorktrees(req.params.id));
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/context', (req, res) => {
+    try {
+      const reqApproval =
+        req.query.approvalMode === 'ask' || req.query.approvalMode === 'auto' || req.query.approvalMode === 'full'
+          ? req.query.approvalMode
+          : undefined;
+      const context = svc.sessionService.inspectSessionContext(req.params.id, {
+        requestedApprovalMode: reqApproval,
+      });
+      res.json({ context });
     } catch (err) {
       handleError(res, err);
     }
@@ -684,7 +920,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         approvalMode: req.body?.approval_mode,
         leaseOwner: req.body?.lease_owner,
       });
-      const updatedCard = svc.cardService.getCard(result.session.card_id);
+      const updatedCard = result.session.card_id ? svc.cardService.getCard(result.session.card_id) : null;
       if (updatedCard) broadcast('card_updated', updatedCard);
       res.status(201).json(result);
     } catch (err) {

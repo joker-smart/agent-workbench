@@ -4,13 +4,16 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Eye,
   ExternalLink,
+  FolderPlus,
   GitBranch,
   GitFork,
   ImagePlus,
   Loader2,
   MessageSquareReply,
   Send,
+  ShieldAlert,
   Square,
   Terminal,
   Wrench,
@@ -22,6 +25,7 @@ import type {
   Attachment,
   Card,
   ProviderCapabilities,
+  SessionContextInspection,
   SessionEvent,
   SlackReplyDraftPayload,
 } from '@shared/types';
@@ -79,6 +83,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [forkingEventId, setForkingEventId] = useState<string | null>(null);
   const [replyDraftEdits, setReplyDraftEdits] = useState<Record<string, string>>({});
   const [replyDraftBusy, setReplyDraftBusy] = useState<Record<string, boolean>>({});
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [contextInspection, setContextInspection] = useState<SessionContextInspection | null>(null);
+  const [convertingToCard, setConvertingToCard] = useState(false);
   const [feedback, setFeedback] = useState<{ id: number; text: string; tone: 'info' | 'error' } | null>(null);
   const showFeedback = (text: string, tone: 'info' | 'error' = 'info') => {
     setFeedback({ id: Date.now() + Math.random(), text, tone });
@@ -398,6 +405,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
     const targetSessionId = session.id;
     const targetCardId = session.card_id;
+    if (!targetCardId) {
+      showFeedback('独立对话暂不支持卡片附件上传，请先一键转为任务卡片', 'error');
+      return;
+    }
     setUploadingImage(true);
     try {
       const uploaded: Attachment[] = [];
@@ -457,11 +468,15 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         .filter((s) => selectedSkills.includes(s.name))
         .map((s) => ({ name: s.name, path: s.path }));
 
+      const isReadOnlySend =
+        session.permission_mode === 'read_only' ||
+        session.session_kind === 'question' ||
+        session.session_kind === 'verify';
       const message = {
         text: textToSend,
         model_id: modelId,
         reasoning_effort: effort,
-        approval_mode: approvalMode,
+        approval_mode: isReadOnlySend ? undefined : approvalMode,
         skills: skillsPayload,
         images: imagesToSend.map((img) => img.storage_path),
         attachments: imagesToSend.map((img) => ({
@@ -553,6 +568,43 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     }
   };
 
+  const handleToggleInspector = async () => {
+    const nextOpen = !inspectorOpen;
+    setInspectorOpen(nextOpen);
+    if (nextOpen && session) {
+      try {
+        const res = await api.getSessionContext(session.id, approvalMode);
+        setContextInspection(res.context);
+      } catch (err) {
+        showFeedback(`加载上下文检查器失败：${(err as Error).message}`, 'error');
+      }
+    }
+  };
+
+  const handleConvertToCard = async () => {
+    if (!session || convertingToCard) return;
+    setConvertingToCard(true);
+    try {
+      const res = await api.convertSessionToCard(session.id);
+      showFeedback(
+        res.alreadyConverted ? `已关联任务卡片：${res.card.title}` : `已一键转为任务卡片：${res.card.title}`,
+        'info'
+      );
+      onSelectSession?.(res.session);
+      onRefreshAll();
+    } catch (err) {
+      showFeedback(`转换任务失败：${(err as Error).message}`, 'error');
+    } finally {
+      setConvertingToCard(false);
+    }
+  };
+
+  const isReadOnlySession =
+    session.permission_mode === 'read_only' ||
+    session.session_kind === 'question' ||
+    session.session_kind === 'verify';
+  const sessionDisplayTitle = card?.title ?? session.title ?? session.card_id ?? '自由对话';
+
   return (
     <aside className="session-pane" aria-label="当前 Codex 会话">
       {onResizeStart && (
@@ -577,15 +629,57 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
               }}
-              title={card?.title ?? session.card_id}
+              title={sessionDisplayTitle}
             >
-              {card?.title ?? session.card_id}
+              {sessionDisplayTitle}
             </span>
             {sessionNumber(card, session.id)}
+            {isReadOnlySession && (
+              <span
+                style={{
+                  fontSize: 11,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: '#EFF6FF',
+                  color: '#1D4ED8',
+                  fontWeight: 600,
+                  flexShrink: 0,
+                }}
+              >
+                只读模式
+              </span>
+            )}
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-            {card?.status === 'in_progress' && (
+            {session.session_kind === 'standalone' && !session.card_id && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ minHeight: 28, fontSize: 12, padding: '0 8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                disabled={convertingToCard}
+                title="保留完整对话历史，一键转为任务卡片"
+                onClick={() => void handleConvertToCard()}
+              >
+                <FolderPlus size={13} />
+                <span>{convertingToCard ? '转换中...' : '转为任务'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              style={{
+                width: 32,
+                height: 32,
+                color: inspectorOpen ? 'var(--color-primary)' : 'var(--color-text-secondary)',
+              }}
+              title="上下文检查器（已脱敏）"
+              aria-label="上下文检查器"
+              onClick={() => void handleToggleInspector()}
+            >
+              <Eye size={15} />
+            </button>
+            {card?.status === 'in_progress' && session.session_kind === 'work' && (
               <button
                 className="icon-btn"
                 style={{ width: 32, height: 32, color: 'var(--color-purple)' }}
@@ -614,6 +708,112 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--color-text-tertiary)' }}>
             <GitBranch size={12} />
             <span>{session.branch}</span>
+          </div>
+        )}
+
+        {inspectorOpen && contextInspection && (
+          <div
+            style={{
+              marginTop: 8,
+              padding: 10,
+              borderRadius: 8,
+              background: 'var(--color-surface-muted)',
+              border: '1px solid var(--color-border)',
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              maxHeight: 220,
+              overflowY: 'auto',
+            }}
+            aria-label="脱敏上下文检查器"
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 600 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <ShieldAlert size={13} color="var(--color-primary)" />
+                <span>上下文检查器（已脱敏）</span>
+              </span>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                {contextInspection.session_kind} · {contextInspection.settings.effective_sandbox_policy}
+              </span>
+            </div>
+            <div>
+              <strong>模型：</strong>
+              <span className="mono">
+                请求 {contextInspection.settings.requested_model_id ?? '-'} → 生效 {contextInspection.settings.effective_model_id ?? '-'}
+              </span>
+              {contextInspection.settings.model_overridden && (
+                <span style={{ color: '#B45309', marginLeft: 4 }}>（已覆盖）</span>
+              )}
+              {' · '}
+              <strong>推理：</strong>
+              <span className="mono">
+                请求 {contextInspection.settings.requested_reasoning_effort ?? '-'} → 生效 {contextInspection.settings.effective_reasoning_effort ?? '-'}
+              </span>
+              {contextInspection.settings.reasoning_overridden && (
+                <span style={{ color: '#B45309', marginLeft: 4 }}>（已覆盖）</span>
+              )}
+            </div>
+            <div>
+              <strong>审批策略：</strong>
+              <span className="mono">{contextInspection.settings.effective_approval_policy}</span>
+              {' · '}
+              <strong>工具：</strong>
+              <span className="mono">
+                {contextInspection.tools.workbench_tools.length > 0
+                  ? contextInspection.tools.workbench_tools.join(', ')
+                  : '原生 Codex 工具'}
+                {contextInspection.tools.mcp_servers.length > 0
+                  ? ` + MCP(${contextInspection.tools.mcp_servers.join(',')})`
+                  : ''}
+              </span>
+            </div>
+            <div>
+              <strong>仓库 / Worktree：</strong>
+              <span className="mono">
+                {contextInspection.repos.bound_repos.length > 0
+                  ? contextInspection.repos.bound_repos.join(', ')
+                  : contextInspection.repos.cwd ?? '-'}
+              </span>
+              {contextInspection.repos.worktree_bindings.length > 0 && (
+                <div className="mono" style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginTop: 2 }}>
+                  Worktrees: {contextInspection.repos.worktree_bindings.map((b) => `${b.branch} (${b.status})`).join(' | ')}
+                </div>
+              )}
+            </div>
+            {contextInspection.workbench_additions.map((add, i) => (
+              <details key={i}>
+                <summary style={{ cursor: 'pointer', color: 'var(--color-text-secondary)' }}>
+                  {add.label}
+                  {add.redactions_count > 0 ? `（已脱敏 ${add.redactions_count} 处）` : ''}
+                </summary>
+                <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0 0', fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                  {add.content}
+                </pre>
+              </details>
+            ))}
+            {contextInspection.turn_injections.length > 0 && (
+              <details open>
+                <summary style={{ cursor: 'pointer', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
+                  每轮实际注入记录 ({contextInspection.turn_injections.length} 轮)
+                </summary>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                  {contextInspection.turn_injections.map((turn, idx) => (
+                    <details key={turn.sequence} style={{ paddingLeft: 8, borderLeft: '2px solid var(--color-border)' }}>
+                      <summary style={{ cursor: 'pointer', fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                        第 {idx + 1} 轮（#{turn.sequence}）·{' '}
+                        {turn.injected_context
+                          ? `实际注入 ${turn.injected_chars} 字符${turn.redactions_count > 0 ? `（已脱敏 ${turn.redactions_count} 处）` : ''}`
+                          : '本轮无额外工作台注入'}
+                      </summary>
+                      <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0 0', fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                        {turn.injected_context ?? '（无额外注入，仅发送用户原始消息）'}
+                      </pre>
+                    </details>
+                  ))}
+                </div>
+              </details>
+            )}
           </div>
         )}
       </div>
@@ -1343,26 +1543,37 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 ))}
               </select>
 
-              <select
-                className="codex-inline-select"
-                aria-label="操作批准策略"
-                title="操作批准策略（修改后自动记住并应用于所有会话）"
-                value={approvalMode}
-                style={
-                  approvalMode === 'full'
-                    ? { color: '#9A3412', backgroundColor: '#FFF7ED' }
-                    : undefined
-                }
-                onChange={(e) => {
-                  const next = e.target.value as ApprovalMode;
-                  setApprovalMode(next);
-                  window.localStorage.setItem('workbench:approval_mode', next);
-                }}
-              >
-                <option value="full">完全访问</option>
-                <option value="auto">帮我批准（工作区可写）</option>
-                <option value="ask">请求批准</option>
-              </select>
+              {isReadOnlySession ? (
+                <span
+                  className="codex-inline-select"
+                  aria-label="操作批准策略"
+                  title="当前为只读会话，已强制锁定只读权限"
+                  style={{ color: '#1D4ED8', backgroundColor: '#EFF6FF', cursor: 'default' }}
+                >
+                  只读（禁止写入）
+                </span>
+              ) : (
+                <select
+                  className="codex-inline-select"
+                  aria-label="操作批准策略"
+                  title="操作批准策略（修改后自动记住并应用于所有会话）"
+                  value={approvalMode}
+                  style={
+                    approvalMode === 'full'
+                      ? { color: '#9A3412', backgroundColor: '#FFF7ED' }
+                      : undefined
+                  }
+                  onChange={(e) => {
+                    const next = e.target.value as ApprovalMode;
+                    setApprovalMode(next);
+                    window.localStorage.setItem('workbench:approval_mode', next);
+                  }}
+                >
+                  <option value="full">完全访问</option>
+                  <option value="auto">帮我批准（工作区可写）</option>
+                  <option value="ask">请求批准</option>
+                </select>
+              )}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

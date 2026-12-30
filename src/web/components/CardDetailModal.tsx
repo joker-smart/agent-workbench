@@ -20,8 +20,10 @@ import type {
   Card,
   CardEvent,
   CoreStatus,
+  KnowledgeDraft,
   Priority,
   ProviderCapabilities,
+  PrStatusSnapshot,
   RepoIndexEntry,
 } from '@shared/types';
 import { formatDisplayTime } from '@shared/time';
@@ -84,9 +86,16 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [savingContent, setSavingContent] = useState(false);
   const [allRepos, setAllRepos] = useState<RepoIndexEntry[]>([]);
   const [selectedRepoPaths, setSelectedRepoPaths] = useState<string[]>([]);
+  const [startPermissionMode, setStartPermissionMode] = useState<'local_edit' | 'local_analysis'>('local_edit');
   const [matchedMap, setMatchedMap] = useState<Map<string, string[]>>(new Map());
   const [statusError, setStatusError] = useState<string | null>(null);
   const [reasonPromptStatus, setReasonPromptStatus] = useState<'blocked' | 'canceled' | null>(null);
+  const [knowledgeDrafts, setKnowledgeDrafts] = useState<KnowledgeDraft[]>([]);
+  const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
+  const [draftTargetPaths, setDraftTargetPaths] = useState<Record<string, string>>({});
+  const [knowledgeBusy, setKnowledgeBusy] = useState(false);
+  const [prStatuses, setPrStatuses] = useState<PrStatusSnapshot[]>([]);
+  const [syncingPrStatus, setSyncingPrStatus] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const descriptionBoxRef = useRef<HTMLDivElement>(null);
@@ -99,12 +108,18 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     if (!targetCardId) return;
     const seq = ++loadSeqRef.current;
     try {
-      const res = await api.getCardDetail(targetCardId);
+      const [res, draftsRes, prStatusRes] = await Promise.all([
+        api.getCardDetail(targetCardId),
+        api.getKnowledgeDrafts(targetCardId).catch(() => ({ drafts: [] })),
+        api.getCardPrStatuses(targetCardId).catch(() => ({ statuses: [] })),
+      ]);
       if (seq !== loadSeqRef.current) return;
       setCard(res.card);
       setEvents(res.events);
       setSessions(res.sessions);
       setAttachments(res.attachments);
+      setKnowledgeDrafts(draftsRes.drafts);
+      setPrStatuses(prStatusRes.statuses);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setStatusError((err as Error).message);
@@ -306,11 +321,28 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     setStartingSession(true);
     setStatusError(null);
     try {
+      const isEditMode = startPermissionMode === 'local_edit';
+      if (!isEditMode) {
+        // P0 Fix: Read-only discussion creates a strictly read_only question session:
+        // - 0 worktrees created
+        // - card stays in its original status (e.g. planned -> planned)
+        // - read_only sandbox & approval policy strictly enforced (never full / danger-full-access)
+        const res = await api.createQuestionSession(card.id, {
+          session_kind: 'question',
+          repo_paths: selectedRepoPaths,
+        });
+        setStartRequest(null);
+        await loadDetail();
+        onRefreshBoard();
+        onSelectSession(res.session);
+        onClose();
+        return;
+      }
       const savedApproval = window.localStorage.getItem('workbench:approval_mode') || 'full';
       const res = await api.startWorkSession(card.id, {
         ...startRequest,
         repo_paths: selectedRepoPaths,
-        skip_worktree: true,
+        skip_worktree: false,
         permission_mode: 'local_edit',
         approval_mode: savedApproval,
       });
@@ -510,7 +542,33 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
               <div>
                 <div style={{ fontWeight: 600 }}>选择{startRequest.create_new ? '新会话' : '本次会话'}关联的仓库（支持多选）</div>
                 <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 2 }}>
-                  已按任务内容智能勾选关联仓库；可随时增减，也可全部不选直接开聊。Worktree 策略由设置中的内置提示词统一控制。
+                  {startPermissionMode === 'local_edit'
+                    ? '本地编辑模式：启动时将自动为每个已选仓库创建并绑定独立 Git Worktree，避免并发改代码冲突。'
+                    : '只读讨论模式：仅分析与讨论，不自动创建 Worktree。'}
+                </div>
+                <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className={`pill ${startPermissionMode === 'local_edit' ? 'pill-p2' : 'pill-muted'}`}
+                    style={{
+                      padding: '4px 10px',
+                      border: startPermissionMode === 'local_edit' ? '1px solid var(--color-primary)' : '1px solid var(--color-border-strong)',
+                    }}
+                    onClick={() => setStartPermissionMode('local_edit')}
+                  >
+                    本地编辑（自动创建独立 Worktree）
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill ${startPermissionMode === 'local_analysis' ? 'pill-p2' : 'pill-muted'}`}
+                    style={{
+                      padding: '4px 10px',
+                      border: startPermissionMode === 'local_analysis' ? '1px solid var(--color-primary)' : '1px solid var(--color-border-strong)',
+                    }}
+                    onClick={() => setStartPermissionMode('local_analysis')}
+                  >
+                    仅只读讨论（不创建 Worktree）
+                  </button>
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
@@ -593,6 +651,210 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   <div style={{ fontSize: 14, color: 'var(--color-text-tertiary)' }}>暂无详细描述</div>
                 )}
               </div>
+
+              {/* Feature 11: PR 4-stage Status Strip */}
+              {cardPrUrl && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-surface-muted)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>PR 交付状态跟踪（Checks / Approval / Merge / Deploy）</span>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: 26, fontSize: 12, padding: '0 8px' }}
+                      disabled={syncingPrStatus}
+                      onClick={async () => {
+                        setSyncingPrStatus(true);
+                        setStatusError(null);
+                        try {
+                          await api.syncCardPrStatus(card.id, cardPrUrl);
+                          await loadDetail();
+                        } catch (err) {
+                          setStatusError((err as Error).message);
+                        } finally {
+                          setSyncingPrStatus(false);
+                        }
+                      }}
+                    >
+                      {syncingPrStatus ? '同步中...' : '同步 PR 状态'}
+                    </button>
+                  </div>
+                  {prStatuses[0] ? (
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+                      <span className="pill pill-muted">CI: {prStatuses[0].checks_status}</span>
+                      <span className="pill pill-muted">Review: {prStatuses[0].approval_status}</span>
+                      <span className="pill pill-muted">合并: {prStatuses[0].merge_status}</span>
+                      <span className="pill pill-muted">
+                        部署: {prStatuses[0].deployment_status}
+                        {prStatuses[0].deployment_env ? ` (${prStatuses[0].deployment_env})` : ''}
+                      </span>
+                      {prStatuses[0].head_sha && (
+                        <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>
+                          SHA {prStatuses[0].head_sha.slice(0, 7)}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>尚未同步，点击右上角拉取当前提交状态。</div>
+                  )}
+                </div>
+              )}
+
+              {/* Feature 13: Project Knowledge Draft Extraction & Confirmation UI */}
+              {(card.status === 'done' || knowledgeDrafts.length > 0) && (
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: 8,
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-surface-muted)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                  aria-label="项目知识沉淀"
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>项目知识沉淀（需人工确认发布）</div>
+                      <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+                        从已完成任务中提取来源、决策、证据与遗留问题，确认后才可发布。
+                      </div>
+                    </div>
+                    {card.status === 'done' && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ minHeight: 30, fontSize: 12, padding: '0 10px' }}
+                        disabled={knowledgeBusy}
+                        onClick={async () => {
+                          setKnowledgeBusy(true);
+                          setStatusError(null);
+                          try {
+                            await api.extractKnowledgeDraft(card.id);
+                            await loadDetail();
+                          } catch (err) {
+                            setStatusError((err as Error).message);
+                          } finally {
+                            setKnowledgeBusy(false);
+                          }
+                        }}
+                      >
+                        {knowledgeBusy ? '提取中...' : '提取知识草稿'}
+                      </button>
+                    )}
+                  </div>
+
+                  {knowledgeDrafts.map((draft) => {
+                    const editableBody = draftEdits[draft.id] ?? draft.markdown_body;
+                    const targetPath = draftTargetPaths[draft.id] ?? '';
+                    const isDraft = draft.status === 'draft';
+                    return (
+                      <div
+                        key={draft.id}
+                        style={{
+                          padding: 10,
+                          borderRadius: 6,
+                          background: 'var(--color-surface)',
+                          border: '1px solid var(--color-border)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+                          <strong>{draft.title}</strong>
+                          <span className="pill pill-muted">
+                            {draft.status === 'published' ? '已发布' : draft.status === 'dismissed' ? '已废弃' : '待确认草稿'}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                          来源 {draft.sources.length} · 决策 {draft.decisions.length} · 证据 {draft.evidence.length} · 遗留 {draft.open_issues.length}
+                        </div>
+                        {isDraft ? (
+                          <>
+                            <textarea
+                              className="composer-textarea"
+                              aria-label="知识草稿正文"
+                              style={{ minHeight: 110, fontSize: 12 }}
+                              value={editableBody}
+                              onChange={(e) => setDraftEdits((prev) => ({ ...prev, [draft.id]: e.target.value }))}
+                            />
+                            <input
+                              className="input-control"
+                              aria-label="可选本地发布路径"
+                              placeholder="可选：本地导出文件路径（不填则仅在工作台确认归档，不会覆盖已有文件）"
+                              style={{ fontSize: 12 }}
+                              value={targetPath}
+                              onChange={(e) => setDraftTargetPaths((prev) => ({ ...prev, [draft.id]: e.target.value }))}
+                            />
+                            <div style={{ display: 'flex', gap: 8 }}>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                style={{ minHeight: 28, fontSize: 12 }}
+                                disabled={knowledgeBusy}
+                                onClick={async () => {
+                                  setKnowledgeBusy(true);
+                                  setStatusError(null);
+                                  try {
+                                    await api.publishKnowledgeDraft(draft.id, {
+                                      confirm: true,
+                                      markdown_body: editableBody,
+                                      target_path: targetPath.trim() || undefined,
+                                    });
+                                    await loadDetail();
+                                  } catch (err) {
+                                    setStatusError((err as Error).message);
+                                  } finally {
+                                    setKnowledgeBusy(false);
+                                  }
+                                }}
+                              >
+                                确认发布
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ minHeight: 28, fontSize: 12 }}
+                                disabled={knowledgeBusy}
+                                onClick={async () => {
+                                  setKnowledgeBusy(true);
+                                  setStatusError(null);
+                                  try {
+                                    await api.dismissKnowledgeDraft(draft.id);
+                                    await loadDetail();
+                                  } catch (err) {
+                                    setStatusError((err as Error).message);
+                                  } finally {
+                                    setKnowledgeBusy(false);
+                                  }
+                                }}
+                              >
+                                废弃草稿
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                            {draft.published_at ? `发布时间：${formatDisplayTime(draft.published_at)}` : '已废弃'}
+                            {draft.published_path ? ` · 路径：${draft.published_path}` : ''}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Append-only Event Timeline */}
               <div>

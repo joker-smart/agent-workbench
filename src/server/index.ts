@@ -10,10 +10,13 @@ import { BoardService } from './services/board-service.js';
 import { CardService, VersionConflictError } from './services/card-service.js';
 import { CodexAppServerProvider } from './services/codex-provider.js';
 import { KeychainService } from './services/keychain.js';
+import { KnowledgeService } from './services/knowledge-service.js';
+import { PrStatusService } from './services/pr-status-service.js';
 import { SessionService } from './services/session-service.js';
 import { SlackService } from './services/slack-service.js';
 import { UsageService } from './services/usage-service.js';
 import { WebhookService } from './services/webhook-service.js';
+import { WorkflowService } from './services/workflow-service.js';
 import { WorktreeService } from './services/worktree-service.js';
 import { createApiRouter, WorkbenchServices } from './routes/api.js';
 
@@ -31,8 +34,14 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   const codexProvider = new CodexAppServerProvider();
   const sessionService = new SessionService(wbDb, cardService, boardService, worktreeService, codexProvider);
   const slackService = new SlackService(wbDb, cardService, boardService, keychain, codexProvider, sessionService);
+  if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    slackService.enableDefaultCodeCollector();
+  }
   const usageService = new UsageService(wbDb);
   const webhookService = new WebhookService(wbDb, config);
+  const prStatusService = new PrStatusService(wbDb, cardService);
+  const workflowService = new WorkflowService(wbDb);
+  const knowledgeService = new KnowledgeService(wbDb, cardService, config);
 
   const services: WorkbenchServices = {
     config,
@@ -46,6 +55,9 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
     slackService,
     usageService,
     webhookService,
+    prStatusService,
+    workflowService,
+    knowledgeService,
   };
 
   const app = express();
@@ -158,7 +170,9 @@ if (isDirectRun) {
   services.wbDb.db.exec(
     "UPDATE slack_scan_runs SET status = 'failed', finished_at = COALESCE(finished_at, started_at), error_message = COALESCE(error_message, '服务重启中断') WHERE status = 'running';"
   );
+  services.workflowService.reconcileStaleRunningRuns();
   services.slackService.startScheduler();
+  services.prStatusService.startAutoSync();
   services.codexProvider.connectAndProbe().catch(() => {
     // fallback handled inside provider
   });
@@ -174,6 +188,7 @@ if (isDirectRun) {
     if (shuttingDown) return;
     shuttingDown = true;
     services.slackService.stopScheduler();
+    services.prStatusService.stopAutoSync();
     services.codexProvider.disconnect();
     const forceTimer = setTimeout(() => {
       try {

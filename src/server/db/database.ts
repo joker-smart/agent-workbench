@@ -9,7 +9,7 @@ import { DEFAULT_AUTO_TRANSITIONS, DEFAULT_BOARD_COLUMNS } from '../../shared/st
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 export class WorkbenchDatabase {
   public readonly db: DatabaseSync;
@@ -67,6 +67,11 @@ export class WorkbenchDatabase {
     const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
     const checksum = crypto.createHash('sha256').update(schemaSql).digest('hex');
 
+    const needsFkOff = currentVersion > 0 && currentVersion < 5;
+    if (needsFkOff) {
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+    }
+
     try {
       this.db.exec('BEGIN IMMEDIATE;');
       this.db.exec(schemaSql);
@@ -99,17 +104,116 @@ export class WorkbenchDatabase {
         }
       }
 
+      // Upgrade to v5: allow nullable card_id on agent_sessions for standalone Codex chat,
+      // and add title, worktree_bindings_json, requested_model_id, requested_reasoning_effort.
+      if (currentVersion > 0 && currentVersion < 5) {
+        const cols = this.db.prepare('PRAGMA table_info(agent_sessions)').all() as Array<{
+          name: string;
+          notnull: number;
+        }>;
+        const cardIdCol = cols.find((c) => c.name === 'card_id');
+        const colNames = new Set(cols.map((c) => c.name));
+        if (cardIdCol?.notnull === 1 || !colNames.has('worktree_bindings_json')) {
+          this.db.exec('PRAGMA foreign_keys = OFF;');
+          this.db.exec(`
+            CREATE TABLE agent_sessions_v5 (
+              id TEXT PRIMARY KEY,
+              card_id TEXT REFERENCES cards(id),
+              title TEXT,
+              session_kind TEXT NOT NULL,
+              parent_session_id TEXT REFERENCES agent_sessions(id),
+              agent_type TEXT NOT NULL DEFAULT 'codex',
+              cwd TEXT,
+              worktree_path TEXT,
+              worktree_bindings_json TEXT NOT NULL DEFAULT '[]',
+              branch TEXT,
+              base_branch TEXT,
+              base_commit_sha TEXT,
+              status TEXT NOT NULL,
+              provider_session_id TEXT,
+              provider_thread_id TEXT,
+              provider_version TEXT,
+              model_profile_id TEXT,
+              model_id TEXT,
+              requested_model_id TEXT,
+              reasoning_effort TEXT,
+              requested_reasoning_effort TEXT,
+              permission_profile_id TEXT,
+              task_context_snapshot_id TEXT,
+              context_snapshot_sequence INTEGER,
+              last_event_sequence INTEGER NOT NULL DEFAULT 0,
+              last_message_at TEXT,
+              last_seen_at TEXT,
+              permission_mode TEXT NOT NULL DEFAULT 'read_only',
+              write_lease_owner TEXT,
+              write_lease_expires_at TEXT,
+              failure_reason TEXT,
+              recovery_status TEXT NOT NULL DEFAULT 'none',
+              recovery_reason TEXT,
+              unread_count INTEGER NOT NULL DEFAULT 0,
+              pinned INTEGER NOT NULL DEFAULT 0,
+              archived INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              closed_at TEXT,
+              close_reason TEXT
+            );
+          `);
+          const titleExpr = colNames.has('title') ? 'title' : 'NULL';
+          const wtBindingsExpr = colNames.has('worktree_bindings_json') ? 'worktree_bindings_json' : "'[]'";
+          const reqModelExpr = colNames.has('requested_model_id') ? 'requested_model_id' : 'model_id';
+          const reqEffortExpr = colNames.has('requested_reasoning_effort') ? 'requested_reasoning_effort' : 'reasoning_effort';
+          const pinnedExpr = colNames.has('pinned') ? 'pinned' : '0';
+          const archivedExpr = colNames.has('archived') ? 'archived' : '0';
+          this.db.exec(`
+            INSERT INTO agent_sessions_v5 (
+              id, card_id, title, session_kind, parent_session_id, agent_type, cwd, worktree_path,
+              worktree_bindings_json, branch, base_branch, base_commit_sha, status,
+              provider_session_id, provider_thread_id, provider_version, model_profile_id,
+              model_id, requested_model_id, reasoning_effort, requested_reasoning_effort,
+              permission_profile_id, task_context_snapshot_id, context_snapshot_sequence,
+              last_event_sequence, last_message_at, last_seen_at, permission_mode,
+              write_lease_owner, write_lease_expires_at, failure_reason, recovery_status,
+              recovery_reason, unread_count, pinned, archived, created_at, closed_at, close_reason
+            )
+            SELECT
+              id, card_id, ${titleExpr}, session_kind, parent_session_id, agent_type, cwd, worktree_path,
+              ${wtBindingsExpr}, branch, base_branch, base_commit_sha, status,
+              provider_session_id, provider_thread_id, provider_version, model_profile_id,
+              model_id, ${reqModelExpr}, reasoning_effort, ${reqEffortExpr},
+              permission_profile_id, task_context_snapshot_id, context_snapshot_sequence,
+              last_event_sequence, last_message_at, last_seen_at, permission_mode,
+              write_lease_owner, write_lease_expires_at, failure_reason, recovery_status,
+              recovery_reason, unread_count, ${pinnedExpr}, ${archivedExpr}, created_at, closed_at, close_reason
+            FROM agent_sessions;
+          `);
+          this.db.exec('DROP TABLE agent_sessions;');
+          this.db.exec('ALTER TABLE agent_sessions_v5 RENAME TO agent_sessions;');
+          this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_card ON agent_sessions(card_id);');
+          this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_status ON agent_sessions(status);');
+        }
+      }
+
       this.db
         .prepare(
           'INSERT OR REPLACE INTO schema_migrations (version, name, applied_at, checksum) VALUES (?, ?, ?, ?)'
         )
-        .run(CURRENT_SCHEMA_VERSION, 'v4_api_usage_snapshots', nowUtcIso(), checksum);
+        .run(CURRENT_SCHEMA_VERSION, 'v6_pr_status_workflows_and_knowledge_drafts', nowUtcIso(), checksum);
       this.db.exec('COMMIT;');
+      if (needsFkOff) {
+        this.db.exec('PRAGMA foreign_keys = ON;');
+      }
     } catch (err) {
       try {
         this.db.exec('ROLLBACK;');
       } catch {
         // ignore
+      }
+      if (needsFkOff) {
+        try {
+          this.db.exec('PRAGMA foreign_keys = ON;');
+        } catch {
+          // ignore
+        }
       }
       throw new Error(`Schema 迁移失败，已保留原数据库：${(err as Error).message}`);
     }

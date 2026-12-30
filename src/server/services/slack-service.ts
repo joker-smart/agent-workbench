@@ -9,6 +9,12 @@ import { CodexAppServerProvider } from './codex-provider.js';
 import { KeychainService } from './keychain.js';
 import type { SessionService } from './session-service.js';
 import { discoverSlackMcpInfo, SLACK_READ_ONLY } from './slack-mcp-discovery.js';
+import {
+  createCodexSlackMcpInvoker,
+  createDirectHttpSlackMcpInvoker,
+  SlackCollector,
+  SlackMcpToolInvoker,
+} from './slack-collector.js';
 
 export const REDACTION_RULE_VERSION = 'v1.0';
 
@@ -75,9 +81,56 @@ export interface AutomatedPrReviewResult {
   head_sha?: string | null;
   base_sha?: string | null;
   diff_mode?: 'full' | 'incremental' | 'partial';
+  preloaded_files?: string[];
   reviewed_files?: string[];
   omitted_files?: string[];
+  unresolved_files?: string[];
+  carried_unresolved_files?: string[];
   skipped_low_signal_files?: string[];
+  baseline_changed?: boolean;
+}
+
+export interface PrReviewHistoryState {
+  head_sha: string | null;
+  base_sha: string | null;
+  verdict: string | null;
+  preloaded_files: string[];
+  reviewed_files: string[];
+  omitted_files: string[];
+  unresolved_files: string[];
+  skipped_low_signal_files: string[];
+}
+
+export interface PrContextFetchResult {
+  ok: boolean;
+  meta: string;
+  diff: string;
+  headSha: string | null;
+  baseSha: string | null;
+  isIncremental: boolean;
+  baselineChanged?: boolean;
+  error?: string;
+}
+
+export type SlackScanErrorKind = 'malformed' | 'timeout' | 'outage' | 'rate_limited' | 'incomplete' | 'unknown';
+
+export class SlackScanError extends Error {
+  public readonly kind: SlackScanErrorKind;
+  public readonly retryable: boolean;
+
+  constructor(kind: SlackScanErrorKind, message: string, retryable = false) {
+    super(message);
+    this.name = 'SlackScanError';
+    this.kind = kind;
+    this.retryable = retryable;
+  }
+}
+
+export interface SlackMcpFetchOutcome {
+  status: 'ok' | 'incomplete';
+  messages: IncomingSlackMessage[];
+  incomplete_channels: string[];
+  warning?: string;
 }
 
 const PR_URL_REGEX = /https?:\/\/[^\s<>|)]+(?:\/pull\/\d+|\/-\/merge_requests\/\d+)/i;
@@ -85,10 +138,189 @@ const GENERAL_URL_REGEX = /https?:\/\/[^\s<>|)\]"'，。；！？）】]+/gi;
 const PR_REVIEW_INTENT_REGEX = /(review|cr|code\s*review|看一下\s*pr|帮忙看下|审核|看下这个\s*pr|看下\s*mr|approve|lgtm|合入前|再看下|已修改|已修复|重新看|updated|fixed)/i;
 const WAITING_FOR_OTHERS_REGEX = /(请大家|麻烦大家|帮忙|请|已提(?:交)?\s*(?:pr|mr|代码)|提了\s*(?:pr|mr)|等待?\s*(?:review|审核|确认|回复|审批|合入)|review\s*一下|看下\s*(?:pr|mr|代码)|code\s*review|cr\s*一下)/i;
 const USER_DONE_INTENT_REGEX = /(?:^|[\s,，。.:：])(?:已完成|已审批|已审核通过|已通过|已批准|已处理(?:完|完毕)?|已解决|已关闭|已合入|已合并|已\s*approve|approved|merged|done|lgtm|搞定了?|弄好了?)(?=$|[\s,，。.!！?？~～])/i;
-const USER_NOT_DONE_REGEX = /(未完成|还没完成|不要完成|别关闭|先别关|暂未完成|未通过|还没好|不算完成)/i;
+const USER_NOT_DONE_REGEX =
+  /(?:未完成|还没完成|不要完成|别关闭|先别关|暂未完成|未通过|还没好|不算完成|还没(?:开始|做|测|测试|联调|验收|发布|上线|部署|处理|合入|合并|提交)|尚未(?:开始|完成|测试|联调|发布|合入)|未(?:开始|测试|联调|发布|合入|上线)|not\s+done|incomplete|not\s+finished|not\s+started|haven'?t\s+started|pending\s+(?:test|qa|review|deploy))/i;
+const PARTIAL_COMPLETION_REGEX =
+  /(?:剩下的|其余的|后面再|后续再|明天再|明天继续|明天处理|明天做|待续|先完成.*(?:部分|第一|第1|一半|阶段|一项)|完成了?(?:第一|第1|前半|部分|一半|一项|这一步)|(?:第一|第1|前)(?:项|个|步|部分|阶段|张|条).*(?:已完成|完成|好了|搞定|弄好|done)|还有.*(?:没做|没完|未完成|待处理|需要|要做|明天|后续)|(?:开发|后端|前端|接口|代码|联调|文档|方案)\s*(?:部分)?(?:已完成|完成|搞定|弄好|done).*(?:测试|联调|前端|后端|验收|部署|发布|上线|文档|review|待|还)|(?:待|还需|需要|准备)(?:测试|联调|验收|发布|上线|部署)|(?:part\s*1|first\s*(?:item|part|step|one)|remaining\s*(?:work|items?|part|tasks?)?|rest\s*(?:of\s+the\s+work|is|will\s+be)?\s*(?:tomorrow|later|next)|continue\s+tomorrow|follow[- ]?up\s+tomorrow|partially\s+done|half\s+done))/i;
 const PR_CLOSING_NOISE_REGEX = /^(?:已合并|merged|已\s*approve|approved|thanks|谢谢|辛苦了?|done|closed|已合入)[!！。.\s]*$/i;
 const CC_PREFIX_REGEX = /^\s*(?:cc|抄送|fyi|知会)\s*[:：,\s]/i;
 const BURST_MERGE_WINDOW_SECONDS = 120;
+const GIT_SHA_REGEX = /^[0-9a-f]{7,40}$/i;
+
+export function isValidGitSha(sha: string | null | undefined): boolean {
+  return typeof sha === 'string' && GIT_SHA_REGEX.test(sha.trim());
+}
+
+export function compareSlackTs(a: string, b: string): number {
+  const sa = String(a ?? '').trim();
+  const sb = String(b ?? '').trim();
+  if (sa === sb) return 0;
+  const pa = sa.split('.');
+  const pb = sb.split('.');
+  const secA = Number.parseInt(pa[0] || '0', 10);
+  const secB = Number.parseInt(pb[0] || '0', 10);
+  if (Number.isFinite(secA) && Number.isFinite(secB) && secA !== secB) {
+    return secA < secB ? -1 : 1;
+  }
+  const fracA = (pa[1] || '0').padEnd(6, '0').slice(0, 6);
+  const fracB = (pb[1] || '0').padEnd(6, '0').slice(0, 6);
+  if (fracA !== fracB) return fracA < fracB ? -1 : 1;
+  return sa < sb ? -1 : 1;
+}
+
+export function isVerifiedCurrentUser(
+  msg: Pick<IncomingSlackMessage, 'sender_id' | 'sender_name' | 'from_user' | 'is_bot'>,
+  cfg: Pick<SlackScanConfig, 'user_id' | 'user_handle' | 'user_display_name'>
+): boolean {
+  if (msg.is_bot) return false;
+  const configuredUserId = cfg.user_id?.trim();
+  const senderId = msg.sender_id?.trim();
+  if (configuredUserId && senderId && senderId !== 'unknown') {
+    return senderId === configuredUserId;
+  }
+  if (msg.from_user === true) return true;
+  if (msg.from_user === false) return false;
+  const senderName = msg.sender_name?.trim().toLowerCase();
+  if (!senderName || senderName === 'unknown' || senderName === 'slack user') return false;
+  const candidates = [cfg.user_display_name, cfg.user_handle]
+    .map((s) => (s ?? '').trim().toLowerCase())
+    .filter(Boolean);
+  return candidates.includes(senderName);
+}
+
+export function evaluateSlackCompletionDecision(params: {
+  text: string;
+  item: Pick<StructuredSlackSummaryItem, 'item_type' | 'summary' | 'next_step' | 'suggested_status' | 'status_reason'>;
+  isFromCurrentUser: boolean;
+}): { decision: 'done' | 'blocked' | 'progress_only' | 'none'; reason: string } {
+  const combined = `${params.text}\n${params.item.summary}\n${params.item.next_step}`;
+  const isNegatedDone = USER_NOT_DONE_REGEX.test(combined);
+  const isPartial = PARTIAL_COMPLETION_REGEX.test(params.text) || PARTIAL_COMPLETION_REGEX.test(params.item.summary);
+  const nextStepTrimmed = (params.item.next_step ?? '').trim();
+  const hasRemainingNextStep =
+    nextStepTrimmed.length > 0 &&
+    !/^(?:无|无需处理|已完成|done|none|n\/a|-|—)$/i.test(nextStepTrimmed) &&
+    /(?:明天|后续|剩余|继续|处理|完成|跟进|remaining|tomorrow|next|follow|pending|todo)/i.test(nextStepTrimmed);
+
+  const hasDoneSignal =
+    params.item.suggested_status === 'done' || USER_DONE_INTENT_REGEX.test(params.text);
+
+  if (params.isFromCurrentUser && hasDoneSignal) {
+    if (isNegatedDone || isPartial || hasRemainingNextStep) {
+      return {
+        decision: 'progress_only',
+        reason: isNegatedDone
+          ? '消息包含未完成/否定语义，不关闭整张卡片'
+          : '消息仅表示部分子项完成且仍有剩余工作，仅记录进展，不关闭整张卡片',
+      };
+    }
+    return {
+      decision: 'done',
+      reason: params.item.status_reason?.trim() || params.item.summary.trim().slice(0, 140) || '用户在 Slack 回复已完成',
+    };
+  }
+
+  const shouldBlock =
+    params.item.suggested_status === 'blocked' ||
+    (params.isFromCurrentUser &&
+      (params.item.item_type === 'blocker' || WAITING_FOR_OTHERS_REGEX.test(combined)));
+
+  if (shouldBlock) {
+    return {
+      decision: 'blocked',
+      reason: params.item.status_reason?.trim() || params.item.summary.trim().slice(0, 140) || '等待他人回复或 Review',
+    };
+  }
+
+  return { decision: 'none', reason: '' };
+}
+
+export function evaluatePrReviewCoverage(params: {
+  verdict: AutomatedPrReviewResult['verdict'];
+  summary: string;
+  preloadedFiles: string[];
+  omittedFiles: string[];
+  carriedUnresolvedFiles: string[];
+  modelReviewedFiles: string[] | null;
+  coverageGap: string | null;
+  baselineChanged?: boolean;
+  currentDiffMissing?: boolean;
+  headShaValid?: boolean;
+}): {
+  verdict: AutomatedPrReviewResult['verdict'];
+  summary: string;
+  preloadedFiles: string[];
+  reviewedFiles: string[];
+  unresolvedFiles: string[];
+  coverageGap: string | null;
+} {
+  const preloadedFiles = Array.from(new Set(params.preloadedFiles.filter(Boolean)));
+  const omittedFiles = Array.from(new Set(params.omittedFiles.filter(Boolean)));
+  const carriedUnresolved = Array.from(new Set(params.carriedUnresolvedFiles.filter(Boolean)));
+
+  // Strictly distinguish preloaded from reviewed: only model-confirmed reviewed_files count as reviewed.
+  const reviewedFiles = Array.isArray(params.modelReviewedFiles)
+    ? Array.from(new Set(params.modelReviewedFiles.map((f) => String(f).trim()).filter(Boolean)))
+    : [];
+  const reviewedSet = new Set(reviewedFiles);
+
+  const requiredFiles = Array.from(new Set([...preloadedFiles, ...omittedFiles, ...carriedUnresolved]));
+  const unresolvedFiles = requiredFiles.filter((f) => !reviewedSet.has(f));
+
+  const reasons: string[] = [];
+  if (params.currentDiffMissing) {
+    reasons.push('本轮未能获取最新 PR Diff，无法确认最新提交变更');
+  }
+  if (params.headShaValid === false) {
+    reasons.push('本轮缺少有效的 PR Head SHA，无法校验当前提交');
+  }
+  if (params.baselineChanged) {
+    reasons.push('PR 基准提交（base SHA）已发生变化，已回退全量审查');
+  }
+  if (params.coverageGap) {
+    reasons.push(params.coverageGap);
+  }
+  const unresolvedCarried = carriedUnresolved.filter((f) => !reviewedSet.has(f));
+  if (unresolvedCarried.length > 0) {
+    reasons.push(`上一轮未覆盖的核心文件仍待核对：${unresolvedCarried.slice(0, 6).join(', ')}`);
+  }
+  const unreviewedPreloaded = preloadedFiles.filter((f) => !reviewedSet.has(f));
+  if (unreviewedPreloaded.length > 0 && params.verdict === 'approve_ready') {
+    reasons.push(`已预载但尚未确认审查的文件：${unreviewedPreloaded.slice(0, 6).join(', ')}`);
+  }
+
+  // P0 Fix (Round 3): If current round's diff failed to fetch or head SHA is missing/invalid,
+  // NEVER allow approve_ready even if carried files from an earlier round were reviewed!
+  const hasUnresolvedDiffGap =
+    Boolean(params.currentDiffMissing) ||
+    params.headShaValid === false ||
+    (Boolean(params.coverageGap) && (requiredFiles.length === 0 || unresolvedFiles.length > 0));
+  const hasCoverageBlocker = hasUnresolvedDiffGap || unresolvedFiles.length > 0;
+  const effectiveCoverageGap = hasCoverageBlocker
+    ? reasons.join('；') || `仍有 ${unresolvedFiles.length} 个文件未确认审查覆盖`
+    : null;
+
+  const finalVerdict: AutomatedPrReviewResult['verdict'] =
+    params.verdict === 'changes_requested'
+      ? 'changes_requested'
+      : params.verdict === 'approve_ready' && !hasCoverageBlocker
+        ? 'approve_ready'
+        : 'needs_human';
+
+  const finalSummary =
+    finalVerdict === 'needs_human' && effectiveCoverageGap && !params.summary.includes(effectiveCoverageGap)
+      ? `${effectiveCoverageGap}，请补查完整变更。\n${params.summary}`.trim()
+      : params.summary;
+
+  return {
+    verdict: finalVerdict,
+    summary: finalSummary,
+    preloadedFiles,
+    reviewedFiles,
+    unresolvedFiles,
+    coverageGap: effectiveCoverageGap,
+  };
+}
 
 export function isUrlLike(value: string): boolean {
   return /^(?:https?:\/\/|www\.)/i.test(value.trim());
@@ -199,6 +431,97 @@ export class SlackService {
   private lastScheduledAtMs = 0;
   private scanInFlight = false;
   private readonly sendingDraftIds = new Set<string>();
+  private mcpToolInvoker: SlackMcpToolInvoker | null = null;
+
+  public setMcpToolInvoker(invoker: SlackMcpToolInvoker | null): void {
+    this.mcpToolInvoker = invoker;
+  }
+
+  /**
+   * P1 #5: Wire production Codex-backed atomic Slack MCP invoker so real scans run
+   * pagination, cursor enforcement, validation, deduplication, and retries in SlackCollector code.
+   */
+  public enableDefaultCodeCollector(): void {
+    const directUrl = process.env.WORKBENCH_SLACK_MCP_URL?.trim();
+    if (directUrl) {
+      this.mcpToolInvoker = createDirectHttpSlackMcpInvoker({
+        endpointUrl: directUrl,
+        authToken: process.env.WORKBENCH_SLACK_MCP_TOKEN?.trim() || undefined,
+      });
+      return;
+    }
+    if (!this.codexProvider) return;
+    this.mcpToolInvoker = createCodexSlackMcpInvoker(this.codexProvider, () =>
+      this.resolveLiveCodexModel('slack_model_profile')
+    );
+  }
+
+  /**
+   * Feature 10: Run code-driven Slack MCP collection (pagination, cursors, validation, dedup, retry)
+   * and feed into ingestCollectorBatch (retaining model triage, drafts, and persistent review/dev sessions).
+   */
+  public async collectViaCodeCollector(
+    invoker: SlackMcpToolInvoker,
+    opts?: {
+      trigger_type?: 'scheduled' | 'manual';
+      board_id?: string;
+      project_id?: string | null;
+      maxPagesPerStream?: number;
+      maxRetries?: number;
+      fetchOriginalThreads?: boolean;
+      customSummarizer?: (redactedText: string, msg: IncomingSlackMessage) => Promise<StructuredSlackSummaryItem[]>;
+      customPrReviewer?: (params: {
+        card: Card;
+        prUrl: string;
+        msg: IncomingSlackMessage;
+      }) => Promise<AutomatedPrReviewResult>;
+    }
+  ) {
+    const checkpointRows = this.wbDb.db
+      .prepare('SELECT workspace_id, channel_id, last_ts FROM slack_checkpoints')
+      .all() as Array<{ workspace_id: string; channel_id: string; last_ts: string }>;
+    const checkpoints = new Map<string, string>();
+    for (const row of checkpointRows) {
+      checkpoints.set(`${row.workspace_id}:${row.channel_id}`, row.last_ts);
+    }
+
+    const collector = new SlackCollector(invoker);
+    const collected = await collector.collect({
+      checkpoints,
+      maxPagesPerStream: opts?.maxPagesPerStream,
+      maxRetries: opts?.maxRetries,
+      fetchOriginalThreads: opts?.fetchOriginalThreads ?? true,
+    });
+
+    if (collected.user_id) {
+      const curCfg = this.getScanConfig();
+      if (curCfg.user_id !== collected.user_id) {
+        this.updateScanConfig({ user_id: collected.user_id });
+      }
+    }
+
+    const batchRes = await this.ingestCollectorBatch({
+      trigger_type: opts?.trigger_type ?? 'manual',
+      mode: 'normal',
+      messages: collected.messages,
+      incomplete_channels: collected.incomplete_channels,
+      board_id: opts?.board_id,
+      project_id: opts?.project_id,
+      customSummarizer: opts?.customSummarizer,
+      customPrReviewer: opts?.customPrReviewer,
+    });
+
+    return {
+      ...batchRes,
+      collector_stats: {
+        user_id: collected.user_id,
+        pages_fetched: collected.pages_fetched,
+        deduped_in_collector: collected.deduped_in_collector,
+        retries_used: collected.retries_used,
+        status: collected.status,
+      },
+    };
+  }
 
   constructor(
     private readonly wbDb: WorkbenchDatabase,
@@ -471,7 +794,9 @@ export class SlackService {
    */
   public async ingestCollectorBatch(input: {
     trigger_type?: 'scheduled' | 'manual' | 'plugin_webhook';
+    mode?: 'normal' | 'backfill';
     messages: IncomingSlackMessage[];
+    incomplete_channels?: string[];
     board_id?: string;
     project_id?: string | null;
     customSummarizer?: (redactedText: string, msg: IncomingSlackMessage) => Promise<StructuredSlackSummaryItem[]>;
@@ -480,6 +805,11 @@ export class SlackService {
       prUrl: string;
       msg: IncomingSlackMessage;
     }) => Promise<AutomatedPrReviewResult>;
+    customPrContextFetcher?: (
+      prUrl: string,
+      cwd: string,
+      previousState: PrReviewHistoryState | null
+    ) => Promise<PrContextFetchResult>;
     customSlackReplier?: (params: {
       channel_id: string;
       thread_ts: string;
@@ -500,11 +830,13 @@ export class SlackService {
     created_card_ids: string[];
     pr_reviews_triggered: number;
     slack_replies_sent: number;
+    incomplete_channels?: string[];
   }> {
     const scanRunId = `scan-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const startedAt = nowUtcIso();
     const boardId = input.board_id ?? 'board-default';
     const projectId = input.project_id ?? 'proj-default';
+    const scanMode = input.mode ?? 'normal';
 
     this.wbDb.db
       .prepare(
@@ -525,22 +857,33 @@ export class SlackService {
     let slackRepliesSent = 0;
     const createdCardIds: string[] = [];
     const failedChannels = new Set<string>();
+    const incompleteChannelSet = new Set<string>((input.incomplete_channels ?? []).filter(Boolean));
+    for (const ch of incompleteChannelSet) {
+      failedChannels.add(ch);
+    }
     const cfg = this.getScanConfig();
+
+    // Snapshot per-workspace/channel checkpoints at batch start so normal scans enforce message_ts > last_ts
+    const initialCheckpoints = new Map<string, string>();
+    const checkpointRows = this.wbDb.db
+      .prepare('SELECT workspace_id, channel_id, last_ts FROM slack_checkpoints')
+      .all() as Array<{ workspace_id: string; channel_id: string; last_ts: string }>;
+    for (const row of checkpointRows) {
+      initialCheckpoints.set(`${row.workspace_id}:${row.channel_id}`, row.last_ts);
+    }
 
     const profile = this.boardService.getModelProfileByKind('slack_model_profile');
     const safeAdvance = (workspaceId: string, channelId: string, lastTs: string) => {
+      if (failedChannels.has('*')) return;
       const chKey = `${workspaceId}:${channelId}`;
-      if (failedChannels.has(chKey)) return;
+      if (failedChannels.has(chKey) || failedChannels.has(channelId)) return;
       this.advanceCheckpoint(workspaceId, channelId, lastTs, scanRunId);
     };
 
     // Sort messages ascending by message_ts so per-channel checkpoints never skip an older failed message
-    const orderedMessages = [...input.messages].sort((a, b) => {
-      const ta = parseSlackTsSeconds(String(a?.message_ts ?? '0'));
-      const tb = parseSlackTsSeconds(String(b?.message_ts ?? '0'));
-      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-      return String(a?.message_ts ?? '').localeCompare(String(b?.message_ts ?? ''));
-    });
+    const orderedMessages = [...input.messages].sort((a, b) =>
+      compareSlackTs(String(a?.message_ts ?? '0'), String(b?.message_ts ?? '0'))
+    );
 
     interface BurstEntry {
       msg: IncomingSlackMessage;
@@ -554,6 +897,7 @@ export class SlackService {
       | { kind: 'invalid' }
       | { kind: 'deleted'; msg: IncomingSlackMessage }
       | { kind: 'deduped'; msg: IncomingSlackMessage }
+      | { kind: 'checkpoint_skipped'; msg: IncomingSlackMessage }
       | { kind: 'prefilter_skipped'; msg: IncomingSlackMessage; revision: number; pre: PreFilterResult; baseThreadKey: string }
       | { kind: 'burst'; entries: BurstEntry[] };
 
@@ -577,6 +921,10 @@ export class SlackService {
         typeof rawMsg.workspace_id === 'string' && rawMsg.workspace_id.trim()
           ? rawMsg.workspace_id.trim()
           : extractWorkspaceFromPermalink(rawMsg.permalink) ?? 'default';
+      const normalizedSenderId =
+        typeof rawMsg.sender_id === 'string' && rawMsg.sender_id ? rawMsg.sender_id : 'unknown';
+      const normalizedSenderName =
+        typeof rawMsg.sender_name === 'string' && rawMsg.sender_name ? rawMsg.sender_name : 'Slack User';
       const msg: IncomingSlackMessage = {
         ...rawMsg,
         workspace_id: derivedWorkspace,
@@ -588,16 +936,17 @@ export class SlackService {
               : rawMsg.channel_id.startsWith('G')
                 ? 'mpim'
                 : 'channel',
-        sender_id: typeof rawMsg.sender_id === 'string' && rawMsg.sender_id ? rawMsg.sender_id : 'unknown',
-        sender_name: typeof rawMsg.sender_name === 'string' && rawMsg.sender_name ? rawMsg.sender_name : 'Slack User',
-        from_user:
-          typeof rawMsg.from_user === 'boolean'
-            ? rawMsg.from_user
-            : Boolean(
-                cfg.user_display_name &&
-                  typeof rawMsg.sender_name === 'string' &&
-                  rawMsg.sender_name.trim() === cfg.user_display_name.trim()
-              ),
+        sender_id: normalizedSenderId,
+        sender_name: normalizedSenderName,
+        from_user: isVerifiedCurrentUser(
+          {
+            sender_id: normalizedSenderId,
+            sender_name: normalizedSenderName,
+            from_user: rawMsg.from_user,
+            is_bot: rawMsg.is_bot,
+          },
+          cfg
+        ),
         forwarded_text: rawMsg.forwarded_text ?? null,
         attachments_summary: rawMsg.attachments_summary ?? null,
       };
@@ -625,6 +974,17 @@ export class SlackService {
       if (existingExact && existingExact.processing_status !== 'queued_local') {
         steps.push({ kind: 'deduped', msg });
         continue;
+      }
+
+      // Feature 03: Enforce message_ts > last_ts per workspace/channel for normal scans,
+      // including unseen older messages, while preserving edits (revision > 1 / edited_at) and backfills.
+      const isEditEvent = revision > 1 || Boolean(msg.edited_at);
+      if (scanMode === 'normal' && !isEditEvent && (!existingExact || existingExact.processing_status !== 'queued_local')) {
+        const checkpointTs = initialCheckpoints.get(`${msg.workspace_id}:${msg.channel_id}`);
+        if (checkpointTs && compareSlackTs(msg.message_ts, checkpointTs) <= 0) {
+          steps.push({ kind: 'checkpoint_skipped', msg });
+          continue;
+        }
       }
 
       // Step 1: Deterministic pre-filter
@@ -677,6 +1037,10 @@ export class SlackService {
       if (step.kind === 'deduped') {
         deduped++;
         safeAdvance(step.msg.workspace_id, step.msg.channel_id, step.msg.message_ts);
+        continue;
+      }
+      if (step.kind === 'checkpoint_skipped') {
+        skipped++;
         continue;
       }
       if (step.kind === 'prefilter_skipped') {
@@ -905,19 +1269,13 @@ export class SlackService {
             }
           }
 
-          const combinedStatusText = `${redaction.redacted_text} ${item.summary} ${item.next_step}`;
-          const isNegatedDone = USER_NOT_DONE_REGEX.test(combinedStatusText);
-          const shouldAutoDone =
-            Boolean(msg.from_user) &&
-            !isNegatedDone &&
-            (item.suggested_status === 'done' || USER_DONE_INTENT_REGEX.test(redaction.redacted_text));
-
-          const shouldAutoBlock =
-            !shouldAutoDone &&
-            (item.suggested_status === 'blocked' ||
-              (Boolean(msg.from_user) &&
-                (item.item_type === 'blocker' ||
-                  WAITING_FOR_OTHERS_REGEX.test(combinedStatusText))));
+          const completionEval = evaluateSlackCompletionDecision({
+            text: redaction.redacted_text,
+            item,
+            isFromCurrentUser: Boolean(msg.from_user),
+          });
+          const shouldAutoDone = completionEval.decision === 'done';
+          const shouldAutoBlock = completionEval.decision === 'blocked';
 
           if (
             shouldAutoDone &&
@@ -933,7 +1291,7 @@ export class SlackService {
                 actor_name: 'Slack 归纳器',
                 source: 'slack_collector',
                 explicit_user_action: true,
-                reason: item.status_reason?.trim() || item.summary.trim().slice(0, 140) || '用户在 Slack 回复已完成',
+                reason: completionEval.reason,
               });
               touchedCard = moved.card;
             } catch {
@@ -951,7 +1309,7 @@ export class SlackService {
                 actor_type: 'slack_collector',
                 actor_name: 'Slack 归纳器',
                 source: 'slack_collector',
-                reason: item.status_reason?.trim() || item.summary.trim().slice(0, 140) || '等待他人回复或 Review',
+                reason: completionEval.reason,
               });
               touchedCard = moved.card;
             } catch {
@@ -1165,6 +1523,7 @@ export class SlackService {
                 msg,
                 autoReplySlack: false,
                 customPrReviewer: input.customPrReviewer,
+                customPrContextFetcher: input.customPrContextFetcher,
                 customSlackReplier: input.customSlackReplier,
               });
               if (reviewOutcome.repliedToSlack) {
@@ -1204,6 +1563,14 @@ export class SlackService {
       throw err;
     } finally {
       const finishedAt = nowUtcIso();
+      const hasIncomplete = incompleteChannelSet.size > 0;
+      const finalRunStatus = batchErrorMessage
+        ? 'failed'
+        : hasIncomplete
+          ? 'incomplete'
+          : failed > 0
+            ? 'completed_with_errors'
+            : 'succeeded';
       this.wbDb.db
         .prepare(
           `UPDATE slack_scan_runs SET
@@ -1213,7 +1580,7 @@ export class SlackService {
            WHERE scan_run_id = ?`
         )
         .run(
-          batchErrorMessage ? 'failed' : failed > 0 ? 'completed_with_errors' : 'succeeded',
+          finalRunStatus,
           finishedAt,
           prefilterPassed,
           deduped,
@@ -1222,7 +1589,7 @@ export class SlackService {
           cardsUpdated,
           skipped,
           failed,
-          batchErrorMessage,
+          batchErrorMessage ?? (hasIncomplete ? `未完整分页频道：${[...incompleteChannelSet].join(', ')}` : null),
           scanRunId
         );
     }
@@ -1241,6 +1608,7 @@ export class SlackService {
       created_card_ids: createdCardIds,
       pr_reviews_triggered: prReviewsTriggered,
       slack_replies_sent: slackRepliesSent,
+      incomplete_channels: [...incompleteChannelSet],
     };
   }
 
@@ -1251,6 +1619,7 @@ export class SlackService {
     trigger_type?: 'scheduled' | 'manual';
     board_id?: string;
     project_id?: string | null;
+    maxRetries?: number;
   }) {
     if (this.scanInFlight) {
       return {
@@ -1274,6 +1643,15 @@ export class SlackService {
     // Acquire scanInFlight synchronously before any await to prevent TOCTOU races
     this.scanInFlight = true;
     try {
+      if (this.mcpToolInvoker) {
+        return await this.collectViaCodeCollector(this.mcpToolInvoker, {
+          trigger_type: input?.trigger_type ?? 'manual',
+          board_id: input?.board_id,
+          project_id: input?.project_id,
+          maxRetries: input?.maxRetries,
+        });
+      }
+
       if (this.codexProvider && this.codexProvider.getCapabilities().mode !== 'live') {
         try {
           await this.codexProvider.ensureConnected(process.cwd());
@@ -1291,23 +1669,63 @@ export class SlackService {
         });
       }
 
-      const fetchedMessages = await this.fetchNewMessagesViaSlackMcp();
+      const maxRetries = Math.max(0, Math.min(3, input?.maxRetries ?? 1));
+      let fetchOutcome: SlackMcpFetchOutcome | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          fetchOutcome = await this.fetchNewMessagesViaSlackMcpWithStatus();
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const classified = classifySlackScanError(err);
+          if (!classified.retryable || attempt >= maxRetries) {
+            throw classified;
+          }
+        }
+      }
+      if (lastErr || !fetchOutcome) {
+        throw classifySlackScanError(lastErr);
+      }
+
       return await this.ingestCollectorBatch({
         trigger_type: input?.trigger_type ?? 'manual',
-        messages: fetchedMessages,
+        mode: 'normal',
+        messages: fetchOutcome.messages,
+        incomplete_channels: fetchOutcome.incomplete_channels,
         board_id: input?.board_id,
         project_id: input?.project_id,
         asyncPrReview: true,
       });
     } catch (err) {
+      const classified = classifySlackScanError(err);
       const scanRunId = `scan-err-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
       const ts = nowUtcIso();
+      const runStatus =
+        classified.kind === 'malformed'
+          ? 'failed_malformed'
+          : classified.kind === 'timeout'
+            ? 'failed_timeout'
+            : classified.kind === 'outage'
+              ? 'failed_outage'
+              : classified.kind === 'rate_limited'
+                ? 'failed_rate_limited'
+                : 'failed';
       this.wbDb.db
         .prepare(
-          `INSERT INTO slack_scan_runs (scan_run_id, trigger_type, status, started_at, finished_at, failed_count, error_message)
-           VALUES (?, ?, 'failed', ?, ?, 1, ?)`
+          `INSERT INTO slack_scan_runs (scan_run_id, trigger_type, status, started_at, finished_at, failed_count, rate_limit_info, error_message)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
         )
-        .run(scanRunId, input?.trigger_type ?? 'manual', ts, ts, (err as Error).message);
+        .run(
+          scanRunId,
+          input?.trigger_type ?? 'manual',
+          runStatus,
+          ts,
+          ts,
+          classified.kind === 'rate_limited' ? classified.message : null,
+          classified.message
+        );
       throw err;
     } finally {
       this.scanInFlight = false;
@@ -1337,11 +1755,19 @@ export class SlackService {
    * Use the page's configured Slack model + Slack MCP to pull new messages since last checkpoints.
    */
   public async fetchNewMessagesViaSlackMcp(): Promise<IncomingSlackMessage[]> {
+    const outcome = await this.fetchNewMessagesViaSlackMcpWithStatus();
+    return outcome.messages;
+  }
+
+  /**
+   * Use the page's configured Slack model + Slack MCP to pull new messages since last checkpoints.
+   * Feature 03: Strictly distinguishes malformed/non-JSON output, timeouts, outages, and incomplete pages from empty success.
+   */
+  public async fetchNewMessagesViaSlackMcpWithStatus(): Promise<SlackMcpFetchOutcome> {
     if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
-      return [];
+      return { status: 'ok', messages: [], incomplete_channels: [] };
     }
 
-    const cfg = this.getScanConfig();
     const { modelId, effort } = this.resolveLiveCodexModel('slack_model_profile');
 
     const checkpoints = this.wbDb.db
@@ -1378,28 +1804,25 @@ export class SlackService {
       `无新消息则输出 []。`,
     ].join('\n\n');
 
-    const { replyText } = await this.codexProvider.sendTurn({
-      ephemeral: true,
-      cwd: process.cwd(),
-      text: prompt,
-      modelId,
-      effort,
-      permissionMode: 'local_analysis',
-      approvalMode: 'auto',
-      timeoutMs: 120_000,
-      autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: false }),
-    });
+    let replyText: string;
+    try {
+      const turnRes = await this.codexProvider.sendTurn({
+        ephemeral: true,
+        cwd: process.cwd(),
+        text: prompt,
+        modelId,
+        effort,
+        permissionMode: 'local_analysis',
+        approvalMode: 'auto',
+        timeoutMs: 120_000,
+        autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: false }),
+      });
+      replyText = turnRes.replyText;
+    } catch (err) {
+      throw classifySlackScanError(err);
+    }
 
-    const parsed = extractJsonFromModelReply<IncomingSlackMessage[]>(replyText);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (m) =>
-        m &&
-        typeof m === 'object' &&
-        typeof m.channel_id === 'string' &&
-        typeof m.message_ts === 'string' &&
-        typeof m.text === 'string'
-    );
+    return parseSlackFetchPayload(replyText);
   }
 
   /**
@@ -1425,7 +1848,7 @@ export class SlackService {
       `1. 如果只是抄送（CC / FYI / 知会同步）、寒暄、无关群聊，且与下方未完成卡片无关、也不需要用户本人跟进，返回 [{"keep": false, "item_type": "progress", "title": "", "summary": "", "next_step": "", "related_refs": [], "links": [], "confidence": 0.9, "discard_reason": "cc_or_irrelevant"}]。`,
       `2. 如果消息与下方「当前未完成看板卡片」中的某张卡片属于同一件事、同一故障或同一个 PR（包括不同同事通过不同私聊或不同频道/新线程反馈同一问题，以及**用户本人自己在线程里发出的进展回复**），必须在 existing_card_id 填入该卡片 id，以便追加评论并更新状态，避免重复建卡。`,
       `3. **本人发出的状态进展线索**：如果消息是用户本人发出（from_user=true）且关联到已有未完成卡片，必须返回 keep=true 并填入 existing_card_id：`,
-      `   - 若回复表示任务已完成/已审批/已合入/已关闭（如“已完成”、“已审批”、“已通过”、“done”、“approved”），将 suggested_status 设为 "done"、status_reason 填简短原因（如“已在 Slack 回复审批完成”）；`,
+      `   - 仅当回复明确表示**整张卡片**已全部完成/已审批/已合入/已关闭时，才可将 suggested_status 设为 "done"；如果仅完成第一项/部分子项、且提到剩余工作明天或后续继续，**禁止**设为 "done"，必须将 item_type 设为 "progress" 且 suggested_status 设为 null；`,
       `   - 若回复表示在等待他人协助（如“PR 已提交，请大家帮忙 review”、“等对方确认/审批/回复”），将 suggested_status 设为 "blocked"、status_reason 填简短原因（如“PR 已提交，等待团队 Review”），item_type 设为 "blocker"（不要设为 "pr_review"）。`,
       `4. 如果别人请用户帮忙 Review PR / MR（from_user=false 且包含 GitHub pull 或 GitLab merge_requests 链接），item_type 设为 "pr_review"，并在 pr_url 填入完整 PR 链接。`,
       `5. **默认合并为 1 条任务，严禁过度拆分**：同一条消息里同一位同事一起发来的同批次、同类型或同一背景的多个子项（例如一次发来多张 RDS 工单一起审核、同一个需求的多个子检查项），**必须合并为 1 个对象**，在 summary 中分点列出各子项和对应链接；仅当消息包含完全无关的不同项目/主题的独立待办时才拆分为多个对象。`,
@@ -1614,6 +2037,11 @@ export class SlackService {
       prUrl: string;
       msg: IncomingSlackMessage;
     }) => Promise<AutomatedPrReviewResult>;
+    customPrContextFetcher?: (
+      prUrl: string,
+      cwd: string,
+      previousState: PrReviewHistoryState | null
+    ) => Promise<PrContextFetchResult>;
     customSlackReplier?: (input: {
       channel_id: string;
       thread_ts: string;
@@ -1622,6 +2050,7 @@ export class SlackService {
     prestartedSessionId?: string | null;
   }): Promise<{ result: AutomatedPrReviewResult; repliedToSlack: boolean }> {
     const { card, prUrl, msg } = params;
+    const previousState = this.findLastPrReviewState(card.id, prUrl);
 
     // Move card to in_progress while Agent reviews (supports initial review from planned AND re-review from blocked/pending_review)
     const latestBeforeReview = this.cardService.getCard(card.id) ?? card;
@@ -1672,7 +2101,41 @@ export class SlackService {
     let reviewThreadId: string | null = existingReviewThreadId;
     try {
       if (params.customPrReviewer) {
-        reviewResult = await params.customPrReviewer({ card, prUrl, msg });
+        const rawRes = await params.customPrReviewer({ card, prUrl, msg });
+        const carriedUnresolved = previousState?.unresolved_files ?? [];
+        const baselineChanged = Boolean(
+          previousState?.base_sha && rawRes.base_sha && previousState.base_sha !== rawRes.base_sha
+        );
+        const hasExplicitCoverageInputs =
+          carriedUnresolved.length > 0 ||
+          (rawRes.omitted_files?.length ?? 0) > 0 ||
+          (rawRes.unresolved_files?.length ?? 0) > 0 ||
+          (rawRes.preloaded_files?.length ?? 0) > 0;
+        if (hasExplicitCoverageInputs) {
+          const cov = evaluatePrReviewCoverage({
+            verdict: rawRes.verdict,
+            summary: rawRes.summary,
+            preloadedFiles: rawRes.preloaded_files ?? [],
+            omittedFiles: rawRes.omitted_files ?? rawRes.unresolved_files ?? [],
+            carriedUnresolvedFiles: baselineChanged ? [] : carriedUnresolved,
+            modelReviewedFiles: Array.isArray(rawRes.reviewed_files) ? rawRes.reviewed_files : null,
+            coverageGap: null,
+            baselineChanged,
+          });
+          reviewResult = {
+            ...rawRes,
+            verdict: cov.verdict,
+            summary: cov.summary,
+            preloaded_files: cov.preloadedFiles,
+            reviewed_files: cov.reviewedFiles,
+            omitted_files: cov.unresolvedFiles,
+            unresolved_files: cov.unresolvedFiles,
+            carried_unresolved_files: carriedUnresolved,
+            baseline_changed: baselineChanged,
+          };
+        } else {
+          reviewResult = rawRes;
+        }
       } else {
         const codexRes = await this.runCodexPrReview(
           card,
@@ -1685,7 +2148,9 @@ export class SlackService {
             ? (delta) => this.sessionService?.pushAutomatedReviewDelta(liveReviewSessionId!, delta)
             : undefined,
           existingReviewThreadId,
-          liveReviewSessionId
+          liveReviewSessionId,
+          previousState,
+          params.customPrContextFetcher
         );
         reviewResult = codexRes.result;
         reviewThreadId = codexRes.threadId;
@@ -1770,16 +2235,7 @@ export class SlackService {
       }
 
       const reviewAuditLine = formatReviewAuditMeta(reviewResult);
-      const reviewRelatedMeta = {
-        pr_url: prUrl,
-        verdict: reviewResult.verdict,
-        head_sha: reviewResult.head_sha ?? null,
-        base_sha: reviewResult.base_sha ?? null,
-        diff_mode: reviewResult.diff_mode ?? null,
-        reviewed_files: reviewResult.reviewed_files ?? [],
-        omitted_files: reviewResult.omitted_files ?? [],
-        skipped_low_signal_files: reviewResult.skipped_low_signal_files ?? [],
-      };
+      const reviewRelatedMeta = buildReviewRelatedMeta(prUrl, reviewResult);
 
       this.cardService.addComment(
         card.id,
@@ -1815,16 +2271,7 @@ export class SlackService {
       this.cardService.updateCard(card.id, { unread: true, actor_type: 'agent', actor_name: 'PR Review Agent' });
     } else if (reviewResult.verdict === 'approve_ready') {
       const reviewAuditLine = formatReviewAuditMeta(reviewResult);
-      const reviewRelatedMeta = {
-        pr_url: prUrl,
-        verdict: reviewResult.verdict,
-        head_sha: reviewResult.head_sha ?? null,
-        base_sha: reviewResult.base_sha ?? null,
-        diff_mode: reviewResult.diff_mode ?? null,
-        reviewed_files: reviewResult.reviewed_files ?? [],
-        omitted_files: reviewResult.omitted_files ?? [],
-        skipped_low_signal_files: reviewResult.skipped_low_signal_files ?? [],
-      };
+      const reviewRelatedMeta = buildReviewRelatedMeta(prUrl, reviewResult);
       this.cardService.addComment(
         card.id,
         [
@@ -1857,16 +2304,7 @@ export class SlackService {
       this.notifyPrReadyToApprove(card.title, prUrl);
     } else {
       const reviewAuditLine = formatReviewAuditMeta(reviewResult);
-      const reviewRelatedMeta = {
-        pr_url: prUrl,
-        verdict: reviewResult.verdict,
-        head_sha: reviewResult.head_sha ?? null,
-        base_sha: reviewResult.base_sha ?? null,
-        diff_mode: reviewResult.diff_mode ?? null,
-        reviewed_files: reviewResult.reviewed_files ?? [],
-        omitted_files: reviewResult.omitted_files ?? [],
-        skipped_low_signal_files: reviewResult.skipped_low_signal_files ?? [],
-      };
+      const reviewRelatedMeta = buildReviewRelatedMeta(prUrl, reviewResult);
       this.cardService.addComment(
         card.id,
         [
@@ -1899,7 +2337,7 @@ export class SlackService {
     return { result: reviewResult, repliedToSlack };
   }
 
-  private findLastReviewedPrSha(cardId: string, prUrl: string): string | null {
+  private findLastPrReviewState(cardId: string, prUrl: string): PrReviewHistoryState | null {
     const rows = this.wbDb.db
       .prepare(
         `SELECT related_object_json FROM card_events
@@ -1910,9 +2348,28 @@ export class SlackService {
     for (const row of rows) {
       try {
         const obj = JSON.parse(row.related_object_json) as Record<string, unknown>;
-        if (obj.pr_url === prUrl && typeof obj.head_sha === 'string' && obj.head_sha.trim()) {
-          return obj.head_sha.trim();
-        }
+        if (obj.pr_url !== prUrl) continue;
+        const headSha = typeof obj.head_sha === 'string' && obj.head_sha.trim() ? obj.head_sha.trim() : null;
+        const baseSha = typeof obj.base_sha === 'string' && obj.base_sha.trim() ? obj.base_sha.trim() : null;
+        const preloadedFiles = Array.isArray(obj.preloaded_files) ? obj.preloaded_files.map(String).filter(Boolean) : [];
+        const reviewedFiles = Array.isArray(obj.reviewed_files) ? obj.reviewed_files.map(String).filter(Boolean) : [];
+        const omittedFiles = Array.isArray(obj.omitted_files) ? obj.omitted_files.map(String).filter(Boolean) : [];
+        const unresolvedFiles = Array.isArray(obj.unresolved_files)
+          ? obj.unresolved_files.map(String).filter(Boolean)
+          : omittedFiles;
+        const skippedLowSignal = Array.isArray(obj.skipped_low_signal_files)
+          ? obj.skipped_low_signal_files.map(String).filter(Boolean)
+          : [];
+        return {
+          head_sha: headSha,
+          base_sha: baseSha,
+          verdict: typeof obj.verdict === 'string' ? obj.verdict : null,
+          preloaded_files: preloadedFiles,
+          reviewed_files: reviewedFiles,
+          omitted_files: omittedFiles,
+          unresolved_files: unresolvedFiles,
+          skipped_low_signal_files: skippedLowSignal,
+        };
       } catch {
         // ignore malformed json
       }
@@ -1929,7 +2386,13 @@ export class SlackService {
     effort: string,
     onDelta?: (delta: string) => void,
     existingThreadId?: string | null,
-    reviewSessionId?: string | null
+    reviewSessionId?: string | null,
+    previousState?: PrReviewHistoryState | null,
+    customPrContextFetcher?: (
+      prUrl: string,
+      cwd: string,
+      previousState: PrReviewHistoryState | null
+    ) => Promise<PrContextFetchResult>
   ): Promise<{ result: AutomatedPrReviewResult; threadId: string | null }> {
     if (!this.codexProvider || this.codexProvider.getCapabilities().mode !== 'live') {
       return {
@@ -1944,13 +2407,32 @@ export class SlackService {
     }
 
     const matchedRepos = this.boardService.matchReposByText(`${card.title} ${prUrl} ${msg.text}`);
-    const previousHeadSha = this.findLastReviewedPrSha(card.id, prUrl);
+    const prevState = previousState !== undefined ? previousState : this.findLastPrReviewState(card.id, prUrl);
+    const previousHeadSha = prevState?.head_sha ?? null;
     // Pre-fetch PR metadata (including commit SHA) & diff on host via gh/glab CLI so Codex read-only sandbox gets scoped per-file context!
-    const prefetchedPr = await fetchPrContextViaHostCli(prUrl, cwd, previousHeadSha);
+    const prefetchedPr = customPrContextFetcher
+      ? await customPrContextFetcher(prUrl, cwd, prevState)
+      : await fetchPrContextViaHostCli(prUrl, cwd, prevState);
+
+    const baselineChanged =
+      Boolean(prefetchedPr.baselineChanged) ||
+      Boolean(
+        prevState?.base_sha &&
+          prefetchedPr.baseSha &&
+          isValidGitSha(prevState.base_sha) &&
+          isValidGitSha(prefetchedPr.baseSha) &&
+          prevState.base_sha !== prefetchedPr.baseSha
+      );
+    const carriedUnresolvedFiles = !baselineChanged ? (prevState?.unresolved_files ?? []) : [];
+
     const prepared = prepareReviewDiff(prefetchedPr.ok ? prefetchedPr.diff : null);
     const { diff, coverageGap, fileManifest, includedFiles, omittedFiles, skippedLowSignalFiles } = prepared;
     const diffMode: AutomatedPrReviewResult['diff_mode'] =
-      prefetchedPr.isIncremental ? 'incremental' : omittedFiles.length > 0 ? 'partial' : 'full';
+      prefetchedPr.isIncremental && !baselineChanged
+        ? 'incremental'
+        : omittedFiles.length > 0 || carriedUnresolvedFiles.length > 0
+          ? 'partial'
+          : 'full';
 
     const prSkill = this.findPrReviewSkill();
     const prompt = [
@@ -1958,7 +2440,10 @@ export class SlackService {
       prSkill ? `请严格按照已挂载的 Skill \`$${prSkill.name}\` 的规范与检查清单完成本次 PR Review。` : '',
       `你是自动 PR Code Review Agent。请只读审核以下 PR（禁止修改代码、禁止自动 approve/merge）：`,
       `- PR 链接：${prUrl}`,
-      prefetchedPr.headSha ? `- 目标提交 SHA：\`${prefetchedPr.headSha}\`${prefetchedPr.isIncremental && previousHeadSha ? `（增量复审，对比上次审查 SHA \`${previousHeadSha.slice(0, 7)}\`）` : ''}` : '',
+      prefetchedPr.headSha
+        ? `- 目标提交 SHA：\`${prefetchedPr.headSha}\`${prefetchedPr.baseSha ? `（Base SHA：\`${prefetchedPr.baseSha.slice(0, 7)}\`）` : ''}${prefetchedPr.isIncremental && previousHeadSha ? `（增量复审，对比上次审查 SHA \`${previousHeadSha.slice(0, 7)}\`）` : ''}`
+        : '',
+      baselineChanged ? `⚠️ 检测到 PR 基准提交（base SHA）发生变化，已切换为全量审查。` : '',
       `- Slack 请求者：${msg.sender_name}`,
       `- 匹配本地仓库：${matchedRepos.map((r) => `${r.name} (${r.path})`).join(', ') || cwd}`,
       prefetchedPr.ok
@@ -1969,19 +2454,24 @@ export class SlackService {
             omittedFiles.length > 0
               ? `以下核心文件因首轮上下文预算未预载，如本地仓库已有对应提交，可按需只读执行 \`git diff <base>...<head> -- <文件路径>\` 逐文件查看：\n${omittedFiles.map((f) => `- ${f}`).join('\n')}`
               : '',
+            carriedUnresolvedFiles.length > 0
+              ? `### 上一轮遗留未覆盖核心文件（必须逐一核对后才可给出 approve_ready）\n${carriedUnresolvedFiles.map((f) => `- ${f}`).join('\n')}`
+              : '',
             `### 已预载 PR Diff\n\`\`\`diff\n${diff}\n\`\`\``,
           ]
             .filter(Boolean)
             .join('\n\n')
         : `预拉取 PR 失败（${prefetchedPr.error ?? '未知原因'}）。如果是因为 PR 超过 GitHub 20,000 行 diff 接口限制，可以直接在本地仓库只读执行 \`git fetch origin pull/<PR号>/head\` 并按文件用 \`git diff -- <文件路径>\` 查看变更，无需切换分支。`,
       `请结合上述 PR Diff 与本地仓库上下文代码，仔细检查：逻辑 Bug、边界条件、安全隐患、并发/幂等性、破坏性变更。`,
-      coverageGap ? `${coverageGap}。请列出尚未核对的文件范围，在所有核心变更文件未核对前不得给出 approve_ready。` : '',
+      coverageGap || carriedUnresolvedFiles.length > 0
+        ? `请明确在 reviewed_files 中列出你实际逐文件审查过的路径（仅预载不等于已审查）；在所有核心变更文件与上一轮遗留文件全部核对前，不得给出 approve_ready。`
+        : '',
       `审核完成后，**仅输出严格 JSON 对象**：`,
       `{`,
       `  "verdict": "approve_ready" | "changes_requested" | "needs_human",`,
       `  "summary": "简明扼要的审核结论（1-3句话）",`,
       `  "issues": ["仅在 changes_requested 时列出具体文件、行号/符号与修改建议"],`,
-      `  "reviewed_files": ["本次已实际审查的文件路径列表"],`,
+      `  "reviewed_files": ["本次已实际审查的文件路径列表（仅填已核对过的文件）"],`,
       `  "slack_reply": "仅在 changes_requested 时填写发给 PR 作者的精炼中文回复：只写编号问题点 + 文件行号 + 简明复现步骤/预期差异；不要写客套话（如谢谢/改好再复审），不要写审核过程或免责声明（如已拉到本地/用最小样本复现/未跑完整测试等）"`,
       `}`,
       `注意：不要在本步骤直接调用 Slack 发送消息（由工作台在对话框弹出确认卡片，经用户一键确认后再通过 Slack MCP 发送）。`,
@@ -2020,48 +2510,41 @@ export class SlackService {
     const parsed = extractJsonFromModelReply<Partial<AutomatedPrReviewResult>>(replyText);
     const modelReviewedFiles = Array.isArray(parsed?.reviewed_files)
       ? parsed!.reviewed_files.map(String).filter(Boolean)
-      : [];
-    const effectiveReviewedFiles = Array.from(new Set([...includedFiles, ...modelReviewedFiles]));
-    const remainingOmitted = omittedFiles.filter((f) => !effectiveReviewedFiles.includes(f));
-    const effectiveCoverageGap =
-      omittedFiles.length > 0 && remainingOmitted.length === 0 ? null : coverageGap;
+      : null;
 
-    if (!parsed || !parsed.verdict) {
-      return {
-        threadId,
-        result: {
-          verdict: 'needs_human',
-          summary: [effectiveCoverageGap, replyText.slice(0, 400) || '未能解析出结构化 PR Review 结论'].filter(Boolean).join('。'),
-          issues: [],
-          slack_reply: '',
-          head_sha: prefetchedPr.headSha,
-          base_sha: prefetchedPr.baseSha,
-          diff_mode: diffMode,
-          reviewed_files: effectiveReviewedFiles,
-          omitted_files: remainingOmitted,
-          skipped_low_signal_files: skippedLowSignalFiles,
-        },
-      };
-    }
+    const coverage = evaluatePrReviewCoverage({
+      verdict:
+        parsed?.verdict === 'approve_ready' || parsed?.verdict === 'changes_requested' || parsed?.verdict === 'needs_human'
+          ? parsed.verdict
+          : 'needs_human',
+      summary: parsed?.summary ? String(parsed.summary) : replyText.slice(0, 400) || '未能解析出结构化 PR Review 结论',
+      preloadedFiles: includedFiles,
+      omittedFiles,
+      carriedUnresolvedFiles,
+      modelReviewedFiles,
+      coverageGap,
+      baselineChanged,
+      currentDiffMissing: !prefetchedPr.ok || !prefetchedPr.diff.trim(),
+      headShaValid: isValidGitSha(prefetchedPr.headSha),
+    });
 
     return {
       threadId,
       result: {
-        verdict:
-          parsed.verdict === 'changes_requested' || (parsed.verdict === 'approve_ready' && !effectiveCoverageGap)
-            ? parsed.verdict
-            : 'needs_human',
-        summary: effectiveCoverageGap
-          ? `${effectiveCoverageGap}，请补查完整变更。\n${parsed.summary ?? ''}`
-          : String(parsed.summary ?? ''),
-        issues: Array.isArray(parsed.issues) ? parsed.issues.map(String) : [],
-        slack_reply: String(parsed.slack_reply ?? ''),
-        head_sha: prefetchedPr.headSha,
-        base_sha: prefetchedPr.baseSha,
+        verdict: coverage.verdict,
+        summary: coverage.summary,
+        issues: Array.isArray(parsed?.issues) ? parsed!.issues.map(String) : [],
+        slack_reply: String(parsed?.slack_reply ?? ''),
+        head_sha: isValidGitSha(prefetchedPr.headSha) ? prefetchedPr.headSha : null,
+        base_sha: isValidGitSha(prefetchedPr.baseSha) ? prefetchedPr.baseSha : null,
         diff_mode: diffMode,
-        reviewed_files: effectiveReviewedFiles,
-        omitted_files: remainingOmitted,
+        preloaded_files: coverage.preloadedFiles,
+        reviewed_files: coverage.reviewedFiles,
+        omitted_files: coverage.unresolvedFiles,
+        unresolved_files: coverage.unresolvedFiles,
+        carried_unresolved_files: carriedUnresolvedFiles,
         skipped_low_signal_files: skippedLowSignalFiles,
+        baseline_changed: baselineChanged,
       },
     };
   }
@@ -2106,7 +2589,15 @@ export class SlackService {
         permissionMode: 'local_analysis',
         approvalMode: 'ask',
         timeoutMs: 60_000,
-        autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: true }),
+        autoApproveServerRequests: (req) =>
+          isSafeSlackMcpApproval(req, {
+            allowWrite: true,
+            expectedTarget: {
+              channel_id: params.channel_id,
+              thread_ts: threadTs || null,
+              text: params.text,
+            },
+          }),
       });
       const parsed = extractJsonFromModelReply<{ ok?: boolean; error?: string }>(turnRes.replyText);
       if (parsed && parsed.ok === true) {
@@ -2267,12 +2758,17 @@ export class SlackService {
       const title = firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine;
       const prUrl = extractPrUrl(seg);
       const links = extractAllUrls(seg, msg.permalink);
-      const isUserDone = Boolean(msg.from_user) && !USER_NOT_DONE_REGEX.test(seg) && USER_DONE_INTENT_REGEX.test(seg);
+      const isPartialDone = PARTIAL_COMPLETION_REGEX.test(seg);
+      const isUserDone =
+        Boolean(msg.from_user) &&
+        !USER_NOT_DONE_REGEX.test(seg) &&
+        !isPartialDone &&
+        USER_DONE_INTENT_REGEX.test(seg);
       const isUserWaiting = !isUserDone && Boolean(msg.from_user) && WAITING_FOR_OTHERS_REGEX.test(seg);
       const itemType: StructuredSlackSummaryItem['item_type'] =
         !msg.from_user && prUrl && PR_REVIEW_INTENT_REGEX.test(seg)
           ? 'pr_review'
-          : isUserDone
+          : isUserDone || (Boolean(msg.from_user) && isPartialDone)
             ? 'progress'
             : isUserWaiting || /(阻塞|卡住|blocked|报错|故障)/i.test(seg)
               ? 'blocker'
@@ -2364,16 +2860,21 @@ export class SlackService {
 
   private advanceCheckpoint(workspaceId: string, channelId: string, lastTs: string, scanRunId: string): void {
     const key = `${workspaceId}:${channelId}`;
+    const existing = this.wbDb.db
+      .prepare('SELECT last_ts FROM slack_checkpoints WHERE channel_key = ?')
+      .get(key) as { last_ts: string } | undefined;
+    const nextTs =
+      existing && compareSlackTs(lastTs, existing.last_ts) <= 0 ? existing.last_ts : lastTs;
     this.wbDb.db
       .prepare(
         `INSERT INTO slack_checkpoints (channel_key, workspace_id, channel_id, last_ts, last_scan_run_id, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(channel_key) DO UPDATE SET
-           last_ts = CASE WHEN excluded.last_ts > slack_checkpoints.last_ts THEN excluded.last_ts ELSE slack_checkpoints.last_ts END,
+           last_ts = excluded.last_ts,
            last_scan_run_id = excluded.last_scan_run_id,
            updated_at = excluded.updated_at`
       )
-      .run(key, workspaceId, channelId, lastTs, scanRunId, nowUtcIso());
+      .run(key, workspaceId, channelId, nextTs, scanRunId, nowUtcIso());
   }
 
   private recordSourceMessage(params: {
@@ -2551,18 +3052,147 @@ export function parseUnifiedDiffByFile(raw: string): DiffFileSection[] {
   });
 }
 
+function buildReviewRelatedMeta(prUrl: string, reviewResult: AutomatedPrReviewResult): Record<string, unknown> {
+  return {
+    pr_url: prUrl,
+    verdict: reviewResult.verdict,
+    head_sha: reviewResult.head_sha ?? null,
+    base_sha: reviewResult.base_sha ?? null,
+    diff_mode: reviewResult.diff_mode ?? null,
+    preloaded_files: reviewResult.preloaded_files ?? [],
+    reviewed_files: reviewResult.reviewed_files ?? [],
+    omitted_files: reviewResult.omitted_files ?? reviewResult.unresolved_files ?? [],
+    unresolved_files: reviewResult.unresolved_files ?? reviewResult.omitted_files ?? [],
+    carried_unresolved_files: reviewResult.carried_unresolved_files ?? [],
+    skipped_low_signal_files: reviewResult.skipped_low_signal_files ?? [],
+    baseline_changed: Boolean(reviewResult.baseline_changed),
+  };
+}
+
+export function classifySlackScanError(err: unknown): SlackScanError {
+  if (err instanceof SlackScanError) return err;
+  const msg = err instanceof Error ? err.message : String(err ?? '未知错误');
+  if (/rate.?limit|too many requests|429|ratelimited/i.test(msg)) {
+    return new SlackScanError('rate_limited', msg, true);
+  }
+  if (/超时|timeout|timed out|etimedout|aborted/i.test(msg)) {
+    return new SlackScanError('timeout', msg, true);
+  }
+  if (/502|503|504|econnrefused|econnreset|enotfound|network|unavailable|outage|断开|意外退出/i.test(msg)) {
+    return new SlackScanError('outage', msg, true);
+  }
+  if (/malformed|invalid json|non-json|格式错误|解析失败/i.test(msg)) {
+    return new SlackScanError('malformed', msg, false);
+  }
+  return new SlackScanError('unknown', msg, false);
+}
+
+export function parseSlackFetchPayload(replyText: string): SlackMcpFetchOutcome {
+  const trimmed = String(replyText ?? '').trim();
+  if (!trimmed) {
+    throw new SlackScanError('malformed', 'Slack 扫描返回空内容（非合法 JSON），已拒绝视为空成功', false);
+  }
+  const parsed = extractJsonFromModelReply<unknown>(trimmed);
+  if (parsed === null || parsed === undefined) {
+    throw new SlackScanError(
+      'malformed',
+      `Slack 扫描返回非 JSON 或畸形结果：${trimmed.slice(0, 160)}`,
+      false
+    );
+  }
+
+  let rawMessages: unknown[] | null = null;
+  let incompleteChannels: string[] = [];
+  let hasMore = false;
+
+  if (Array.isArray(parsed)) {
+    rawMessages = parsed;
+  } else if (typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      throw classifySlackScanError(new Error(obj.error.trim()));
+    }
+    if (Array.isArray(obj.messages)) {
+      rawMessages = obj.messages;
+      hasMore = Boolean(obj.has_more || obj.truncated || obj.incomplete);
+      if (Array.isArray(obj.incomplete_channels)) {
+        incompleteChannels = obj.incomplete_channels.map(String).filter(Boolean);
+      }
+    }
+  }
+
+  if (!rawMessages) {
+    throw new SlackScanError(
+      'malformed',
+      `Slack 扫描 JSON 顶层结构非法（需为数组或含 messages 数组的对象）`,
+      false
+    );
+  }
+
+  const validMessages: IncomingSlackMessage[] = [];
+  let invalidItems = 0;
+  for (const m of rawMessages) {
+    if (
+      m &&
+      typeof m === 'object' &&
+      typeof (m as IncomingSlackMessage).channel_id === 'string' &&
+      (m as IncomingSlackMessage).channel_id.trim() &&
+      typeof (m as IncomingSlackMessage).message_ts === 'string' &&
+      (m as IncomingSlackMessage).message_ts.trim() &&
+      typeof (m as IncomingSlackMessage).text === 'string'
+    ) {
+      validMessages.push(m as IncomingSlackMessage);
+    } else {
+      invalidItems++;
+    }
+  }
+
+  if (rawMessages.length > 0 && validMessages.length === 0) {
+    throw new SlackScanError(
+      'malformed',
+      `Slack 扫描返回 ${invalidItems} 条缺少必要字段（channel_id/message_ts/text）的畸形记录`,
+      false
+    );
+  }
+
+  if (hasMore && incompleteChannels.length === 0) {
+    incompleteChannels = Array.from(
+      new Set(validMessages.map((m) => `${m.workspace_id || 'default'}:${m.channel_id}`))
+    );
+    if (incompleteChannels.length === 0) {
+      incompleteChannels = ['*'];
+    }
+  }
+
+  return {
+    status: hasMore || incompleteChannels.length > 0 ? 'incomplete' : 'ok',
+    messages: validMessages,
+    incomplete_channels: incompleteChannels,
+    warning:
+      hasMore || incompleteChannels.length > 0
+        ? `分页未完整完成，已冻结受影响频道游标：${incompleteChannels.join(', ')}`
+        : undefined,
+  };
+}
+
 function formatReviewAuditMeta(result: AutomatedPrReviewResult): string {
   const parts: string[] = [];
   if (result.head_sha) {
     const modeLabel = result.diff_mode === 'incremental' ? '增量' : result.diff_mode === 'partial' ? '部分' : '全量';
-    parts.push(`提交 SHA：\`${result.head_sha.slice(0, 7)}\`（${modeLabel}）`);
+    const basePart = result.base_sha ? ` / Base \`${result.base_sha.slice(0, 7)}\`` : '';
+    const baselineTag = result.baseline_changed ? ' · 基准变更回退全量' : '';
+    parts.push(`提交 SHA：\`${result.head_sha.slice(0, 7)}\`${basePart}（${modeLabel}${baselineTag}）`);
   }
+  const preloadedCount = result.preloaded_files?.length ?? 0;
   const reviewedCount = result.reviewed_files?.length ?? 0;
-  const omittedCount = result.omitted_files?.length ?? 0;
+  const unresolvedList = result.unresolved_files ?? result.omitted_files ?? [];
+  const unresolvedCount = unresolvedList.length;
   const skippedCount = result.skipped_low_signal_files?.length ?? 0;
-  if (reviewedCount > 0 || omittedCount > 0 || skippedCount > 0) {
-    const cov = [`已审 ${reviewedCount} 个文件`];
-    if (omittedCount > 0) cov.push(`未覆盖 ${omittedCount} 个（${result.omitted_files!.slice(0, 5).join(', ')}）`);
+  if (preloadedCount > 0 || reviewedCount > 0 || unresolvedCount > 0 || skippedCount > 0) {
+    const cov: string[] = [];
+    if (preloadedCount > 0) cov.push(`预载 ${preloadedCount} 个`);
+    cov.push(`已审 ${reviewedCount} 个`);
+    if (unresolvedCount > 0) cov.push(`未覆盖 ${unresolvedCount} 个（${unresolvedList.slice(0, 5).join(', ')}）`);
     if (skippedCount > 0) cov.push(`跳过低信号/锁文件 ${skippedCount} 个`);
     parts.push(`审查覆盖：${cov.join(' · ')}`);
   }
@@ -2724,16 +3354,8 @@ function compactPrMetaSummary(rawMeta: string): {
 async function fetchPrContextViaHostCli(
   prUrl: string,
   cwd: string,
-  previousHeadSha?: string | null
-): Promise<{
-  ok: boolean;
-  meta: string;
-  diff: string;
-  headSha: string | null;
-  baseSha: string | null;
-  isIncremental: boolean;
-  error?: string;
-}> {
+  previousState?: PrReviewHistoryState | null
+): Promise<PrContextFetchResult> {
   if (process.env.VITEST || process.env.NODE_ENV === 'test') {
     return { ok: false, meta: '', diff: '', headSha: null, baseSha: null, isIncremental: false, error: 'test_mode' };
   }
@@ -2747,9 +3369,23 @@ async function fetchPrContextViaHostCli(
         cwd
       );
       const { metaText, headSha, baseSha } = compactPrMetaSummary(metaRaw);
+      const previousHeadSha = previousState?.head_sha ?? null;
+      const previousBaseSha = previousState?.base_sha ?? null;
+      const baselineChanged = Boolean(
+        previousBaseSha &&
+          baseSha &&
+          isValidGitSha(previousBaseSha) &&
+          isValidGitSha(baseSha) &&
+          previousBaseSha !== baseSha
+      );
 
-      // On re-review, if we know the previously reviewed SHA and head moved, try fetching incremental diff first
-      if (previousHeadSha && headSha && previousHeadSha !== headSha) {
+      // On re-review, ONLY use incremental diff when base SHA is unchanged and both head SHAs are valid & different
+      if (
+        !baselineChanged &&
+        isValidGitSha(previousHeadSha) &&
+        isValidGitSha(headSha) &&
+        previousHeadSha !== headSha
+      ) {
         try {
           const incDiff = await execFileAsync(
             'gh',
@@ -2757,7 +3393,15 @@ async function fetchPrContextViaHostCli(
             cwd
           );
           if (incDiff.trim()) {
-            return { ok: true, meta: metaText, diff: incDiff, headSha, baseSha, isIncremental: true };
+            return {
+              ok: true,
+              meta: metaText,
+              diff: incDiff,
+              headSha,
+              baseSha,
+              isIncremental: true,
+              baselineChanged: false,
+            };
           }
         } catch {
           // Fall back to full PR diff if compare fails (e.g. force-push rewrote old SHA)
@@ -2765,7 +3409,15 @@ async function fetchPrContextViaHostCli(
       }
 
       const diffRaw = await execFileAsync('gh', ['pr', 'diff', prUrl], cwd);
-      return { ok: true, meta: metaText, diff: diffRaw, headSha, baseSha, isIncremental: false };
+      return {
+        ok: true,
+        meta: metaText,
+        diff: diffRaw,
+        headSha,
+        baseSha,
+        isIncremental: false,
+        baselineChanged,
+      };
     }
     if (/\/-\/merge_requests\/\d+/i.test(prUrl)) {
       const [metaRaw, diffRaw] = await Promise.all([
@@ -2852,7 +3504,14 @@ const SAFE_PR_CLI_REGEX =
 
 export function isSafeSlackMcpApproval(
   req: { method: string; params: Record<string, unknown> },
-  options: { allowWrite: boolean }
+  options: {
+    allowWrite: boolean;
+    expectedTarget?: {
+      channel_id: string;
+      thread_ts?: string | null;
+      text: string;
+    };
+  }
 ): boolean {
   const method = (req.method ?? '').toLowerCase();
   // Never auto-approve shell commands or local file changes inside Slack MCP turns
@@ -2864,7 +3523,7 @@ export function isSafeSlackMcpApproval(
   const meta =
     params._meta && typeof params._meta === 'object' ? (params._meta as Record<string, unknown>) : {};
   const tool = String(
-    params.tool ?? params.toolName ?? params.name ?? meta.tool ?? meta.toolName ?? ''
+    params.tool ?? params.toolName ?? params.name ?? meta.tool ?? meta.toolName ?? meta.tool_name ?? ''
   ).toLowerCase();
   const message = String(params.message ?? '').toLowerCase();
   const inspectText = [tool, message].filter(Boolean).join(' ');
@@ -2873,6 +3532,50 @@ export function isSafeSlackMcpApproval(
     (server.includes('slack') || tool.includes('slack') || message.includes('slack'));
   if (!isSlackMcp || SLACK_FORBIDDEN_TOOL_REGEX.test(inspectText)) return false;
   if (options.allowWrite) {
+    // P0 Security Fix: When expectedTarget is provided, FAIL CLOSED on missing arguments,
+    // missing channel_id, missing thread_ts (when expected), or missing/mismatched body!
+    if (options.expectedTarget) {
+      if (SLACK_READ_TOOL_ALLOWLIST.test(inspectText) && !SLACK_WRITE_TOOL_ALLOWLIST.test(inspectText)) {
+        return true;
+      }
+      const argObj =
+        (params.arguments && typeof params.arguments === 'object'
+          ? (params.arguments as Record<string, unknown>)
+          : params.args && typeof params.args === 'object'
+            ? (params.args as Record<string, unknown>)
+            : params.input && typeof params.input === 'object'
+              ? (params.input as Record<string, unknown>)
+              : null) ?? null;
+      if (!argObj) {
+        return false;
+      }
+      const argChannel =
+        typeof argObj.channel_id === 'string'
+          ? argObj.channel_id.trim()
+          : typeof argObj.channel === 'string'
+            ? argObj.channel.trim()
+            : '';
+      const argThread = typeof argObj.thread_ts === 'string' ? argObj.thread_ts.trim() : '';
+      const argBody =
+        typeof argObj.message === 'string'
+          ? argObj.message
+          : typeof argObj.text === 'string'
+            ? argObj.text
+            : '';
+      if (!argChannel || argChannel !== options.expectedTarget.channel_id) {
+        return false;
+      }
+      const expectedThread = (options.expectedTarget.thread_ts ?? '').trim();
+      if (expectedThread) {
+        if (!argThread || argThread !== expectedThread) return false;
+      } else if (argThread) {
+        return false;
+      }
+      if (!argBody || argBody.trim() !== options.expectedTarget.text.trim()) {
+        return false;
+      }
+      return SLACK_WRITE_TOOL_ALLOWLIST.test(inspectText) || (method === 'mcpserver/elicitation/request' && server.includes('slack'));
+    }
     if (SLACK_WRITE_TOOL_ALLOWLIST.test(inspectText) || SLACK_READ_TOOL_ALLOWLIST.test(inspectText)) {
       return true;
     }

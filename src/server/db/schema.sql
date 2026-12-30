@@ -192,12 +192,14 @@ CREATE TABLE IF NOT EXISTS slack_remote_rules (
 
 CREATE TABLE IF NOT EXISTS agent_sessions (
   id TEXT PRIMARY KEY,
-  card_id TEXT NOT NULL REFERENCES cards(id),
+  card_id TEXT REFERENCES cards(id),
+  title TEXT,
   session_kind TEXT NOT NULL,
   parent_session_id TEXT REFERENCES agent_sessions(id),
   agent_type TEXT NOT NULL DEFAULT 'codex',
   cwd TEXT,
   worktree_path TEXT,
+  worktree_bindings_json TEXT NOT NULL DEFAULT '[]',
   branch TEXT,
   base_branch TEXT,
   base_commit_sha TEXT,
@@ -207,7 +209,9 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   provider_version TEXT,
   model_profile_id TEXT,
   model_id TEXT,
+  requested_model_id TEXT,
   reasoning_effort TEXT,
+  requested_reasoning_effort TEXT,
   permission_profile_id TEXT,
   task_context_snapshot_id TEXT,
   context_snapshot_sequence INTEGER,
@@ -345,3 +349,79 @@ CREATE TABLE IF NOT EXISTS api_usage_snapshots (
   payload TEXT NOT NULL,
   fetched_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pr_status_snapshots (
+  id TEXT PRIMARY KEY,
+  card_id TEXT NOT NULL REFERENCES cards(id),
+  pr_url TEXT NOT NULL,
+  head_sha TEXT,
+  base_sha TEXT,
+  pr_state TEXT NOT NULL DEFAULT 'unknown',
+  checks_status TEXT NOT NULL DEFAULT 'unknown',
+  checks_summary TEXT NOT NULL DEFAULT '',
+  approval_status TEXT NOT NULL DEFAULT 'unknown',
+  approved_sha TEXT,
+  approvers_json TEXT NOT NULL DEFAULT '[]',
+  merge_status TEXT NOT NULL DEFAULT 'unknown',
+  merged_at TEXT,
+  merge_commit_sha TEXT,
+  deployment_status TEXT NOT NULL DEFAULT 'unknown',
+  deployment_env TEXT,
+  deployed_sha TEXT,
+  card_reviewed_sha TEXT,
+  commit_matches_review INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  UNIQUE(card_id, pr_url)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pr_status_card ON pr_status_snapshots(card_id);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  id TEXT PRIMARY KEY,
+  workflow_name TEXT NOT NULL,
+  card_id TEXT REFERENCES cards(id),
+  status TEXT NOT NULL,
+  current_step_id TEXT,
+  input_json TEXT NOT NULL DEFAULT '{}',
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workflow_step_checkpoints (
+  run_id TEXT NOT NULL REFERENCES workflow_runs(id),
+  step_id TEXT NOT NULL,
+  step_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  side_effect INTEGER NOT NULL DEFAULT 0,
+  requires_confirmation INTEGER NOT NULL DEFAULT 0,
+  idempotency_key TEXT NOT NULL,
+  output_json TEXT,
+  error TEXT,
+  confirmed_by TEXT,
+  confirmed_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, step_id)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_drafts (
+  id TEXT PRIMARY KEY,
+  card_id TEXT NOT NULL REFERENCES cards(id),
+  project_id TEXT REFERENCES projects(id),
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',
+  sources_json TEXT NOT NULL DEFAULT '[]',
+  decisions_json TEXT NOT NULL DEFAULT '[]',
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  open_issues_json TEXT NOT NULL DEFAULT '[]',
+  markdown_body TEXT NOT NULL,
+  confirmed_by TEXT,
+  published_at TEXT,
+  published_path TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_drafts_card ON knowledge_drafts(card_id);

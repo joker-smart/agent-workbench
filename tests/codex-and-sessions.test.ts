@@ -605,7 +605,7 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     return { services, work, threadId, liveStreams, respondSpy };
   }
 
-  it('auto-accepts commands and MCP tool approvals (read & write) in full mode', async () => {
+  it('auto-accepts local commands and read-only MCP approvals in full mode, while requiring user approval for external writes', async () => {
     const { services, work, threadId, respondSpy } = await createApprovalSession();
     services.codexProvider.emit('server_request', {
       requestId: 201,
@@ -614,14 +614,11 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     });
     expect(respondSpy).toHaveBeenCalledWith(201, { decision: 'accept' });
 
+    // Read-only MCP queries are auto-accepted in full mode
     for (const [serverName, tool] of [
       ['notion', 'API-query-data-source'],
       ['notion', 'API-post-search'],
-      ['notion', 'API-post-page'],
-      ['notion', 'API-patch-page'],
       ['slack', 'slack_read_thread'],
-      ['slack', 'slack_send_message'],
-      ['other', 'custom-tool'],
     ]) {
       respondSpy.mockClear();
       services.codexProvider.emit('server_request', {
@@ -633,6 +630,37 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
       expect(services.sessionService.getLiveStream(work.id)?.pending_approval).toBeNull();
       expect(services.sessionService.getSession(work.id)?.status).not.toBe('waiting_user');
     }
+
+    // External writes (MCP writes, unknown MCP tools, git push) MUST require explicit user approval even in full mode
+    for (const [serverName, tool] of [
+      ['notion', 'API-post-page'],
+      ['notion', 'API-patch-page'],
+      ['slack', 'slack_send_message'],
+      ['other', 'custom-tool'],
+    ]) {
+      respondSpy.mockClear();
+      services.codexProvider.emit('server_request', {
+        requestId: 250,
+        method: 'mcpServer/elicitation/request',
+        params: mcpApproval(threadId, serverName, tool),
+      });
+      expect(respondSpy).not.toHaveBeenCalled();
+      expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.request_id).toBe(250);
+      expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.category).toBe('external_write');
+      expect(services.sessionService.getSession(work.id)?.status).toBe('waiting_user');
+      services.sessionService.respondToApproval(work.id, 250, 'decline');
+    }
+
+    respondSpy.mockClear();
+    services.codexProvider.emit('server_request', {
+      requestId: 260,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId, command: 'git push origin main' },
+    });
+    expect(respondSpy).not.toHaveBeenCalled();
+    expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.request_id).toBe(260);
+    expect(services.sessionService.getLiveStream(work.id)?.pending_approval?.category).toBe('external_write');
+    services.sessionService.respondToApproval(work.id, 260, 'decline');
 
     respondSpy.mockRestore();
   });

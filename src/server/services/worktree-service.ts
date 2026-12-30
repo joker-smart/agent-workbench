@@ -210,6 +210,127 @@ export class WorktreeService {
     return { removed: true };
   }
 
+  public validateWorktree(binding: {
+    repo_path: string;
+    worktree_path: string;
+    branch: string;
+    base_commit_sha: string;
+  }): {
+    valid: boolean;
+    status: 'active' | 'missing' | 'conflict';
+    headSha?: string;
+    currentBranch?: string;
+    baselineValid?: boolean;
+    error?: string;
+  } {
+    let safeWorktree: string;
+    try {
+      safeWorktree = assertPathInsideAllowedRoots(binding.worktree_path, this.config.allowedRoots);
+    } catch (err) {
+      return { valid: false, status: 'conflict', error: (err as Error).message };
+    }
+    if (!fs.existsSync(safeWorktree)) {
+      return { valid: false, status: 'missing', error: `工作树目录不存在：${safeWorktree}` };
+    }
+    const inspect = this.inspectRepo(safeWorktree);
+    if (!inspect.isGitRepo) {
+      return { valid: false, status: 'conflict', error: inspect.error ?? '目录不是有效 Git 工作树' };
+    }
+    if (binding.branch && inspect.defaultBranch !== binding.branch) {
+      return {
+        valid: false,
+        status: 'conflict',
+        headSha: inspect.headSha,
+        currentBranch: inspect.defaultBranch,
+        baselineValid: false,
+        error: `工作树分支漂移：期望 ${binding.branch}，实际 ${inspect.defaultBranch}`,
+      };
+    }
+    let baselineValid = true;
+    if (binding.base_commit_sha) {
+      try {
+        execFileSync('git', ['-C', safeWorktree, 'merge-base', '--is-ancestor', binding.base_commit_sha, 'HEAD'], {
+          stdio: 'ignore',
+        });
+      } catch {
+        baselineValid = false;
+      }
+    }
+    if (!baselineValid) {
+      return {
+        valid: false,
+        status: 'conflict',
+        headSha: inspect.headSha,
+        currentBranch: inspect.defaultBranch,
+        baselineValid: false,
+        error: `工作树基准提交已偏离（${binding.base_commit_sha.slice(0, 7)} 不再是 HEAD 的祖先）`,
+      };
+    }
+    return {
+      valid: true,
+      status: 'active',
+      headSha: inspect.headSha,
+      currentBranch: inspect.defaultBranch,
+      baselineValid: true,
+    };
+  }
+
+  public recoverWorktree(binding: {
+    repo_path: string;
+    worktree_path: string;
+    branch: string;
+    base_branch: string;
+    base_commit_sha: string;
+  }): WorktreeInfo {
+    const safeRepo = assertPathInsideAllowedRoots(binding.repo_path, this.config.allowedRoots);
+    const safeWorktree = assertPathInsideAllowedRoots(binding.worktree_path, this.config.allowedRoots);
+    const validated = this.validateWorktree(binding);
+    if (validated.valid) {
+      return {
+        repoPath: safeRepo,
+        baseBranch: binding.base_branch,
+        baseCommitSha: binding.base_commit_sha,
+        branchName: binding.branch,
+        worktreePath: safeWorktree,
+        hasUncommittedChanges: this.hasUncommittedChanges(safeWorktree),
+        reused: true,
+      };
+    }
+    if (validated.status === 'conflict') {
+      throw new Error(validated.error ?? '工作树存在冲突或漂移，无法自动恢复');
+    }
+    try {
+      execFileSync('git', ['-C', safeRepo, 'worktree', 'prune'], { stdio: 'ignore' });
+    } catch {
+      // ignore prune error
+    }
+    fs.mkdirSync(path.dirname(safeWorktree), { recursive: true });
+    const safeBranch = this.assertSafeGitRef(binding.branch, '分支名');
+    let branchExists = false;
+    try {
+      execFileSync('git', ['-C', safeRepo, 'show-ref', '--verify', '--quiet', `refs/heads/${safeBranch}`], {
+        stdio: 'ignore',
+      });
+      branchExists = true;
+    } catch {
+      branchExists = false;
+    }
+    const baseRef = this.assertSafeGitRef(binding.base_commit_sha || binding.base_branch || 'HEAD', '基准提交', true);
+    const args = branchExists
+      ? ['-C', safeRepo, 'worktree', 'add', '--', safeWorktree, safeBranch]
+      : ['-C', safeRepo, 'worktree', 'add', '-b', safeBranch, '--', safeWorktree, baseRef];
+    execFileSync('git', args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
+    return {
+      repoPath: safeRepo,
+      baseBranch: binding.base_branch,
+      baseCommitSha: binding.base_commit_sha,
+      branchName: safeBranch,
+      worktreePath: safeWorktree,
+      hasUncommittedChanges: false,
+      reused: false,
+    };
+  }
+
   public listWorktrees(repoPath: string): Array<{ path: string; branch: string; head: string; dirty: boolean }> {
     const inspection = this.inspectRepo(repoPath);
     if (!inspection.isGitRepo) return [];

@@ -8,7 +8,7 @@ export type CoreStatus =
 
 export type Priority = 'P0' | 'P1' | 'P2' | 'P3' | null;
 
-export type SessionKind = 'work' | 'question' | 'review' | 'verify';
+export type SessionKind = 'work' | 'question' | 'review' | 'verify' | 'standalone';
 
 export type SessionStatus =
   | 'creating'
@@ -181,14 +181,26 @@ export interface CardEvent {
   created_at: string;
 }
 
+export interface WorktreeBinding {
+  repo_path: string;
+  worktree_path: string;
+  branch: string;
+  base_branch: string;
+  base_commit_sha: string;
+  status: 'active' | 'missing' | 'conflict' | 'removed';
+  created_at: string;
+}
+
 export interface AgentSession {
   id: string;
-  card_id: string;
+  card_id: string | null;
+  title?: string | null;
   session_kind: SessionKind;
   parent_session_id: string | null;
   agent_type: 'codex';
   cwd: string | null;
   worktree_path: string | null;
+  worktree_bindings?: WorktreeBinding[];
   branch: string | null;
   base_branch: string | null;
   base_commit_sha: string | null;
@@ -198,7 +210,9 @@ export interface AgentSession {
   provider_version: string | null;
   model_profile_id: string | null;
   model_id: string | null;
+  requested_model_id?: string | null;
   reasoning_effort: string | null;
+  requested_reasoning_effort?: string | null;
   permission_profile_id: string | null;
   task_context_snapshot_id: string | null;
   context_snapshot_sequence: number | null;
@@ -217,6 +231,54 @@ export interface AgentSession {
   created_at: string;
   closed_at: string | null;
   close_reason: string | null;
+}
+
+export interface SessionContextInspection {
+  session_id: string;
+  session_kind: SessionKind;
+  card_id: string | null;
+  permission_mode: PermissionMode;
+  settings: {
+    requested_model_id: string | null;
+    effective_model_id: string | null;
+    model_overridden: boolean;
+    requested_reasoning_effort: string | null;
+    effective_reasoning_effort: string | null;
+    reasoning_overridden: boolean;
+    requested_approval_mode: ApprovalMode | null;
+    effective_approval_policy: string;
+    effective_sandbox_policy: string;
+  };
+  repos: {
+    cwd: string | null;
+    bound_repos: string[];
+    worktree_path: string | null;
+    worktree_bindings: WorktreeBinding[];
+  };
+  tools: {
+    workbench_tools: string[];
+    native_codex_tools_enabled: boolean;
+    mcp_servers: string[];
+    skills_count: number;
+  };
+  workbench_additions: Array<{
+    label: string;
+    content: string;
+    redactions_count: number;
+  }>;
+  turn_injections: Array<{
+    sequence: number;
+    created_at: string;
+    user_preview: string;
+    injected_context: string | null;
+    injected_chars: number;
+    redactions_count: number;
+    requested_model_id: string | null;
+    effective_model_id: string | null;
+    requested_reasoning_effort: string | null;
+    effective_reasoning_effort: string | null;
+  }>;
+  redacted: boolean;
 }
 
 export interface SessionEvent {
@@ -333,6 +395,7 @@ export interface SlackScanConfig {
   window_start: string;
   window_end: string;
   interval_minutes: number;
+  user_id?: string;
   user_handle: string;
   user_display_name: string;
   custom_sensitive_patterns: string[];
@@ -435,4 +498,74 @@ export interface UsageSnapshot {
   id: number;
   usage: UsagePayload;
   fetched_at: string;
+}
+
+export interface PrStatusSnapshot {
+  id: string;
+  card_id: string;
+  pr_url: string;
+  head_sha: string | null;
+  base_sha: string | null;
+  pr_state: 'open' | 'closed' | 'merged' | 'unknown';
+  checks_status: 'pending' | 'passing' | 'failing' | 'unknown';
+  checks_summary: string;
+  approval_status: 'pending' | 'approved' | 'changes_requested' | 'unknown';
+  approved_sha: string | null;
+  approvers: string[];
+  merge_status: 'unmerged' | 'mergeable' | 'conflicting' | 'merged' | 'unknown';
+  merged_at: string | null;
+  merge_commit_sha: string | null;
+  deployment_status: 'not_deployed' | 'in_progress' | 'deployed' | 'failed' | 'unknown';
+  deployment_env: string | null;
+  deployed_sha: string | null;
+  card_reviewed_sha: string | null;
+  commit_matches_review: boolean;
+  updated_at: string;
+}
+
+export interface WorkflowStepCheckpoint {
+  step_id: string;
+  step_name: string;
+  status: 'pending' | 'running' | 'waiting_confirmation' | 'completed' | 'failed' | 'rejected';
+  attempt_count: number;
+  side_effect: boolean;
+  requires_confirmation: boolean;
+  idempotency_key: string;
+  output: unknown;
+  error: string | null;
+  confirmed_by: string | null;
+  confirmed_at: string | null;
+  updated_at: string;
+}
+
+export interface WorkflowRun {
+  id: string;
+  workflow_name: string;
+  card_id: string | null;
+  status: 'pending' | 'running' | 'waiting_confirmation' | 'completed' | 'failed' | 'canceled';
+  current_step_id: string | null;
+  input: Record<string, unknown>;
+  steps: WorkflowStepCheckpoint[];
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface KnowledgeDraft {
+  id: string;
+  card_id: string;
+  project_id: string | null;
+  title: string;
+  status: 'draft' | 'published' | 'dismissed';
+  sources: SourceRef[];
+  decisions: string[];
+  evidence: string[];
+  open_issues: string[];
+  markdown_body: string;
+  confirmed_by: string | null;
+  published_at: string | null;
+  published_path: string | null;
+  created_at: string;
+  updated_at: string;
 }

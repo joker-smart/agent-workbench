@@ -10,21 +10,35 @@ import type {
   AuthorizationRecord,
   Card,
   CardEvent,
+  CoreStatus,
   PermissionMode,
+  Priority,
+  SessionContextInspection,
   SessionEvent,
   SessionKind,
   SessionStatus,
   SlackReplyDraftPayload,
   TaskContextSnapshot,
+  WorktreeBinding,
 } from '../../shared/types.js';
 import { parseNaturalLanguageStatusIntent } from '../../shared/state-machine.js';
 import { nowUtcIso } from '../../shared/time.js';
 import { BoardService } from './board-service.js';
 import { CardService } from './card-service.js';
 import { discussionEntries, draftArgs, historyArgs, repoArgs } from './card-tools.js';
-import { buildServerRequestApprovalResult, CodexAppServerProvider } from './codex-provider.js';
+import {
+  buildServerRequestApprovalResult,
+  CodexAppServerProvider,
+  resolveApprovalPolicy,
+  resolveSandboxPolicy,
+} from './codex-provider.js';
 import { WorktreeService } from './worktree-service.js';
-import { buildSlackMcpInstructionBlock, SLACK_DRAFT_RULE, SLACK_READ_ONLY } from './slack-mcp-discovery.js';
+import {
+  buildSlackMcpInstructionBlock,
+  discoverSlackMcpInfo,
+  SLACK_DRAFT_RULE,
+  SLACK_READ_ONLY,
+} from './slack-mcp-discovery.js';
 import { assertPathInsideAllowedRoots } from '../config.js';
 
 /**
@@ -42,6 +56,7 @@ export interface PendingApproval {
   method: string;
   title: string;
   detail: string;
+  category?: 'local_read' | 'local_write' | 'external_write';
   created_at: string;
 }
 
@@ -56,7 +71,78 @@ export interface LiveStreamState {
   approval_mode?: ApprovalMode;
 }
 
-// In `full` approval mode, auto-accept MCP tool confirmation requests (both read and write),
+export type ServerRequestActionCategory = 'local_read' | 'local_write' | 'external_write';
+
+const MCP_READ_ONLY_TOOL_REGEX =
+  /(?:^|[-_.:/\s"])(?:read|get|list|search|query|fetch|find|describe|info|history|replies|view|inspect|lookup|users|channels|conversations|post[-_]search)(?:$|[-_.:/\s"])/i;
+const MCP_WRITE_TOOL_REGEX =
+  /(?:^|[-_.:/\s"])(?:send|post(?!-search|_search)|create|update|patch|delete|remove|edit|write|put|merge|approve|publish|upload|reply|react|add[-_]reaction|invite|kick|ban|archive|set[-_]|deploy|trigger|submit|close|reopen)(?:$|[-_.:/\s"])/i;
+const EXTERNAL_WRITE_CMD_REGEX =
+  /(?:^|[;&|]\s*|\s)(?:git\s+push\b|gh\s+(?:pr|issue|release)\s+(?:create|merge|close|reopen|edit|review|comment|ready|delete)\b|glab\s+(?:mr|issue|release)\s+(?:create|merge|close|reopen|edit|approve|note|delete)\b|npm\s+publish\b|pnpm\s+publish\b|yarn\s+publish\b|kubectl\s+(?:apply|delete|patch|scale|rollout|replace)\b|terraform\s+(?:apply|destroy)\b|helm\s+(?:install|upgrade|uninstall)\b)/i;
+const CURL_WGET_WRITE_REGEX =
+  /\b(?:curl|wget)\b[^;\n]*(?:(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b|(?:-d|--data|--data-raw|--data-binary|--form|-F|--upload-file|-T)\b)/i;
+const LOCALHOST_URL_REGEX = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|\s|$)/i;
+
+/**
+ * Feature 04: Separate full local access from external writes (including direct MCP calls).
+ * - MCP tools default to fail-closed (`external_write`) unless explicitly recognized as read-only.
+ * - Shell commands performing git push / PR merge / deploy / non-loopback HTTP writes are `external_write`.
+ */
+export function classifyServerRequestAction(req: {
+  method: string;
+  params: Record<string, unknown>;
+}): { category: ServerRequestActionCategory; reason: string; isMcp: boolean; isSlackWrite: boolean } {
+  const method = (req.method ?? '').toLowerCase();
+  const params = req.params ?? {};
+  const meta =
+    params._meta && typeof params._meta === 'object' ? (params._meta as Record<string, unknown>) : {};
+  const serverName = String(params.serverName ?? params.server ?? '').toLowerCase();
+  const toolName = String(
+    params.toolName ?? params.tool ?? params.name ?? meta.tool_name ?? meta.toolName ?? meta.tool ?? ''
+  ).toLowerCase();
+  const message = String(params.message ?? '').toLowerCase();
+  const isMcp = method === 'mcpserver/elicitation/request' || method.includes('mcp') || Boolean(serverName);
+
+  if (isMcp) {
+    const inspectTarget = toolName || message;
+    const isSlack = serverName.includes('slack') || inspectTarget.includes('slack');
+    const looksReadOnly =
+      Boolean(inspectTarget) &&
+      MCP_READ_ONLY_TOOL_REGEX.test(inspectTarget) &&
+      !MCP_WRITE_TOOL_REGEX.test(inspectTarget);
+    if (looksReadOnly) {
+      return { category: 'local_read', reason: `只读 MCP 查询 (${serverName || 'mcp'}:${toolName || 'read'})`, isMcp: true, isSlackWrite: false };
+    }
+    return {
+      category: 'external_write',
+      reason: `外部 MCP 写入或未明确只读的工具调用 (${serverName || 'mcp'}:${toolName || 'unknown'})`,
+      isMcp: true,
+      isSlackWrite: isSlack,
+    };
+  }
+
+  if (method.includes('filechange') || method.includes('patch')) {
+    return { category: 'local_write', reason: '本地文件修改', isMcp: false, isSlackWrite: false };
+  }
+
+  if (method.includes('commandexecution') || method.includes('exec')) {
+    const cmdRaw = Array.isArray(params.command)
+      ? params.command.map(String).join(' ')
+      : String(params.command ?? (params.parsedCmd as Record<string, unknown>)?.command ?? params.cmd ?? '');
+    const cmd = cmdRaw.trim();
+    if (
+      EXTERNAL_WRITE_CMD_REGEX.test(cmd) ||
+      (CURL_WGET_WRITE_REGEX.test(cmd) && !LOCALHOST_URL_REGEX.test(cmd))
+    ) {
+      return { category: 'external_write', reason: `外部写入命令：${cmd.slice(0, 120)}`, isMcp: false, isSlackWrite: false };
+    }
+    return { category: 'local_write', reason: `本地命令执行：${cmd.slice(0, 120)}`, isMcp: false, isSlackWrite: false };
+  }
+
+  return { category: 'external_write', reason: `未知审批请求：${req.method}`, isMcp: false, isSlackWrite: false };
+}
+
+// In `full` approval mode, auto-accept read-only MCP tool confirmation requests,
 // while still surfacing genuine user-input forms (non-empty requestedSchema) or OAuth URL prompts.
 function isAutoApprovableMcpRequest(method: string, params: Record<string, unknown>): boolean {
   if (method !== 'mcpServer/elicitation/request') return true;
@@ -104,13 +190,17 @@ export class SessionService extends EventEmitter {
           this.handleCardTool(req, matchingSession);
           return;
         }
-        const isFileEditRequest = req.method.includes('fileChange') || req.method.includes('Patch');
+        const classified = classifyServerRequestAction(req);
+        const isWritableSession =
+          Boolean(matchingSession) &&
+          (matchingSession!.session_kind === 'work' || matchingSession!.session_kind === 'standalone') &&
+          matchingSession!.permission_mode !== 'read_only';
         const canSurfaceApproval =
           Boolean(matchingSession) &&
-          (matchingSession!.session_kind === 'work' ||
-            (matchingSession!.session_kind === 'review' && !isFileEditRequest));
+          (isWritableSession ||
+            (matchingSession!.session_kind === 'review' && classified.category === 'local_read'));
         if (!canSurfaceApproval || !matchingSession) {
-          // If no matching approvable session found (including read-only question sub-sessions), decline safely so app-server doesn't hang
+          // If no matching approvable session found (including read-only question/verify/review write requests), decline safely so app-server doesn't hang
           this.codexProvider.respondToServerRequest(
             req.requestId,
             buildServerRequestApprovalResult(req.method, 'decline')
@@ -125,11 +215,15 @@ export class SessionService extends EventEmitter {
             req.params?.reason ??
             req.method
         );
-        const isMcpApproval =
-          req.method === 'mcpServer/elicitation/request' ||
-          req.method.toLowerCase().includes('mcp');
+        const isMcpApproval = classified.isMcp;
         const serverName = String(req.params?.serverName ?? req.params?.server ?? 'mcp');
-        const toolName = String(req.params?.toolName ?? req.params?.tool ?? req.params?.name ?? '');
+        const meta =
+          req.params?._meta && typeof req.params._meta === 'object'
+            ? (req.params._meta as Record<string, unknown>)
+            : {};
+        const toolName = String(
+          req.params?.toolName ?? req.params?.tool ?? req.params?.name ?? meta.tool_name ?? meta.tool ?? ''
+        );
         const isSlackMcp =
           isMcpApproval &&
           (serverName.toLowerCase().includes('slack') || toolName.toLowerCase().includes('slack'));
@@ -137,19 +231,38 @@ export class SessionService extends EventEmitter {
         const approval: PendingApproval = {
           request_id: req.requestId,
           method: req.method,
-          title: isSlackMcp
-            ? `确认执行 Slack MCP 操作${toolName ? `（${toolName}）` : ''}`
-            : isMcpApproval
-              ? `MCP 工具请求确认（${serverName}）`
-              : req.method.includes('fileChange') || req.method.includes('Patch')
-                ? 'Codex 请求修改文件'
-                : 'Codex 请求执行命令',
+          category: classified.category,
+          title: classified.isSlackWrite
+            ? `外部写入拦截：确认执行 Slack MCP 发送${toolName ? `（${toolName}）` : ''}`
+            : classified.category === 'external_write'
+              ? isMcpApproval
+                ? `外部写入需授权：MCP 工具（${serverName}${toolName ? ` / ${toolName}` : ''}）`
+                : '外部写入需授权：Codex 请求执行外部写入命令'
+              : isSlackMcp
+                ? `确认执行 Slack MCP 只读查询${toolName ? `（${toolName}）` : ''}`
+                : isMcpApproval
+                  ? `MCP 工具请求确认（${serverName}）`
+                  : req.method.includes('fileChange') || req.method.includes('Patch')
+                    ? 'Codex 请求修改文件'
+                    : 'Codex 请求执行命令',
           detail: cmd,
           created_at: nowUtcIso(),
         };
 
         const st = this.liveStreams.get(matchingSession.id);
-        if (st?.approval_mode === 'full' && (!isMcpApproval || isAutoApprovableMcpRequest(req.method, req.params))) {
+        // Feature 04 & P0 Fix:
+        // - `full` mode NEVER auto-approves `external_write` (MCP writes, git push, PR merge, etc.).
+        // - `read_only` or `local_analysis` sessions NEVER auto-approve file changes (`fileChange`/`Patch`).
+        const isFileChangeReq = req.method.includes('fileChange') || req.method.includes('Patch');
+        const allowsLocalWriteAuto =
+          matchingSession.permission_mode === 'local_edit' ||
+          (!isFileChangeReq && matchingSession.permission_mode !== 'read_only');
+        if (
+          st?.approval_mode === 'full' &&
+          classified.category !== 'external_write' &&
+          (classified.category !== 'local_write' || allowsLocalWriteAuto) &&
+          (!isMcpApproval || isAutoApprovableMcpRequest(req.method, req.params))
+        ) {
           this.codexProvider.respondToServerRequest(
             req.requestId,
             buildServerRequestApprovalResult(req.method, 'accept')
@@ -173,7 +286,10 @@ export class SessionService extends EventEmitter {
   public respondToApproval(sessionId: string, requestId: number | string, decision: 'accept' | 'decline'): AgentSession {
     const session = this.getSession(sessionId);
     if (!session) throw new Error(`会话不存在：${sessionId}`);
-    if (session.session_kind !== 'work' && session.session_kind !== 'review') {
+    if (
+      session.permission_mode === 'read_only' ||
+      (session.session_kind !== 'work' && session.session_kind !== 'standalone' && session.session_kind !== 'review')
+    ) {
       throw new Error('只读子会话不允许执行审批操作');
     }
     const st = this.liveStreams.get(sessionId);
@@ -214,6 +330,7 @@ export class SessionService extends EventEmitter {
       if (tool === 'history') {
         const parsed = historyArgs.safeParse(args);
         if (!parsed.success) return reply(false, '只接受可选关键词 query 和正整数 before');
+        if (!session.card_id) return reply(false, '独立对话未关联任务卡片');
         const { query, before } = parsed.data;
         const limit = session.context_snapshot_sequence;
         if (limit === null) return reply(false, '当前会话缺少卡片快照');
@@ -224,7 +341,7 @@ export class SessionService extends EventEmitter {
         const page = entries.slice(-6);
         return reply(true, { entries: page, next_before: entries.length > page.length ? page[0].sequence : null });
       }
-      if (tool !== 'slack_draft' || session.session_kind !== 'work') return reply(false, '此会话不支持该工具');
+      if (tool !== 'slack_draft' || session.session_kind !== 'work' || !session.card_id) return reply(false, '此会话不支持该工具');
       const parsed = draftArgs.safeParse(args);
       if (!parsed.success || !parsed.data.text.trim()) return reply(false, '请检查草稿正文和 Slack 目标参数');
       const { text, channel_id, thread_ts, recipient_name } = parsed.data;
@@ -451,9 +568,15 @@ export class SessionService extends EventEmitter {
 
     const permissionMode: PermissionMode = input.permissionMode ?? 'local_analysis';
     const codexProfile = this.boardService.getModelProfileByKind('codex_provider_profile');
-    const modelId = input.modelId ?? codexProfile?.model ?? 'o4-mini';
-    const reasoningEffort =
+    const requestedModelId = input.modelId ?? codexProfile?.model ?? 'o4-mini';
+    const requestedReasoningEffort =
       input.reasoningEffort ?? String(codexProfile?.reasoning_params?.reasoning_effort ?? 'medium');
+    const liveModels = this.codexProvider.getCapabilities().models;
+    const modelId =
+      liveModels.length > 0 && !liveModels.some((m) => m.id === requestedModelId)
+        ? liveModels[0].id
+        : requestedModelId;
+    const reasoningEffort = requestedReasoningEffort;
 
     const homeDir = path.resolve(os.homedir());
     const configuredRepoRoots = this.boardService
@@ -475,6 +598,7 @@ export class SessionService extends EventEmitter {
     let branch: string | null = null;
     let baseBranch: string | null = input.baseBranch ?? null;
     let baseCommitSha: string | null = null;
+    const worktreeBindings: WorktreeBinding[] = [];
     const candidateCwd = computeCommonParentDir(selectedRepos) ?? process.cwd();
     let cwd: string;
     try {
@@ -484,31 +608,71 @@ export class SessionService extends EventEmitter {
       // fall back to the first validated repo or process.cwd() instead of failing.
       cwd = assertPathInsideAllowedRoots(selectedRepos[0] ?? process.cwd(), allowedRoots);
     }
-    let createdWorktreeRepo: string | null = null;
+    const createdWorktreesForCleanup: Array<{ repoPath: string; worktreePath: string }> = [];
 
-    if (input.repoPath && !input.skipWorktree) {
-      // Legacy / explicit single-repo worktree creation
+    // Feature 07: Provision isolated worktrees for every selected repo when editing,
+    // or for explicit legacy single repoPath when not skipped. Keep discussion (read_only / local_analysis with repoPaths only) read-only.
+    const reposToProvision: string[] = !input.skipWorktree
+      ? permissionMode === 'local_edit' && selectedRepos.length > 0
+        ? selectedRepos
+        : input.repoPath
+          ? [assertPathInsideAllowedRoots(input.repoPath, allowedRoots)]
+          : []
+      : [];
+
+    for (let i = 0; i < reposToProvision.length; i++) {
+      const repoPath = reposToProvision[i];
+      const slug = worktreeKey.toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+      const expectedBranch = `task/${slug}`;
+      this.assertNoWorktreeCollision({ cardId: card.id, repoPath, branch: expectedBranch });
       const wt = this.worktreeService.createWorktree({
         cardId: worktreeKey,
-        repoPath: input.repoPath,
+        repoPath,
         baseBranch: input.baseBranch,
+        branchName: expectedBranch,
       });
-      worktreePath = wt.worktreePath;
-      branch = wt.branchName;
-      baseBranch = wt.baseBranch;
-      baseCommitSha = wt.baseCommitSha;
-      cwd = wt.worktreePath;
+      this.assertNoWorktreeCollision({
+        cardId: card.id,
+        repoPath: wt.repoPath,
+        worktreePath: wt.worktreePath,
+        branch: wt.branchName,
+      });
       if (!wt.reused) {
-        createdWorktreeRepo = wt.repoPath;
+        createdWorktreesForCleanup.push({ repoPath: wt.repoPath, worktreePath: wt.worktreePath });
       }
-
+      worktreeBindings.push({
+        repo_path: wt.repoPath,
+        worktree_path: wt.worktreePath,
+        branch: wt.branchName,
+        base_branch: wt.baseBranch,
+        base_commit_sha: wt.baseCommitSha,
+        status: 'active',
+        created_at: nowUtcIso(),
+      });
       this.cardService.appendSystemEvent(card.id, 'worktree_created', {
         actor_type: 'system',
         actor_name: 'WorktreeService',
         source: 'worktree',
-        new_value: { worktree_path: worktreePath, branch, base_branch: baseBranch, base_commit_sha: baseCommitSha },
-        idempotency_key: input.idempotencyKey ? `${input.idempotencyKey}:wt` : null,
+        new_value: {
+          repo_path: wt.repoPath,
+          worktree_path: wt.worktreePath,
+          branch: wt.branchName,
+          base_branch: wt.baseBranch,
+          base_commit_sha: wt.baseCommitSha,
+        },
+        idempotency_key: input.idempotencyKey ? `${input.idempotencyKey}:wt:${i}` : null,
       });
+    }
+
+    if (worktreeBindings.length > 0) {
+      worktreePath = worktreeBindings[0].worktree_path;
+      branch = worktreeBindings[0].branch;
+      baseBranch = worktreeBindings[0].base_branch;
+      baseCommitSha = worktreeBindings[0].base_commit_sha;
+      cwd =
+        worktreeBindings.length === 1
+          ? worktreeBindings[0].worktree_path
+          : (computeCommonParentDir(worktreeBindings.map((b) => b.worktree_path)) ?? worktreeBindings[0].worktree_path);
     }
 
     try {
@@ -541,18 +705,20 @@ export class SessionService extends EventEmitter {
           .prepare(
             `INSERT INTO agent_sessions (
               id, card_id, session_kind, parent_session_id, agent_type, cwd, worktree_path,
-              branch, base_branch, base_commit_sha, status, provider_session_id, provider_thread_id,
-              provider_version, model_profile_id, model_id, reasoning_effort,
+              worktree_bindings_json, branch, base_branch, base_commit_sha, status,
+              provider_session_id, provider_thread_id, provider_version, model_profile_id,
+              model_id, requested_model_id, reasoning_effort, requested_reasoning_effort,
               task_context_snapshot_id, context_snapshot_sequence, last_event_sequence,
               last_seen_at, permission_mode, write_lease_owner, write_lease_expires_at,
               created_at
-            ) VALUES (?, ?, 'work', NULL, 'codex', ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
+            ) VALUES (?, ?, 'work', NULL, 'codex', ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
           )
           .run(
             sessionId,
             card.id,
             cwd,
             worktreePath,
+            JSON.stringify(worktreeBindings),
             branch,
             baseBranch,
             baseCommitSha,
@@ -561,7 +727,9 @@ export class SessionService extends EventEmitter {
             this.codexProvider.getCapabilities().providerVersion,
             codexProfile?.id ?? null,
             modelId,
+            requestedModelId,
             reasoningEffort,
+            requestedReasoningEffort,
             snapshot.id,
             snapshot.snapshot_sequence,
             now,
@@ -575,7 +743,12 @@ export class SessionService extends EventEmitter {
         const current = this.cardService.getCard(card.id);
         if (!current) throw new Error(`卡片不存在：${card.id}`);
         const nextSessionRefs = [...current.session_refs, sessionId];
-        const nextBranches = branch ? Array.from(new Set([...current.branch_refs, branch])) : current.branch_refs;
+        const nextBranches =
+          worktreeBindings.length > 0
+            ? Array.from(new Set([...current.branch_refs, ...worktreeBindings.map((b) => b.branch)]))
+            : branch
+              ? Array.from(new Set([...current.branch_refs, branch]))
+              : current.branch_refs;
         const nextRepos = Array.from(new Set([...current.repository_refs, ...selectedRepos]));
         this.wbDb.db
           .prepare('UPDATE cards SET session_refs_json = ?, branch_refs_json = ?, repository_refs_json = ?, updated_at = ? WHERE id = ?')
@@ -613,15 +786,632 @@ export class SessionService extends EventEmitter {
       this.emit('session_updated', session);
       return { session, snapshot, reused: false };
     } catch (err) {
-      if (createdWorktreeRepo && worktreePath) {
+      for (const created of createdWorktreesForCleanup) {
         try {
-          this.worktreeService.removeWorktree(createdWorktreeRepo, worktreePath, true);
+          this.worktreeService.removeWorktree(created.repoPath, created.worktreePath, true);
         } catch {
           // ignore cleanup errors
         }
       }
       throw err;
     }
+  }
+
+  /**
+   * Feature 05 & 08: Start a standalone native Codex chat (or independent read-only analysis/review session)
+   * with NO task card, NO card prompt injection, and NO card status changes.
+   * Retains native Codex memory, project rules (AGENTS.md/CLAUDE.md), and native tools.
+   */
+  public async startStandaloneSession(input?: {
+    title?: string;
+    sessionKind?: 'standalone' | 'review' | 'question';
+    cwd?: string;
+    repoPaths?: string[];
+    modelId?: string;
+    reasoningEffort?: string;
+    permissionMode?: PermissionMode;
+    approvalMode?: ApprovalMode;
+  }): Promise<AgentSession> {
+    const kind = input?.sessionKind ?? 'standalone';
+    if (kind !== 'standalone' && kind !== 'review' && kind !== 'question') {
+      throw new Error(`非法的独立会话类型：${String(kind)}`);
+    }
+    const isReadOnlyKind = kind === 'review' || kind === 'question';
+    const permissionMode: PermissionMode = isReadOnlyKind
+      ? 'read_only'
+      : input?.permissionMode ?? 'local_analysis';
+
+    const codexProfile = this.boardService.getModelProfileByKind('codex_provider_profile');
+    const requestedModelId = input?.modelId ?? codexProfile?.model ?? 'o4-mini';
+    const requestedReasoningEffort =
+      input?.reasoningEffort ?? String(codexProfile?.reasoning_params?.reasoning_effort ?? 'medium');
+    const liveModels = this.codexProvider.getCapabilities().models;
+    const modelId =
+      liveModels.length > 0 && !liveModels.some((m) => m.id === requestedModelId)
+        ? liveModels[0].id
+        : requestedModelId;
+
+    const homeDir = path.resolve(os.homedir());
+    const configuredRepoRoots = this.boardService
+      .getRepoIndex()
+      .map((r) => path.resolve(r.path.trim()))
+      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+
+    const selectedRepos = Array.from(
+      new Set((input?.repoPaths ?? []).map((p) => p.trim()).filter(Boolean))
+    ).map((repo) => assertPathInsideAllowedRoots(repo, allowedRoots));
+
+    const rawCwd = input?.cwd?.trim() || computeCommonParentDir(selectedRepos) || process.cwd();
+    let cwd: string;
+    try {
+      cwd = assertPathInsideAllowedRoots(rawCwd, allowedRoots);
+    } catch {
+      cwd = assertPathInsideAllowedRoots(selectedRepos[0] ?? process.cwd(), allowedRoots);
+    }
+
+    const thread = await this.codexProvider.startThread({
+      cwd,
+      modelId,
+      permissionMode,
+      approvalMode: isReadOnlyKind ? undefined : input?.approvalMode,
+      // No cardTools: pure native Codex chat / independent read-only analysis
+    });
+
+    const now = nowUtcIso();
+    const sessionId =
+      kind === 'standalone'
+        ? `sess-chat-${crypto.randomBytes(4).toString('hex')}`
+        : `sess-ro-${crypto.randomBytes(4).toString('hex')}`;
+    const defaultTitle =
+      input?.title?.trim() ||
+      (kind === 'review' ? '只读代码评审' : kind === 'question' ? '只读分析对话' : '自由对话');
+
+    this.wbDb.db
+      .prepare(
+        `INSERT INTO agent_sessions (
+          id, card_id, title, session_kind, parent_session_id, agent_type, cwd,
+          worktree_bindings_json, status, provider_session_id, provider_thread_id,
+          provider_version, model_profile_id, model_id, requested_model_id,
+          reasoning_effort, requested_reasoning_effort, last_event_sequence,
+          last_seen_at, permission_mode, created_at
+        ) VALUES (?, NULL, ?, ?, NULL, 'codex', ?, '[]', 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      )
+      .run(
+        sessionId,
+        defaultTitle,
+        kind,
+        cwd,
+        thread.providerSessionId,
+        thread.threadId,
+        this.codexProvider.getCapabilities().providerVersion,
+        codexProfile?.id ?? null,
+        modelId,
+        requestedModelId,
+        requestedReasoningEffort,
+        requestedReasoningEffort,
+        now,
+        permissionMode,
+        now
+      );
+
+    const session = this.getSession(sessionId)!;
+    this.emit('session_updated', session);
+    return session;
+  }
+
+  /**
+   * Feature 06: One-click conversion of a standalone chat session to a task card
+   * with continuous chat history (same session ID, same Codex thread, zero duplicate events).
+   */
+  public convertStandaloneToCard(
+    sessionId: string,
+    input?: {
+      title?: string;
+      description?: string;
+      boardId?: string;
+      projectId?: string | null;
+      status?: CoreStatus;
+      priority?: Priority;
+      repoPaths?: string[];
+      leaseOwner?: string;
+    }
+  ): { card: Card; session: AgentSession; alreadyConverted: boolean } {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`会话不存在：${sessionId}`);
+
+    // Idempotent: if already converted to a card, return existing card & session without duplicates
+    if (session.card_id) {
+      const existingCard = this.cardService.getCard(session.card_id);
+      if (!existingCard) throw new Error(`关联卡片不存在：${session.card_id}`);
+      return { card: existingCard, session, alreadyConverted: true };
+    }
+    if (session.session_kind !== 'standalone') {
+      throw new Error('仅独立对话支持一键转为任务卡片');
+    }
+
+    const events = this.getSessionEvents(sessionId, 0, 50);
+    const firstUserMsg = events.find((e) => e.event_type === 'user_message');
+    const firstUserText = typeof firstUserMsg?.payload?.text === 'string' ? firstUserMsg.payload.text.trim() : '';
+    const derivedTitle =
+      input?.title?.trim() ||
+      (session.title && session.title !== '自由对话' ? session.title.trim() : '') ||
+      (firstUserText ? firstUserText.split('\n')[0].slice(0, 60) : '由对话转换的任务');
+    const derivedDescription =
+      input?.description?.trim() ||
+      (firstUserText ? `由独立对话（${session.id}）转换：\n\n${firstUserText.slice(0, 800)}` : '');
+
+    const { card } = this.cardService.createCard({
+      title: derivedTitle,
+      summary: derivedTitle,
+      description: derivedDescription,
+      board_id: input?.boardId,
+      project_id: input?.projectId,
+      status: input?.status ?? 'in_progress',
+      priority: input?.priority ?? 'P2',
+      repository_refs: input?.repoPaths ?? (session.cwd ? [session.cwd] : []),
+      actor_type: 'user',
+      actor_name: '我',
+      source: 'session_convert',
+      idempotency_key: `convert_session:${session.id}`,
+    });
+
+    const now = nowUtcIso();
+    const leaseOwner = input?.leaseOwner ?? 'primary-web-client';
+    const leaseExpires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+    this.wbDb.transaction(() => {
+      const snapshot = this.createSnapshot(card, {
+        worktreeKey: card.id,
+        worktree_path: session.worktree_path,
+        branch: session.branch,
+        cwd: session.cwd,
+        permission_mode: session.permission_mode === 'read_only' ? 'local_analysis' : session.permission_mode,
+        repoPath: input?.repoPaths?.[0] ?? session.cwd ?? null,
+        repoPaths: input?.repoPaths ?? (session.cwd ? [session.cwd] : []),
+      });
+
+      this.wbDb.db
+        .prepare(
+          `UPDATE agent_sessions SET
+            card_id = ?,
+            session_kind = 'work',
+            task_context_snapshot_id = ?,
+            context_snapshot_sequence = ?,
+            permission_mode = CASE WHEN permission_mode = 'read_only' THEN 'local_analysis' ELSE permission_mode END,
+            write_lease_owner = ?,
+            write_lease_expires_at = ?,
+            last_seen_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          card.id,
+          snapshot.id,
+          snapshot.snapshot_sequence,
+          leaseOwner,
+          leaseExpires,
+          now,
+          session.id
+        );
+
+      const currentCard = this.cardService.getCard(card.id)!;
+      const nextSessionRefs = Array.from(new Set([...currentCard.session_refs, session.id]));
+      this.wbDb.db
+        .prepare('UPDATE cards SET session_refs_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextSessionRefs), now, card.id);
+    });
+
+    this.cardService.appendSystemEvent(card.id, 'session_bound', {
+      actor_type: 'user',
+      actor_name: '我',
+      source: 'session_convert',
+      new_value: {
+        session_id: session.id,
+        session_kind: 'work',
+        converted_from: 'standalone',
+        preserved_events_count: events.length,
+      },
+      idempotency_key: `convert_bind:${session.id}`,
+    });
+
+    const updatedSession = this.getSession(session.id)!;
+    const updatedCard = this.cardService.getCard(card.id)!;
+    this.emit('session_updated', updatedSession);
+    this.cardService.emit('card_updated', updatedCard);
+    return { card: updatedCard, session: updatedSession, alreadyConverted: false };
+  }
+
+  /**
+   * Feature 07: Check that no other active task/session holds the same worktree path or (repo, branch).
+   */
+  private assertNoWorktreeCollision(params: {
+    cardId: string | null;
+    sessionId?: string;
+    repoPath: string;
+    worktreePath?: string;
+    branch?: string;
+  }): void {
+    const activeRows = this.wbDb.db
+      .prepare("SELECT id, card_id, worktree_path, branch, worktree_bindings_json FROM agent_sessions WHERE status NOT IN ('closed', 'completed')")
+      .all() as Array<{
+      id: string;
+      card_id: string | null;
+      worktree_path: string | null;
+      branch: string | null;
+      worktree_bindings_json: string | null;
+    }>;
+
+    const normRepo = path.resolve(params.repoPath);
+    const normWt = params.worktreePath ? path.resolve(params.worktreePath) : null;
+
+    for (const row of activeRows) {
+      if (params.sessionId && row.id === params.sessionId) continue;
+      if (params.cardId && row.card_id === params.cardId) continue;
+      if (normWt && row.worktree_path && path.resolve(row.worktree_path) === normWt) {
+        throw new Error(`工作树路径已被其他活跃任务（${row.card_id ?? row.id}）占用，禁止并发共享：${normWt}`);
+      }
+      let bindings: WorktreeBinding[] = [];
+      try {
+        bindings = JSON.parse(row.worktree_bindings_json || '[]') as WorktreeBinding[];
+      } catch {
+        bindings = [];
+      }
+      for (const b of bindings) {
+        if (b.status === 'removed') continue;
+        if (normWt && path.resolve(b.worktree_path) === normWt) {
+          throw new Error(`工作树路径已被其他活跃任务（${row.card_id ?? row.id}）占用：${normWt}`);
+        }
+        if (params.branch && path.resolve(b.repo_path) === normRepo && b.branch === params.branch) {
+          throw new Error(`分支 ${params.branch} 在仓库 ${normRepo} 中已被其他活跃任务（${row.card_id ?? row.id}）占用`);
+        }
+      }
+    }
+  }
+
+  /**
+   * Feature 07: Automatically create & bind isolated worktrees per selected repo when entering edit mode.
+   */
+  public ensureEditWorktrees(
+    sessionId: string,
+    input?: { repoPaths?: string[]; baseBranch?: string }
+  ): { session: AgentSession; bindings: WorktreeBinding[] } {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`会话不存在：${sessionId}`);
+    if (session.session_kind !== 'work') {
+      throw new Error('仅工作会话允许创建可写工作树，讨论/只读会话保持只读');
+    }
+    const card = session.card_id ? this.cardService.getCard(session.card_id) : null;
+    if (!card) throw new Error('会话未关联有效任务卡片');
+
+    const homeDir = path.resolve(os.homedir());
+    const configuredRepoRoots = this.boardService
+      .getRepoIndex()
+      .map((r) => path.resolve(r.path.trim()))
+      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+
+    const targetRepos = Array.from(
+      new Set([...(input?.repoPaths ?? []), ...card.repository_refs].map((p) => p.trim()).filter(Boolean))
+    ).map((r) => assertPathInsideAllowedRoots(r, allowedRoots));
+
+    if (targetRepos.length === 0) {
+      throw new Error('未选择任何仓库，无法创建工作树');
+    }
+
+    const existingBindings = [...(session.worktree_bindings ?? [])];
+    const worktreeKey = this.worktreeKey(card, session);
+    const slug = worktreeKey.toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+    const branchName = `task/${slug}`;
+    const now = nowUtcIso();
+
+    for (const repoPath of targetRepos) {
+      const existing = existingBindings.find((b) => path.resolve(b.repo_path) === path.resolve(repoPath));
+      if (existing && existing.status === 'active') {
+        const check = this.worktreeService.validateWorktree(existing);
+        if (check.valid) continue;
+        if (check.status === 'missing') {
+          this.worktreeService.recoverWorktree(existing);
+          existing.status = 'active';
+          continue;
+        }
+        throw new Error(check.error ?? `已绑定工作树校验失败：${existing.worktree_path}`);
+      }
+
+      this.assertNoWorktreeCollision({ cardId: card.id, sessionId: session.id, repoPath, branch: branchName });
+      const wt = this.worktreeService.createWorktree({
+        cardId: worktreeKey,
+        repoPath,
+        baseBranch: input?.baseBranch,
+        branchName,
+      });
+      this.assertNoWorktreeCollision({
+        cardId: card.id,
+        sessionId: session.id,
+        repoPath: wt.repoPath,
+        worktreePath: wt.worktreePath,
+        branch: wt.branchName,
+      });
+
+      const binding: WorktreeBinding = {
+        repo_path: wt.repoPath,
+        worktree_path: wt.worktreePath,
+        branch: wt.branchName,
+        base_branch: wt.baseBranch,
+        base_commit_sha: wt.baseCommitSha,
+        status: 'active',
+        created_at: now,
+      };
+      existingBindings.push(binding);
+
+      this.cardService.appendSystemEvent(card.id, 'worktree_created', {
+        actor_type: 'system',
+        actor_name: 'WorktreeService',
+        source: 'worktree',
+        new_value: {
+          repo_path: wt.repoPath,
+          worktree_path: wt.worktreePath,
+          branch: wt.branchName,
+          base_branch: wt.baseBranch,
+          base_commit_sha: wt.baseCommitSha,
+        },
+      });
+    }
+
+    const primary = existingBindings[0];
+    const nextCwd =
+      existingBindings.length === 1
+        ? primary.worktree_path
+        : (computeCommonParentDir(existingBindings.map((b) => b.worktree_path)) ?? primary.worktree_path);
+
+    this.wbDb.transaction(() => {
+      this.wbDb.db
+        .prepare(
+          `UPDATE agent_sessions SET
+            permission_mode = 'local_edit',
+            cwd = ?,
+            worktree_path = ?,
+            worktree_bindings_json = ?,
+            branch = ?,
+            base_branch = ?,
+            base_commit_sha = ?,
+            last_seen_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          nextCwd,
+          primary.worktree_path,
+          JSON.stringify(existingBindings),
+          primary.branch,
+          primary.base_branch,
+          primary.base_commit_sha,
+          now,
+          session.id
+        );
+
+      const nextBranches = Array.from(new Set([...card.branch_refs, ...existingBindings.map((b) => b.branch)]));
+      const nextRepos = Array.from(new Set([...card.repository_refs, ...targetRepos]));
+      this.wbDb.db
+        .prepare('UPDATE cards SET branch_refs_json = ?, repository_refs_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextBranches), JSON.stringify(nextRepos), now, card.id);
+    });
+
+    const updated = this.getSession(session.id)!;
+    this.emit('session_updated', updated);
+    return { session: updated, bindings: existingBindings };
+  }
+
+  /**
+   * Feature 07: Validate all bound worktrees for a session (existence, branch, baseline ancestry).
+   */
+  public validateSessionWorktrees(sessionId: string): {
+    all_valid: boolean;
+    results: Array<WorktreeBinding & { valid: boolean; head_sha?: string; current_branch?: string; error?: string }>;
+  } {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`会话不存在：${sessionId}`);
+    const bindings = session.worktree_bindings ?? [];
+    const results = bindings.map((b) => {
+      const check = this.worktreeService.validateWorktree(b);
+      return {
+        ...b,
+        status: check.status,
+        valid: check.valid,
+        head_sha: check.headSha,
+        current_branch: check.currentBranch,
+        error: check.error,
+      };
+    });
+    return { all_valid: results.every((r) => r.valid), results };
+  }
+
+  /**
+   * Feature 07: Recover missing worktrees bound to a session.
+   */
+  public recoverSessionWorktrees(sessionId: string): {
+    session: AgentSession;
+    recovered: string[];
+    failed: Array<{ worktree_path: string; error: string }>;
+  } {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`会话不存在：${sessionId}`);
+    const bindings = [...(session.worktree_bindings ?? [])];
+    const recovered: string[] = [];
+    const failed: Array<{ worktree_path: string; error: string }> = [];
+
+    for (const b of bindings) {
+      const check = this.worktreeService.validateWorktree(b);
+      if (check.valid) {
+        b.status = 'active';
+        continue;
+      }
+      if (check.status === 'missing') {
+        try {
+          this.worktreeService.recoverWorktree(b);
+          b.status = 'active';
+          recovered.push(b.worktree_path);
+        } catch (err) {
+          b.status = 'conflict';
+          failed.push({ worktree_path: b.worktree_path, error: (err as Error).message });
+        }
+      } else {
+        b.status = 'conflict';
+        failed.push({ worktree_path: b.worktree_path, error: check.error ?? '工作树冲突' });
+      }
+    }
+
+    this.wbDb.db
+      .prepare('UPDATE agent_sessions SET worktree_bindings_json = ?, last_seen_at = ? WHERE id = ?')
+      .run(JSON.stringify(bindings), nowUtcIso(), session.id);
+
+    const updated = this.getSession(session.id)!;
+    this.emit('session_updated', updated);
+    return { session: updated, recovered, failed };
+  }
+
+  /**
+   * Feature 09: Redacted context inspector showing actual workbench additions,
+   * effective vs requested model & reasoning, repos, worktrees, and tools.
+   */
+  public inspectSessionContext(
+    sessionId: string,
+    opts?: { requestedApprovalMode?: ApprovalMode }
+  ): SessionContextInspection {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`会话不存在：${sessionId}`);
+
+    const card = session.card_id ? this.cardService.getCard(session.card_id) : null;
+    const snapshot = session.task_context_snapshot_id ? this.getSnapshot(session.task_context_snapshot_id) : null;
+    const liveStream = this.liveStreams.get(sessionId);
+    const requestedApprovalMode = opts?.requestedApprovalMode ?? liveStream?.approval_mode ?? null;
+    const effectivePermissionMode: PermissionMode =
+      session.session_kind === 'question' || session.session_kind === 'verify'
+        ? 'read_only'
+        : session.permission_mode;
+    const effectiveApprovalModeForPolicy =
+      effectivePermissionMode === 'read_only' ? undefined : requestedApprovalMode ?? undefined;
+
+    const requestedModel = session.requested_model_id ?? session.model_id;
+    const effectiveModel = session.model_id;
+    const requestedEffort = session.requested_reasoning_effort ?? session.reasoning_effort;
+    const effectiveEffort = session.reasoning_effort;
+
+    const additions: SessionContextInspection['workbench_additions'] = [];
+    if (session.session_kind === 'standalone' && !card) {
+      additions.push({
+        label: '工作台附加提示词',
+        content: '无（原生 Codex 独立对话模式，保留原生记忆、项目规则与工具）',
+        redactions_count: 0,
+      });
+    } else if (card && snapshot) {
+      const redactedReq = redactInspectorText(snapshot.user_requirements);
+      additions.push({
+        label: `任务上下文快照 (#${snapshot.snapshot_sequence})`,
+        content: redactedReq.text,
+        redactions_count: redactedReq.count,
+      });
+      if (snapshot.confirmed_scope) {
+        const redactedScope = redactInspectorText(snapshot.confirmed_scope);
+        additions.push({
+          label: '已确认范围',
+          content: redactedScope.text,
+          redactions_count: redactedScope.count,
+        });
+      }
+      if (snapshot.prohibitions.length > 0) {
+        const redactedProhib = redactInspectorText(snapshot.prohibitions.join('\n'));
+        additions.push({
+          label: '安全禁止事项',
+          content: redactedProhib.text,
+          redactions_count: redactedProhib.count,
+        });
+      }
+    }
+
+    const slackMcp = discoverSlackMcpInfo();
+    const hasNativeCardTools =
+      Boolean(session.provider_thread_id && this.toolThreads.has(session.provider_thread_id)) ||
+      (card
+        ? this.cardService.getEvents(card.id).some((ev) => {
+            if (ev.event_type !== 'session_bound') return false;
+            const val = ev.new_value as { session_id?: string; card_tools?: boolean } | null;
+            return val?.session_id === session.id && val?.card_tools === true;
+          })
+        : false);
+
+    const workbenchTools =
+      session.session_kind === 'standalone'
+        ? []
+        : hasNativeCardTools
+          ? session.session_kind === 'work'
+            ? ['workbench.repos', 'workbench.history', 'workbench.slack_draft']
+            : ['workbench.repos', 'workbench.history']
+          : [];
+
+    const userMsgRows = this.wbDb.db
+      .prepare(
+        `SELECT * FROM session_events
+         WHERE session_id = ? AND event_type = 'user_message'
+         ORDER BY sequence DESC LIMIT 100`
+      )
+      .all(sessionId) as Array<Record<string, unknown>>;
+    const turnInjections: SessionContextInspection['turn_injections'] = userMsgRows
+      .reverse()
+      .map((row) => {
+        const p = JSON.parse(String(row.payload_json ?? '{}')) as Record<string, unknown>;
+        const rawUserText = typeof p.text === 'string' ? p.text : '';
+        const userPreview = redactInspectorText(rawUserText.slice(0, 120)).text;
+        const injectedRaw = typeof p.injected_context === 'string' ? p.injected_context : null;
+        const redactedInjected = injectedRaw ? redactInspectorText(injectedRaw) : null;
+        return {
+          sequence: Number(row.sequence),
+          created_at: String(row.created_at),
+          user_preview: userPreview,
+          injected_context: redactedInjected ? redactedInjected.text : null,
+          injected_chars: typeof p.injected_chars === 'number' ? p.injected_chars : (injectedRaw?.length ?? 0),
+          redactions_count:
+            typeof p.injected_redactions_count === 'number'
+              ? p.injected_redactions_count
+              : (redactedInjected?.count ?? 0),
+          requested_model_id: typeof p.requested_model_id === 'string' ? p.requested_model_id : null,
+          effective_model_id: typeof p.model_id === 'string' ? p.model_id : null,
+          requested_reasoning_effort:
+            typeof p.requested_reasoning_effort === 'string' ? p.requested_reasoning_effort : null,
+          effective_reasoning_effort: typeof p.reasoning_effort === 'string' ? p.reasoning_effort : null,
+        };
+      });
+
+    return {
+      session_id: session.id,
+      session_kind: session.session_kind,
+      card_id: session.card_id,
+      permission_mode: effectivePermissionMode,
+      settings: {
+        requested_model_id: requestedModel,
+        effective_model_id: effectiveModel,
+        model_overridden: Boolean(requestedModel && effectiveModel && requestedModel !== effectiveModel),
+        requested_reasoning_effort: requestedEffort,
+        effective_reasoning_effort: effectiveEffort,
+        reasoning_overridden: Boolean(requestedEffort && effectiveEffort && requestedEffort !== effectiveEffort),
+        requested_approval_mode: requestedApprovalMode,
+        effective_approval_policy: resolveApprovalPolicy(effectivePermissionMode, effectiveApprovalModeForPolicy),
+        effective_sandbox_policy: resolveSandboxPolicy(effectivePermissionMode, effectiveApprovalModeForPolicy),
+      },
+      repos: {
+        cwd: session.cwd,
+        bound_repos: snapshot && card ? resolveSnapshotRepos(snapshot, card) : (card?.repository_refs ?? (session.cwd ? [session.cwd] : [])),
+        worktree_path: session.worktree_path,
+        worktree_bindings: session.worktree_bindings ?? [],
+      },
+      tools: {
+        workbench_tools: workbenchTools,
+        native_codex_tools_enabled: true,
+        mcp_servers: slackMcp.available ? [slackMcp.serverName] : [],
+        skills_count: this.codexProvider.getCapabilities().skills.length,
+      },
+      workbench_additions: additions,
+      turn_injections: turnInjections,
+      redacted: true,
+    };
   }
 
   /**
@@ -636,6 +1426,7 @@ export class SessionService extends EventEmitter {
     parentSessionId?: string | null;
     modelId?: string;
     reasoningEffort?: string;
+    repoPaths?: string[];
   }): Promise<AgentSession> {
     const card = this.cardService.getCard(input.cardId);
     if (!card) throw new Error(`卡片不存在：${input.cardId}`);
@@ -660,7 +1451,31 @@ export class SessionService extends EventEmitter {
 
     const codexProfile = this.boardService.getModelProfileByKind('codex_provider_profile');
     const modelId = input.modelId ?? codexProfile?.model ?? 'o4-mini';
-    const cwd = parentWork?.worktree_path ?? parentWork?.cwd ?? process.cwd();
+
+    // P1 Fix (Round 3): Respect explicit repoPaths selection for read-only discussion sessions!
+    const homeDir = path.resolve(os.homedir());
+    const configuredRepoRoots = this.boardService
+      .getRepoIndex()
+      .map((r) => path.resolve(r.path.trim()))
+      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+
+    const hasExplicitRepoPaths = Array.isArray(input.repoPaths);
+    const selectedRepos = hasExplicitRepoPaths
+      ? Array.from(new Set(input.repoPaths!.map((p) => p.trim()).filter(Boolean))).map((repo) =>
+          assertPathInsideAllowedRoots(repo, allowedRoots)
+        )
+      : card.repository_refs;
+
+    let cwd = parentWork?.worktree_path ?? parentWork?.cwd ?? process.cwd();
+    if (hasExplicitRepoPaths && selectedRepos.length > 0) {
+      const candidateCwd = computeCommonParentDir(selectedRepos) ?? selectedRepos[0];
+      try {
+        cwd = assertPathInsideAllowedRoots(candidateCwd, allowedRoots);
+      } catch {
+        cwd = selectedRepos[0];
+      }
+    }
 
     // Always force read_only permission mode for question/review/verify sessions
     const thread = await this.codexProvider.startThread({ cwd, modelId, permissionMode: 'read_only', cardTools: 'read' });
@@ -672,7 +1487,9 @@ export class SessionService extends EventEmitter {
       branch: parentWork?.branch ?? null,
       cwd,
       permission_mode: 'read_only',
-      repoPath: card.repository_refs[0] ?? null,
+      repoPath: hasExplicitRepoPaths ? JSON.stringify(selectedRepos) : (card.repository_refs[0] ?? null),
+      repoPaths: selectedRepos,
+      overrideCardRepos: hasExplicitRepoPaths,
     });
 
     const now = nowUtcIso();
@@ -726,8 +1543,8 @@ export class SessionService extends EventEmitter {
   ): Promise<{ session: AgentSession; nativeForked: boolean }> {
     const source = this.getSession(sourceSessionId);
     if (!source) throw new Error(`会话不存在：${sourceSessionId}`);
-    const card = this.cardService.getCard(source.card_id);
-    if (!card) throw new Error(`卡片不存在：${source.card_id}`);
+    const card = source.card_id ? this.cardService.getCard(source.card_id) : null;
+    if (source.card_id && !card) throw new Error(`卡片不存在：${source.card_id}`);
 
     const allEvents = this.getSessionEvents(sourceSessionId, 0);
     let eventsToCopy = allEvents;
@@ -824,14 +1641,14 @@ export class SessionService extends EventEmitter {
         );
       });
 
-      const currentCard = this.cardService.getCard(card.id);
+      const currentCard = card ? this.cardService.getCard(card.id) : null;
       if (currentCard) {
         const nextSessionRefs = currentCard.session_refs.includes(newSessionId)
           ? currentCard.session_refs
           : [...currentCard.session_refs, newSessionId];
         this.wbDb.db
           .prepare('UPDATE cards SET session_refs_json = ?, updated_at = ? WHERE id = ?')
-          .run(JSON.stringify(nextSessionRefs), now, card.id);
+          .run(JSON.stringify(nextSessionRefs), now, currentCard.id);
       }
     });
 
@@ -904,61 +1721,96 @@ export class SessionService extends EventEmitter {
 
     // Resolve valid modelId against live provider capabilities so stale default models (e.g. o4-mini) never fail
     const liveModels = this.codexProvider.getCapabilities().models;
-    let modelId = input.modelId ?? session.model_id ?? liveModels[0]?.id ?? 'o4-mini';
+    const requestedModelId = input.modelId ?? session.requested_model_id ?? session.model_id ?? liveModels[0]?.id ?? 'o4-mini';
+    const requestedReasoningEffort = input.reasoningEffort ?? session.requested_reasoning_effort ?? session.reasoning_effort ?? 'medium';
+    let modelId = requestedModelId;
     if (liveModels.length > 0 && !liveModels.some((m) => m.id === modelId)) {
       modelId = liveModels[0].id;
     }
+    const modelMeta = liveModels.find((m) => m.id === modelId);
+    const effectiveEffort =
+      modelMeta &&
+      modelMeta.supportedReasoningEfforts.length > 0 &&
+      !modelMeta.supportedReasoningEfforts.includes(requestedReasoningEffort)
+        ? modelMeta.defaultReasoningEffort || modelMeta.supportedReasoningEfforts[0]
+        : requestedReasoningEffort;
     if (safeImages.length > 0) {
-      const modelInfo = this.codexProvider.getCapabilities().models.find((m) => m.id === modelId);
-      if (modelInfo && !modelInfo.inputModalities.includes('image')) {
+      if (modelMeta && !modelMeta.inputModalities.includes('image')) {
         throw new Error(`当前模型 ${modelId} 不支持图片输入，请切换支持图片模态的模型`);
       }
     }
 
-    const card = this.cardService.getCard(session.card_id)!;
-    const snapshot = session.task_context_snapshot_id && this.getSnapshot(session.task_context_snapshot_id);
-    if (!snapshot || snapshot.card_id !== card.id) throw new Error('原会话任务快照不可用，请检查会话');
+    const isCardBound = Boolean(session.card_id);
+    const card = session.card_id ? this.cardService.getCard(session.card_id) : null;
+    if (isCardBound && !card) throw new Error(`卡片不存在：${session.card_id}`);
+    const snapshot = isCardBound && session.task_context_snapshot_id ? this.getSnapshot(session.task_context_snapshot_id) : null;
+    if (isCardBound && (!snapshot || snapshot.card_id !== card!.id)) {
+      throw new Error('原会话任务快照不可用，请检查会话');
+    }
     if (!session.provider_thread_id) throw new Error('此会话未保存 Codex 线程，请重新发起评审或显式新建会话');
     if (this.codexProvider.isThreadClaimedByDirectTurn(session.provider_thread_id)) {
       throw new Error('自动评审进行中，请等评审结束后继续追问');
     }
 
-    // Compare with the persisted snapshot before writing messages or interpreting status intents.
-    const labels: Record<string, string> = {
-      project_changed: '项目',
-      title_changed: '标题', description_changed: '需求', priority_changed: '优先级',
-      comment_added: '评论', source_added: '来源', repositories_changed: '关联仓库',
-    };
+    // Compare with the persisted snapshot before writing messages or interpreting status intents (card-bound sessions only).
     const changes = new Set<string>();
-    const events = this.cardService.getEvents(card.id);
-    for (const event of events) {
-      if (event.sequence <= snapshot.snapshot_sequence || event.source === 'slack_reply_confirm') continue;
-      if (labels[event.event_type]) changes.add(event.event_type);
-    }
-    if (snapshot.project_id !== card.project_id) changes.add('project_changed');
-    const revision = `${snapshot.id}:${card.version}:${card.last_event_sequence}`;
-    if (changes.size && input.contextRevision !== revision) {
-      throw new ContextRefreshRequired(revision, [...changes].map((key) => labels[key]));
-    }
     const activeThreadKey = session.provider_thread_id;
-    const { prefix: contextPrefix, hintedPaths } = this.buildLiveTaskContext(
-      card, session, snapshot, events, input.text, changes, this.threadRepoHints.get(activeThreadKey)
-    );
+    let contextPrefix: string | undefined = undefined;
+    let hintedPaths: string[] = [];
 
+    if (card && snapshot) {
+      const labels: Record<string, string> = {
+        project_changed: '项目',
+        title_changed: '标题', description_changed: '需求', priority_changed: '优先级',
+        comment_added: '评论', source_added: '来源', repositories_changed: '关联仓库',
+      };
+      const events = this.cardService.getEvents(card.id);
+      for (const event of events) {
+        if (event.sequence <= snapshot.snapshot_sequence || event.source === 'slack_reply_confirm') continue;
+        if (labels[event.event_type]) changes.add(event.event_type);
+      }
+      if (snapshot.project_id !== card.project_id) changes.add('project_changed');
+      const revision = `${snapshot.id}:${card.version}:${card.last_event_sequence}`;
+      if (changes.size && input.contextRevision !== revision) {
+        throw new ContextRefreshRequired(revision, [...changes].map((key) => labels[key]));
+      }
+      const built = this.buildLiveTaskContext(
+        card, session, snapshot, events, input.text, changes, this.threadRepoHints.get(activeThreadKey)
+      );
+      contextPrefix = built.prefix;
+      hintedPaths = built.hintedPaths;
+    }
+
+    // Auto-title standalone session from first user message if still using default title
+    if (
+      session.session_kind === 'standalone' &&
+      (!session.title || session.title === '自由对话') &&
+      input.text.trim()
+    ) {
+      const autoTitle = input.text.trim().split('\n')[0].slice(0, 48);
+      this.wbDb.db.prepare('UPDATE agent_sessions SET title = ? WHERE id = ?').run(autoTitle, session.id);
+    }
+
+    const redactedTurnInjection = contextPrefix ? redactInspectorText(contextPrefix) : null;
     const userEvent = this.appendSessionEvent(sessionId, 'user_message', {
       text: input.text,
       model_id: modelId,
-      reasoning_effort: input.reasoningEffort ?? session.reasoning_effort,
+      requested_model_id: requestedModelId,
+      reasoning_effort: effectiveEffort,
+      requested_reasoning_effort: requestedReasoningEffort,
+      injected_context: redactedTurnInjection ? redactedTurnInjection.text : null,
+      injected_chars: contextPrefix ? contextPrefix.length : 0,
+      injected_redactions_count: redactedTurnInjection ? redactedTurnInjection.count : 0,
       skills: safeSkills,
       images: safeImages,
       attachments: input.attachments ?? [],
     });
 
-    // NL Status Intent Parsing: ONLY allowed on bound work session, NEVER on question session (Sec 4.6 & 17.3)
+    // NL Status Intent Parsing: ONLY allowed on bound work/review session, NEVER on question/standalone session (Sec 4.6 & 17.3 & Feature 05)
     let intentResult: ReturnType<typeof parseNaturalLanguageStatusIntent> | null = null;
     let statusChangedTo: string | null = null;
 
-    if (session.session_kind === 'work' || session.session_kind === 'review') {
+    if (card && (session.session_kind === 'work' || session.session_kind === 'review')) {
       intentResult = parseNaturalLanguageStatusIntent(input.text, card.status);
       if (intentResult.intent !== 'none' && intentResult.intent !== 'read_only' && intentResult.intent !== 'negated_complete') {
         this.cardService.appendSystemEvent(card.id, 'intent_detected', {
@@ -1032,12 +1884,14 @@ export class SessionService extends EventEmitter {
 
     this.updateSessionStatus(sessionId, 'running', {
       modelId,
-      reasoningEffort: input.reasoningEffort ?? session.reasoning_effort ?? undefined,
+      requestedModelId,
+      reasoningEffort: effectiveEffort,
+      requestedReasoningEffort,
     });
     this.emit('session_updated', this.getSession(sessionId)!);
 
     const recordContext = () => {
-      if (changes.size) {
+      if (card && snapshot && changes.size) {
         this.wbDb.transaction(() => {
           const updated = this.createSnapshot(card, {
             ...session,
@@ -1052,11 +1906,21 @@ export class SessionService extends EventEmitter {
           ).run(updated.id, updated.snapshot_sequence, sessionId, snapshot.id);
         });
       }
-      const known = this.threadRepoHints.get(activeThreadKey) ?? new Set<string>();
-      for (const repo of hintedPaths) known.add(repo);
-      this.threadRepoHints.set(activeThreadKey, known);
+      if (card) {
+        const known = this.threadRepoHints.get(activeThreadKey) ?? new Set<string>();
+        for (const repo of hintedPaths) known.add(repo);
+        this.threadRepoHints.set(activeThreadKey, known);
+      }
     };
     const caps = this.codexProvider.getCapabilities();
+    const effectivePermissionMode: PermissionMode =
+      session.permission_mode === 'read_only' ||
+      session.session_kind === 'question' ||
+      session.session_kind === 'verify'
+        ? 'read_only'
+        : session.session_kind === 'work' || session.session_kind === 'standalone' || session.session_kind === 'review'
+          ? session.permission_mode
+          : 'read_only';
 
     // Live streaming mode (non-blocking HTTP + real-time SSE + steer/interrupt support)
     if (caps.mode === 'live') {
@@ -1064,7 +1928,8 @@ export class SessionService extends EventEmitter {
       const wasRunning = Boolean(prevStream);
       const hadPendingApproval = Boolean(prevStream?.pending_approval);
       const effectiveApprovalMode: ApprovalMode | undefined =
-        session.session_kind === 'work' || session.session_kind === 'review'
+        effectivePermissionMode !== 'read_only' &&
+        (session.session_kind === 'work' || session.session_kind === 'standalone')
           ? (input.approvalMode ?? 'full')
           : undefined;
 
@@ -1107,11 +1972,8 @@ export class SessionService extends EventEmitter {
           text: input.text,
           contextPrefix,
           modelId,
-          effort: input.reasoningEffort ?? session.reasoning_effort ?? 'medium',
-          permissionMode:
-            session.session_kind === 'work' || session.session_kind === 'review'
-              ? session.permission_mode
-              : 'read_only',
+          effort: effectiveEffort,
+          permissionMode: effectivePermissionMode,
           approvalMode: effectiveApprovalMode,
           skills: safeSkills,
           images: safeImages,
@@ -1145,7 +2007,7 @@ export class SessionService extends EventEmitter {
           onCompleted: (finalText) => {
             const st = this.liveStreams.get(sessionId);
             this.liveStreams.delete(sessionId);
-            const latestCard = this.cardService.getCard(session.card_id) ?? card;
+            const latestCard = session.card_id ? (this.cardService.getCard(session.card_id) ?? card) : null;
             this.persistAgentReplyWithDrafts({
               sessionId,
               card: latestCard,
@@ -1208,8 +2070,8 @@ export class SessionService extends EventEmitter {
         text: input.text,
         contextPrefix,
         modelId,
-        effort: input.reasoningEffort ?? session.reasoning_effort ?? 'medium',
-        permissionMode: session.session_kind === 'work' ? session.permission_mode : 'read_only',
+        effort: effectiveEffort,
+        permissionMode: effectivePermissionMode,
         skills: safeSkills,
         images: safeImages,
         attachments: input.attachments,
@@ -1221,7 +2083,7 @@ export class SessionService extends EventEmitter {
     }
 
     recordContext();
-    const latestCard = this.cardService.getCard(session.card_id) ?? card;
+    const latestCard = session.card_id ? (this.cardService.getCard(session.card_id) ?? card) : null;
     const agentEvent = this.persistAgentReplyWithDrafts({
       sessionId,
       card: latestCard,
@@ -1252,8 +2114,8 @@ export class SessionService extends EventEmitter {
   ) {
     const session = this.getSession(sessionId);
     if (!session) throw new Error(`会话不存在：${sessionId}`);
-    if (session.session_kind !== 'work') {
-      throw new Error('只读问题/评审会话不得改变主卡片状态');
+    if (session.session_kind !== 'work' || !session.card_id) {
+      throw new Error('只读问题/评审会话或独立对话不得改变主卡片状态');
     }
 
     const evt = this.appendSessionEvent(sessionId, 'status_change', {
@@ -1596,6 +2458,7 @@ export class SessionService extends EventEmitter {
       (initial && /slack|频道/i.test(taskText) && /回复|通知|发送|草稿|发到|发给/i.test(taskText))
     );
 
+    const effectiveRepos = resolveSnapshotRepos(snapshot, card);
     if (refresh) {
       const worktreeKey = this.worktreeKey(card, session);
       parts.push(
@@ -1610,8 +2473,8 @@ export class SessionService extends EventEmitter {
         (initial && card.project_id) || changes.has('project_changed') ? `关联项目：${card.project_id ?? '无'}` : '',
         (initial && (card.description || card.summary)) || changes.has('description_changed')
           ? `描述与完成标准：\n${card.description || card.summary || '已清空'}` : '',
-        (initial && card.repository_refs.length) || changes.has('repositories_changed')
-          ? `关联仓库：\n${card.repository_refs.join('\n') || '已清空'}` : '',
+        (initial && effectiveRepos.length) || changes.has('repositories_changed')
+          ? `关联仓库：\n${effectiveRepos.join('\n') || '已清空'}` : '',
       );
       if (card.source_refs.length && (initial || changes.has('source_added'))) {
         const sources = card.source_refs.map((ref) =>
@@ -1668,6 +2531,7 @@ export class SessionService extends EventEmitter {
       prohibitions?: string[];
       repoPath?: string | null;
       repoPaths?: string[];
+      overrideCardRepos?: boolean;
     }
   ): TaskContextSnapshot {
     const id = `snap-${crypto.randomUUID()}`;
@@ -1683,7 +2547,9 @@ export class SessionService extends EventEmitter {
         : []),
     ];
 
-    const selectedPaths = [...new Set([...card.repository_refs, ...(opts.repoPaths ?? (opts.repoPath ? [opts.repoPath] : []))])];
+    const selectedPaths = opts.overrideCardRepos
+      ? [...new Set(opts.repoPaths ?? [])]
+      : [...new Set([...card.repository_refs, ...(opts.repoPaths ?? (opts.repoPath ? [opts.repoPath] : []))])];
     const selectedBlock =
       selectedPaths.length > 0
         ? `\n---\n当前任务已关联仓库：\n${selectedPaths.map((p) => `- ${p}`).join('\n')}`
@@ -1778,7 +2644,7 @@ export class SessionService extends EventEmitter {
         reply: '',
         started_at: now,
         pending_approval: null,
-        approval_mode: 'full',
+        approval_mode: 'ask',
       });
 
       const updated = this.getSession(existing.id)!;
@@ -2047,7 +2913,7 @@ export class SessionService extends EventEmitter {
 
   private persistAgentReplyWithDrafts(params: {
     sessionId: string;
-    card: Card;
+    card: Card | null;
     turnId: string;
     finalText: string;
     reasoning?: string;
@@ -2057,7 +2923,9 @@ export class SessionService extends EventEmitter {
     toolDrafts?: Map<string, string>;
   }): SessionEvent {
     const { cleanedText, drafts } = extractSlackReplyDraftsFromAgentReply(params.finalText);
-    const fallbackTarget = this.resolveCardSlackTarget(params.card);
+    const fallbackTarget = params.card
+      ? this.resolveCardSlackTarget(params.card)
+      : { channelId: '', threadTs: '', permalink: null, prUrl: null };
     const resolvedDrafts = drafts
       .map((d) => {
         const explicitChannelId = (d.channel_id ?? '').trim();
@@ -2078,7 +2946,7 @@ export class SessionService extends EventEmitter {
       .filter((d) => d.channelId && d.text &&
         !params.toolDrafts?.has(JSON.stringify([d.channelId, d.threadTs, d.text])));
 
-    if (resolvedDrafts.length === 0) {
+    if (resolvedDrafts.length === 0 || !params.card) {
       return this.appendSessionEvent(params.sessionId, 'agent_message', {
         turn_id: params.turnId,
         text: params.finalText,
@@ -2199,19 +3067,27 @@ export class SessionService extends EventEmitter {
   private updateSessionStatus(
     sessionId: string,
     status: SessionStatus,
-    extra?: { modelId?: string; reasoningEffort?: string; failureReason?: string | null }
+    extra?: {
+      modelId?: string;
+      requestedModelId?: string;
+      reasoningEffort?: string;
+      requestedReasoningEffort?: string;
+      failureReason?: string | null;
+    }
   ): void {
     const now = nowUtcIso();
     const existing = this.getSession(sessionId);
     if (!existing) return;
     this.wbDb.db
       .prepare(
-        `UPDATE agent_sessions SET status = ?, model_id = ?, reasoning_effort = ?, failure_reason = ?, last_seen_at = ? WHERE id = ?`
+        `UPDATE agent_sessions SET status = ?, model_id = ?, requested_model_id = ?, reasoning_effort = ?, requested_reasoning_effort = ?, failure_reason = ?, last_seen_at = ? WHERE id = ?`
       )
       .run(
         status,
         extra?.modelId ?? existing.model_id,
+        extra?.requestedModelId ?? existing.requested_model_id ?? existing.model_id,
         extra?.reasoningEffort ?? existing.reasoning_effort,
+        extra?.requestedReasoningEffort ?? existing.requested_reasoning_effort ?? existing.reasoning_effort,
         extra?.failureReason !== undefined ? extra.failureReason : existing.failure_reason,
         now,
         sessionId
@@ -2284,15 +3160,62 @@ function computeCommonParentDir(paths: string[]): string | null {
   return joined || path.sep;
 }
 
+function resolveSnapshotRepos(snapshot: TaskContextSnapshot, card: Card): string[] {
+  if (snapshot.repository_path && snapshot.repository_path.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(snapshot.repository_path);
+      if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+    } catch {
+      // fall through
+    }
+  }
+  return card.repository_refs;
+}
+
+function redactInspectorText(raw: string): { text: string; count: number } {
+  let text = raw;
+  let count = 0;
+  const patterns: Array<[RegExp, string]> = [
+    [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
+    [/sk-[a-zA-Z0-9_-]{12,}/g, '[REDACTED_API_KEY]'],
+    [/xox[baprs]-[a-zA-Z0-9-]{10,}/g, '[REDACTED_SLACK_TOKEN]'],
+    [/gh[pousr]_[a-zA-Z0-9]{16,}/g, '[REDACTED_GITHUB_TOKEN]'],
+    [/Bearer\s+[a-zA-Z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]'],
+    [/(password|passwd|密码|secret|api_?key|token|access_?token)\s*[:=：]\s*(?!\[REDACTED_)(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi, '$1=[REDACTED_SECRET]'],
+    [/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]'],
+  ];
+  for (const [re, replacement] of patterns) {
+    text = text.replace(re, (...args) => {
+      count++;
+      if (replacement.includes('$1') && typeof args[1] === 'string') {
+        return replacement.replace('$1', args[1]);
+      }
+      return replacement;
+    });
+  }
+  return { text, count };
+}
+
 function rowToSession(r: Record<string, unknown>): AgentSession {
+  let worktreeBindings: WorktreeBinding[] = [];
+  if (typeof r.worktree_bindings_json === 'string' && r.worktree_bindings_json.trim()) {
+    try {
+      const parsed = JSON.parse(r.worktree_bindings_json);
+      if (Array.isArray(parsed)) worktreeBindings = parsed as WorktreeBinding[];
+    } catch {
+      worktreeBindings = [];
+    }
+  }
   return {
     id: String(r.id),
-    card_id: String(r.card_id),
+    card_id: r.card_id ? String(r.card_id) : null,
+    title: r.title ? String(r.title) : null,
     session_kind: r.session_kind as SessionKind,
     parent_session_id: r.parent_session_id ? String(r.parent_session_id) : null,
     agent_type: 'codex',
     cwd: r.cwd ? String(r.cwd) : null,
     worktree_path: r.worktree_path ? String(r.worktree_path) : null,
+    worktree_bindings: worktreeBindings,
     branch: r.branch ? String(r.branch) : null,
     base_branch: r.base_branch ? String(r.base_branch) : null,
     base_commit_sha: r.base_commit_sha ? String(r.base_commit_sha) : null,
@@ -2302,7 +3225,13 @@ function rowToSession(r: Record<string, unknown>): AgentSession {
     provider_version: r.provider_version ? String(r.provider_version) : null,
     model_profile_id: r.model_profile_id ? String(r.model_profile_id) : null,
     model_id: r.model_id ? String(r.model_id) : null,
+    requested_model_id: r.requested_model_id ? String(r.requested_model_id) : r.model_id ? String(r.model_id) : null,
     reasoning_effort: r.reasoning_effort ? String(r.reasoning_effort) : null,
+    requested_reasoning_effort: r.requested_reasoning_effort
+      ? String(r.requested_reasoning_effort)
+      : r.reasoning_effort
+        ? String(r.reasoning_effort)
+        : null,
     permission_profile_id: r.permission_profile_id ? String(r.permission_profile_id) : null,
     task_context_snapshot_id: r.task_context_snapshot_id ? String(r.task_context_snapshot_id) : null,
     context_snapshot_sequence: r.context_snapshot_sequence !== null ? Number(r.context_snapshot_sequence) : null,
