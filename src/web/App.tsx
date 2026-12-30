@@ -160,10 +160,10 @@ export const App: React.FC = () => {
           await api.controlSession(sessionId, action);
           await refreshData();
         }}
-        onStartStandaloneSession={async (kind) => {
+        onStartStandaloneSession={async () => {
           setToastError(null);
           try {
-            const res = await api.startStandaloneSession({ session_kind: kind });
+            const res = await api.startStandaloneSession({ session_kind: 'standalone' });
             setActiveSessionId(res.session.id);
             setSessionPaneOpen(true);
             await refreshData();

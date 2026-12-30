@@ -6,11 +6,10 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Eye,
   LayoutGrid,
   Loader2,
-  MessageSquarePlus,
   Pin,
+  Plus,
   Settings,
   Terminal,
 } from 'lucide-react';
@@ -28,7 +27,7 @@ interface SidebarProps {
   activeSessionId: string | null;
   onSelectSession: (session: AgentSession) => void;
   onSessionAction: (sessionId: string, action: 'pin' | 'unpin' | 'archive' | 'unarchive') => Promise<void>;
-  onStartStandaloneSession?: (kind: 'standalone' | 'review') => Promise<void>;
+  onStartStandaloneSession?: () => Promise<void>;
 }
 
 function renderStatusBadge(status: AgentSession['status']) {
@@ -238,30 +237,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div>
           <div className="sidebar-section-title">
             <span>会话</span>
-            <span>{visibleSessions.length}</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span>{visibleSessions.length}</span>
+              {onStartStandaloneSession && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 22, height: 22, color: 'var(--color-text-secondary)' }}
+                  title="新建自由对话"
+                  aria-label="新建对话"
+                  onClick={() => void onStartStandaloneSession()}
+                >
+                  <Plus size={14} />
+                </button>
+              )}
+            </span>
           </div>
-          {onStartStandaloneSession && (
-            <div style={{ display: 'flex', gap: 6, padding: '0 4px 8px' }}>
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ flex: 1, minHeight: 28, fontSize: 12, padding: '0 6px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}
-                onClick={() => void onStartStandaloneSession('standalone')}
-              >
-                <MessageSquarePlus size={13} />
-                <span>新建对话</span>
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ flex: 1, minHeight: 28, fontSize: 12, padding: '0 6px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}
-                onClick={() => void onStartStandaloneSession('review')}
-              >
-                <Eye size={13} />
-                <span>只读分析</span>
-              </button>
-            </div>
-          )}
           {visibleSessions.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', padding: '4px 8px' }}>
               暂无会话
