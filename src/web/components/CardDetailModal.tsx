@@ -30,7 +30,7 @@ import { formatDisplayTime } from '@shared/time';
 import { api } from '../api/client';
 import { sessionNumber } from '../session-label';
 import { MarkdownView } from './MarkdownView';
-import { ReasonDialog } from './ReasonDialog';
+import { BLOCK_REASON_PRESETS, CANCEL_REASON_PRESETS, ReasonDialog } from './ReasonDialog';
 
 interface CardDetailModalProps {
   cardId: string | null;
@@ -1174,11 +1174,12 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         label={reasonPromptStatus === 'blocked' ? '阻塞原因（必填）' : '取消原因（选填）'}
         placeholder={
           reasonPromptStatus === 'blocked'
-            ? '例如：PR 已提交，等待团队 Review'
-            : '例如：需求已取消或合并至其他任务'
+            ? '请输入自定义阻塞原因'
+            : '请输入自定义取消原因'
         }
         confirmLabel={reasonPromptStatus === 'blocked' ? '确认阻塞' : '确认取消'}
         required={reasonPromptStatus === 'blocked'}
+        presetOptions={reasonPromptStatus === 'blocked' ? BLOCK_REASON_PRESETS : CANCEL_REASON_PRESETS}
         onCancel={() => setReasonPromptStatus(null)}
         onConfirm={async (reason) => {
           if (!reasonPromptStatus) return;

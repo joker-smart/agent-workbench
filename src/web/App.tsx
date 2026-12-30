@@ -6,7 +6,7 @@ import { BoardView } from './components/BoardView';
 import { SessionPane } from './components/SessionPane';
 import { CardDetailModal } from './components/CardDetailModal';
 import { NewCardModal } from './components/NewCardModal';
-import { ReasonDialog } from './components/ReasonDialog';
+import { BLOCK_REASON_PRESETS, ReasonDialog } from './components/ReasonDialog';
 import { SettingsView } from './components/SettingsView';
 import { UsageView } from './components/UsageView';
 
@@ -272,9 +272,10 @@ export const App: React.FC = () => {
         open={Boolean(pendingBlockCard)}
         title="标记为阻塞中"
         label="阻塞原因（必填）"
-        placeholder="例如：PR 已提交，等待团队 Review"
+        placeholder="请输入自定义阻塞原因"
         confirmLabel="确认阻塞"
         required
+        presetOptions={BLOCK_REASON_PRESETS}
         onCancel={() => setPendingBlockCard(null)}
         onConfirm={async (reason) => {
           if (!pendingBlockCard) return;

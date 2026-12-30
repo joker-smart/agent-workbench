@@ -1,6 +1,26 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 
+export const BLOCK_REASON_PRESETS: string[] = [
+  'PR 已提交，等待团队 Review',
+  '等待他人回复 / 需求澄清',
+  '依赖其他任务或外部接口',
+  '等待测试 / QA 验收',
+  '等待发布 / 审批通过',
+  '环境或 CI 故障阻塞',
+  '权限 / 账号 / 配置缺失',
+];
+
+export const CANCEL_REASON_PRESETS: string[] = [
+  '需求已取消或不再需要',
+  '已合并至其他任务 / 重复任务',
+  '问题已自动恢复或无法复现',
+  '优先级调整，暂不处理',
+  '由其他同事接手处理',
+];
+
+const CUSTOM_OPTION = '__custom__';
+
 interface ReasonDialogProps {
   open: boolean;
   title: string;
@@ -9,6 +29,7 @@ interface ReasonDialogProps {
   confirmLabel?: string;
   required?: boolean;
   defaultValue?: string;
+  presetOptions?: string[];
   onCancel: () => void;
   onConfirm: (reason: string) => Promise<void> | void;
 }
@@ -21,20 +42,37 @@ export const ReasonDialog: React.FC<ReasonDialogProps> = ({
   confirmLabel = '确定',
   required = true,
   defaultValue = '',
+  presetOptions,
   onCancel,
   onConfirm,
 }) => {
-  const [value, setValue] = useState(defaultValue);
+  const hasPresets = Boolean(presetOptions && presetOptions.length > 0);
+  const [selectedPreset, setSelectedPreset] = useState<string>('');
+  const [customValue, setCustomValue] = useState<string>(defaultValue);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
-      setValue(defaultValue);
+      if (hasPresets && presetOptions) {
+        if (defaultValue && presetOptions.includes(defaultValue)) {
+          setSelectedPreset(defaultValue);
+          setCustomValue('');
+        } else if (defaultValue) {
+          setSelectedPreset(CUSTOM_OPTION);
+          setCustomValue(defaultValue);
+        } else {
+          setSelectedPreset('');
+          setCustomValue('');
+        }
+      } else {
+        setSelectedPreset(CUSTOM_OPTION);
+        setCustomValue(defaultValue);
+      }
       setError(null);
       setSubmitting(false);
     }
-  }, [open, defaultValue]);
+  }, [open, defaultValue, hasPresets, presetOptions]);
 
   useEffect(() => {
     if (!open) return;
@@ -50,12 +88,14 @@ export const ReasonDialog: React.FC<ReasonDialogProps> = ({
 
   if (!open) return null;
 
+  const isCustomMode = !hasPresets || selectedPreset === CUSTOM_OPTION;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
-    const trimmed = value.trim();
+    const trimmed = isCustomMode ? customValue.trim() : selectedPreset.trim();
     if (required && !trimmed) {
-      setError('请填写原因');
+      setError(isCustomMode ? '请填写自定义原因' : '请选择或填写原因');
       return;
     }
     setSubmitting(true);
@@ -104,19 +144,42 @@ export const ReasonDialog: React.FC<ReasonDialogProps> = ({
             </div>
           )}
 
-          <div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div className="rail-field-label">{label}</div>
-            <input
-              className="input-control"
-              style={{ width: '100%' }}
-              autoFocus
-              placeholder={placeholder}
-              value={value}
-              onChange={(e) => {
-                setValue(e.target.value);
-                if (error) setError(null);
-              }}
-            />
+            {hasPresets && presetOptions && (
+              <select
+                className="select-control"
+                style={{ width: '100%' }}
+                autoFocus={!isCustomMode}
+                value={selectedPreset}
+                onChange={(e) => {
+                  setSelectedPreset(e.target.value);
+                  if (error) setError(null);
+                }}
+              >
+                <option value="">{required ? '请选择常见原因…' : '不填写（使用默认原因）'}</option>
+                {presetOptions.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+                <option value={CUSTOM_OPTION}>自定义原因…</option>
+              </select>
+            )}
+
+            {isCustomMode && (
+              <input
+                className="input-control"
+                style={{ width: '100%' }}
+                autoFocus
+                placeholder={placeholder}
+                value={customValue}
+                onChange={(e) => {
+                  setCustomValue(e.target.value);
+                  if (error) setError(null);
+                }}
+              />
+            )}
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
