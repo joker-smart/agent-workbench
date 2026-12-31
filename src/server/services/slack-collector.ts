@@ -80,6 +80,7 @@ export class SlackCollector {
     const defaultWorkspace = options.workspaceId?.trim() || 'default';
 
     let retriesUsed = 0;
+    const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
     const callWithRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
       let lastErr: unknown = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -92,6 +93,11 @@ export class SlackCollector {
             throw classified;
           }
           retriesUsed++;
+          if (!isTestEnv) {
+            const baseMs = classified.retryAfterMs ?? Math.min(8000, 1000 * 2 ** attempt);
+            const jitterMs = Math.floor(Math.random() * 250);
+            await new Promise((r) => setTimeout(r, baseMs + jitterMs));
+          }
         }
       }
       throw classifySlackScanError(lastErr);
@@ -123,6 +129,11 @@ export class SlackCollector {
     let pagesFetched = 0;
     let dedupedInCollector = 0;
 
+    const minCheckpointTs =
+      options.checkpoints.size > 0
+        ? Array.from(options.checkpoints.values()).reduce((min, ts) => (compareSlackTs(ts, min) < 0 ? ts : min))
+        : null;
+
     const collectStream = async (st: (typeof streams)[number]) => {
       let cursor: string | undefined = undefined;
       const seenCursors = new Set<string>();
@@ -148,6 +159,7 @@ export class SlackCollector {
 
         let pageAccepted = 0;
         let pageCheckpointSkipped = 0;
+        let pageOldestTs: string | null = null;
 
         for (const raw of res.messages) {
           const normalized = normalizeCollectorMessage(raw, {
@@ -156,6 +168,10 @@ export class SlackCollector {
             stream: st.stream,
           });
           if (!normalized) continue;
+
+          if (!pageOldestTs || compareSlackTs(normalized.message_ts, pageOldestTs) < 0) {
+            pageOldestTs = normalized.message_ts;
+          }
 
           const chKey = `${normalized.workspace_id}:${normalized.channel_id}`;
           streamChannels.add(chKey);
@@ -184,9 +200,16 @@ export class SlackCollector {
           }
         }
 
-        // In normal mode (newest-first), if the entire page is already at/before known checkpoints,
-        // older pages will also be already-scanned, so stop paginating cleanly without freezing checkpoints.
-        if (options.mode !== 'backfill' && pageAccepted === 0 && pageCheckpointSkipped > 0) {
+        // In normal mode (newest-first global cross-channel stream), only stop early when the oldest message
+        // on this page is at/before the MINIMUM checkpoint across all tracked channels (so lagging channels are not skipped).
+        if (
+          options.mode !== 'backfill' &&
+          pageAccepted === 0 &&
+          pageCheckpointSkipped > 0 &&
+          pageOldestTs &&
+          minCheckpointTs &&
+          compareSlackTs(pageOldestTs, minCheckpointTs) <= 0
+        ) {
           break;
         }
 
@@ -217,27 +240,33 @@ export class SlackCollector {
 
     // Optional original thread enrichment for thread replies so triage sees root context
     if (options.fetchOriginalThreads && this.invoker.readThread) {
-      const seenThreads = new Set<string>();
+      const cachedThreadRoots = new Map<string, string | null>();
       const maxEnrich = Math.max(0, options.maxThreadEnrichments ?? 5);
       for (const msg of dedupMap.values()) {
-        if (seenThreads.size >= maxEnrich) break;
         if (!msg.thread_ts || msg.thread_ts === msg.message_ts) continue;
         const tKey = `${msg.channel_id}:${msg.thread_ts}`;
-        if (seenThreads.has(tKey)) continue;
-        seenThreads.add(tKey);
-        try {
-          const threadRes = await callWithRetry(() =>
-            this.invoker.readThread!({ channel_id: msg.channel_id, thread_ts: msg.thread_ts!, limit: 5 })
-          );
-          const root = threadRes?.messages?.[0];
-          if (root && typeof root.text === 'string' && root.text.trim()) {
-            msg.thread_root_ts = msg.thread_ts;
-            if (!msg.forwarded_text) {
-              msg.forwarded_text = `[原线程首条消息] ${root.text.trim().slice(0, 400)}`;
-            }
+        let rootText: string | null = null;
+        if (cachedThreadRoots.has(tKey)) {
+          rootText = cachedThreadRoots.get(tKey) ?? null;
+        } else {
+          if (cachedThreadRoots.size >= maxEnrich) continue;
+          try {
+            const threadRes = await callWithRetry(() =>
+              this.invoker.readThread!({ channel_id: msg.channel_id, thread_ts: msg.thread_ts!, limit: 5 })
+            );
+            const root = threadRes?.messages?.[0];
+            rootText = root && typeof root.text === 'string' && root.text.trim() ? root.text.trim().slice(0, 400) : null;
+          } catch {
+            // Thread enrichment is best-effort; do not drop the collected message
+            rootText = null;
           }
-        } catch {
-          // Thread enrichment is best-effort; do not drop the collected message
+          cachedThreadRoots.set(tKey, rootText);
+        }
+        if (rootText) {
+          msg.thread_root_ts = msg.thread_ts;
+          if (!msg.forwarded_text) {
+            msg.forwarded_text = `[原线程首条消息] ${rootText}`;
+          }
         }
       }
     }
@@ -500,7 +529,15 @@ export function createDirectHttpSlackMcpInvoker(opts: {
         signal: controller.signal,
       });
       if (res.status === 429) {
-        throw new SlackScanError('rate_limited', `Slack MCP 限流 (HTTP 429): ${toolName}`, true);
+        const retryAfterRaw = res.headers?.get?.('retry-after');
+        let retryAfterMs: number | undefined;
+        if (retryAfterRaw) {
+          const sec = Number(retryAfterRaw);
+          if (Number.isFinite(sec) && sec > 0) {
+            retryAfterMs = Math.min(30_000, Math.round(sec * 1000));
+          }
+        }
+        throw new SlackScanError('rate_limited', `Slack MCP 限流 (HTTP 429): ${toolName}`, true, retryAfterMs);
       }
       if (!res.ok) {
         throw new SlackScanError('outage', `Slack MCP HTTP 异常 (${res.status}): ${toolName}`, res.status >= 500);

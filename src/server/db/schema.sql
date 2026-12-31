@@ -213,6 +213,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   reasoning_effort TEXT,
   requested_reasoning_effort TEXT,
   permission_profile_id TEXT,
+  approval_mode TEXT,
   task_context_snapshot_id TEXT,
   context_snapshot_sequence INTEGER,
   last_event_sequence INTEGER NOT NULL DEFAULT 0,
@@ -331,10 +332,11 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE INDEX IF NOT EXISTS idx_attachments_card ON attachments(card_id);
 
 CREATE TABLE IF NOT EXISTS webhook_receipts (
-  replay_id TEXT PRIMARY KEY,
+  replay_id TEXT NOT NULL,
   source TEXT NOT NULL,
   received_at TEXT NOT NULL,
-  payload_hash TEXT NOT NULL
+  payload_hash TEXT NOT NULL,
+  PRIMARY KEY (source, replay_id)
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -345,7 +347,8 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 CREATE TABLE IF NOT EXISTS api_usage_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  api_key TEXT NOT NULL UNIQUE,
+  api_key_hash TEXT NOT NULL UNIQUE,
+  credential_ref TEXT,
   payload TEXT NOT NULL,
   fetched_at TEXT NOT NULL
 );

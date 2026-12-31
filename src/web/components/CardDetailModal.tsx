@@ -103,6 +103,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const sessionToggleRef = useRef<HTMLButtonElement>(null);
 
   const loadSeqRef = useRef(0);
+  const repoPickerSeqRef = useRef(0);
+  const savingPromiseRef = useRef<Promise<boolean> | null>(null);
+  const [submittingComment, setSubmittingComment] = useState(false);
 
   const loadDetail = async (targetCardId = cardId) => {
     if (!targetCardId) return;
@@ -128,10 +131,16 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
   useEffect(() => {
     loadSeqRef.current += 1;
+    repoPickerSeqRef.current += 1;
     setCard(null);
     setEvents([]);
     setSessions([]);
     setAttachments([]);
+    setKnowledgeDrafts([]);
+    setDraftEdits({});
+    setDraftTargetPaths({});
+    setPrStatuses([]);
+    setSourcesExpanded(false);
     setCommentText('');
     setEventFilter('');
     setSessionMenuOpen(false);
@@ -145,6 +154,29 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     if (cardId) {
       loadDetail(cardId);
     }
+  }, [cardId]);
+
+  const editingContentRef = useRef(editingContent);
+  editingContentRef.current = editingContent;
+  const loadDetailRef = useRef(loadDetail);
+  loadDetailRef.current = loadDetail;
+
+  useEffect(() => {
+    if (!cardId) return;
+    const es = new EventSource('/api/events/stream');
+    const onCardUpdated = (e: MessageEvent) => {
+      try {
+        const updated = JSON.parse(e.data) as Card;
+        if (updated?.id !== cardId) return;
+        if (!editingContentRef.current) {
+          void loadDetailRef.current(cardId);
+        }
+      } catch {
+        // ignore malformed SSE event
+      }
+    };
+    es.addEventListener('card_updated', onCardUpdated);
+    return () => es.close();
   }, [cardId]);
 
   const onCloseRef = useRef(onClose);
@@ -265,8 +297,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     setEditingContent(true);
   };
 
-  const handleSaveContent = async () => {
-    if (savingContent) return false;
+  const handleSaveContent = async (): Promise<boolean> => {
+    if (savingPromiseRef.current) return savingPromiseRef.current;
     const title = draftTitle.trim();
     if (!title) {
       setStatusError('任务标题不能为空');
@@ -280,28 +312,36 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     }
     setStatusError(null);
     setSavingContent(true);
-    try {
-      await api.updateCard(card.id, {
-        title,
-        summary: '',
-        description,
-        expected_version: card.version,
-      });
-      setEditingContent(false);
-      await loadDetail();
-      onRefreshBoard();
-      return true;
-    } catch (err) {
-      setStatusError((err as Error).message);
-      return false;
-    } finally {
-      setSavingContent(false);
-    }
+    const p = (async () => {
+      try {
+        await api.updateCard(card.id, {
+          title,
+          summary: '',
+          description,
+          expected_version: card.version,
+        });
+        setEditingContent(false);
+        await loadDetail();
+        onRefreshBoard();
+        return true;
+      } catch (err) {
+        setStatusError((err as Error).message);
+        return false;
+      } finally {
+        setSavingContent(false);
+        savingPromiseRef.current = null;
+      }
+    })();
+    savingPromiseRef.current = p;
+    return p;
   };
   handleSaveContentRef.current = handleSaveContent;
 
   const handleCloseDetail = async () => {
-    if (editingContent) {
+    if (savingPromiseRef.current) {
+      const saved = await savingPromiseRef.current;
+      if (!saved) return;
+    } else if (editingContent) {
       const saved = await handleSaveContent();
       if (!saved) return;
     }
@@ -309,11 +349,19 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   };
 
   const handleAddComment = async () => {
-    if (!commentText.trim()) return;
-    await api.addComment(card.id, commentText.trim());
-    setCommentText('');
-    await loadDetail();
-    onRefreshBoard();
+    if (!commentText.trim() || submittingComment) return;
+    setStatusError(null);
+    setSubmittingComment(true);
+    try {
+      await api.addComment(card.id, commentText.trim());
+      setCommentText('');
+      await loadDetail();
+      onRefreshBoard();
+    } catch (err) {
+      setStatusError((err as Error).message);
+    } finally {
+      setSubmittingComment(false);
+    }
   };
 
   const handleStartSession = async () => {
@@ -383,6 +431,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const existingSession = availableSessions.find((s) => s.session_kind === 'work') ?? availableSessions[0];
 
   const showRepoPicker = async (createNew: boolean) => {
+    const seq = ++repoPickerSeqRef.current;
+    const targetCardId = card.id;
+    const savedRepos = card.repository_refs;
     setSessionMenuOpen(false);
     setStatusError(null);
     setStartRequest(createNew ? { create_new: true, idempotency_key: crypto.randomUUID() } : { create_new: false });
@@ -392,8 +443,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     try {
       const [idxRes, matchRes] = await Promise.all([
         api.getRepoIndex(),
-        api.matchRepos({ card_id: card.id }),
+        api.matchRepos({ card_id: targetCardId }),
       ]);
+      if (seq !== repoPickerSeqRef.current) return;
       const mMap = new Map<string, string[]>();
       for (const m of matchRes.matches) {
         mMap.set(m.path, m.matched_keywords);
@@ -405,15 +457,18 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
       // Auto-select previously saved repos on card OR all auto-matched repos
       const initial =
-        card.repository_refs.length > 0
-          ? card.repository_refs
+        savedRepos.length > 0
+          ? savedRepos
           : matchRes.matches.map((m) => m.path);
       setSelectedRepoPaths(initial);
     } catch {
+      if (seq !== repoPickerSeqRef.current) return;
       setAllRepos([]);
       setSelectedRepoPaths([]);
     } finally {
-      setLoadingRepos(false);
+      if (seq === repoPickerSeqRef.current) {
+        setLoadingRepos(false);
+      }
     }
   };
 
@@ -996,11 +1051,26 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 className="rail-input-block"
                 value={card.due_at ? card.due_at.slice(0, 10) : ''}
                 onChange={async (e) => {
-                  await api.updateCard(card.id, {
-                    due_at: e.target.value ? new Date(e.target.value).toISOString() : null,
-                    expected_version: card.version,
-                  });
-                  await loadDetail();
+                  setStatusError(null);
+                  let nextDueAt: string | null = null;
+                  if (e.target.value) {
+                    const d = new Date(e.target.value);
+                    if (Number.isNaN(d.getTime())) {
+                      setStatusError('无效的截止日期');
+                      return;
+                    }
+                    nextDueAt = d.toISOString();
+                  }
+                  try {
+                    await api.updateCard(card.id, {
+                      due_at: nextDueAt,
+                      expected_version: card.version,
+                    });
+                    await loadDetail();
+                    onRefreshBoard();
+                  } catch (err) {
+                    setStatusError((err as Error).message);
+                  }
                 }}
               />
             </div>
@@ -1139,8 +1209,14 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       style={{ width: 28, height: 28 }}
                       aria-label={`删除附件 ${att.file_name}`}
                       onClick={async () => {
-                        await api.deleteAttachment(att.id);
-                        await loadDetail();
+                        setStatusError(null);
+                        try {
+                          await api.deleteAttachment(att.id);
+                          await loadDetail();
+                          onRefreshBoard();
+                        } catch (err) {
+                          setStatusError((err as Error).message);
+                        }
                       }}
                     >
                       <Trash2 size={14} />
@@ -1155,9 +1231,14 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
               <button
                 className="btn-secondary"
                 onClick={async () => {
-                  await api.archiveCard(card.id, !card.archived_at);
-                  await loadDetail();
-                  onRefreshBoard();
+                  setStatusError(null);
+                  try {
+                    await api.archiveCard(card.id, !card.archived_at);
+                    await loadDetail();
+                    onRefreshBoard();
+                  } catch (err) {
+                    setStatusError((err as Error).message);
+                  }
                 }}
               >
                 <Archive size={15} />

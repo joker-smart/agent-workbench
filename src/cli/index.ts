@@ -133,7 +133,7 @@ async function main() {
     }
 
     if (group === 'export') {
-      const parsed = parseCliArgs(rest, ['--project', '--card']);
+      const parsed = parseCliArgs(args.slice(1), ['--project', '--card']);
       const projectId = parsed.flags['--project'];
       const cardId = parsed.flags['--card'];
       const data = services.cardService.exportData({ projectId, cardId });
@@ -150,6 +150,11 @@ async function main() {
     printHelp();
     process.exitCode = 1;
   } finally {
+    try {
+      await services.codexProvider.disconnectGracefully(800);
+    } catch {
+      // ignore disconnect errors on CLI exit
+    }
     services.wbDb.close();
   }
 }
@@ -169,7 +174,11 @@ export function parseCliArgs(
       if (eqIdx !== -1) {
         const key = arg.slice(0, eqIdx);
         if (valueFlagSet.has(key)) {
-          flags[key] = arg.slice(eqIdx + 1);
+          const val = arg.slice(eqIdx + 1);
+          if (!val) {
+            throw new Error(`参数 ${key} 缺少取值`);
+          }
+          flags[key] = val;
           continue;
         }
       } else if (valueFlagSet.has(arg)) {

@@ -289,11 +289,12 @@ export class WorkflowService {
         return this.getRun(runId)!;
       }
 
+      const startedFromFailed = currentStatus === 'failed';
       const isConfirmedRetry =
         currentStatus === 'waiting_confirmation' && Boolean(checkpoint.confirmed_at) && attempt >= maxAttempts;
       let confirmedAttemptUsed = false;
 
-      while (attempt < maxAttempts || currentStatus === 'failed' || (isConfirmedRetry && !confirmedAttemptUsed)) {
+      while (attempt < maxAttempts || startedFromFailed || (isConfirmedRetry && !confirmedAttemptUsed)) {
         confirmedAttemptUsed = true;
         // Atomic SQLite claim: prevents concurrent execution of the same step across callers/processes!
         const claimed = this.wbDb.transaction(() => {
@@ -345,7 +346,7 @@ export class WorkflowService {
             error: lastError,
           });
           // If this was an explicit retry of a previously failed or confirmed-interrupted step, only do 1 retry per resume call
-          if (currentStatus === 'failed' || isConfirmedRetry || attempt >= maxAttempts) {
+          if (startedFromFailed || isConfirmedRetry || attempt >= maxAttempts) {
             break;
           }
           currentStatus = 'failed';

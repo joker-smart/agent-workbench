@@ -125,18 +125,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
     return () => window.removeEventListener('keydown', onKey);
   }, [repoModal]);
 
+  const [savingRepo, setSavingRepo] = useState(false);
+  const [savingSlack, setSavingSlack] = useState(false);
+  const [scanningSlack, setScanningSlack] = useState(false);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+
   const updateBoardAuto = async (key: keyof Board['auto_transitions'], val: boolean) => {
     if (!board) return;
-    await api.updateBoardSettings(board.id, {
-      auto_transitions: { ...board.auto_transitions, [key]: val },
-    });
-    showNotice('看板自动流转策略已更新');
-    onBoardUpdated();
+    try {
+      await api.updateBoardSettings(board.id, {
+        auto_transitions: { ...board.auto_transitions, [key]: val },
+      });
+      showNotice('看板自动流转策略已更新');
+      onBoardUpdated();
+    } catch (err) {
+      showNotice((err as Error).message, 'error');
+    }
   };
 
   const handleSaveRepoModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!repoModal) return;
+    if (!repoModal || savingRepo) return;
     if (!repoModal.name.trim() || !repoModal.path.trim()) {
       showNotice('请填写仓库名称和本地路径', 'error');
       return;
@@ -159,17 +168,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
       ? repoIndex.map((r) => (r.id === repoModal.id ? nextEntry : r))
       : [...repoIndex, nextEntry];
 
-    const res = await api.saveRepoIndex(nextList);
-    setRepoIndex(res.repos);
-    setRepoModal(null);
-    showNotice(`已保存仓库索引：${nextEntry.name}`);
+    setSavingRepo(true);
+    try {
+      const res = await api.saveRepoIndex(nextList);
+      setRepoIndex(res.repos);
+      setRepoModal(null);
+      showNotice(`已保存仓库索引：${nextEntry.name}`);
+    } catch (err) {
+      showNotice((err as Error).message, 'error');
+    } finally {
+      setSavingRepo(false);
+    }
   };
 
   const handleDeleteRepo = async (entry: RepoIndexEntry) => {
+    if (savingRepo) return;
     const nextList = repoIndex.filter((r) => r.id !== entry.id);
-    const res = await api.saveRepoIndex(nextList);
-    setRepoIndex(res.repos);
-    showNotice(`已删除仓库索引：${entry.name}`);
+    setSavingRepo(true);
+    try {
+      const res = await api.saveRepoIndex(nextList);
+      setRepoIndex(res.repos);
+      showNotice(`已删除仓库索引：${entry.name}`);
+    } catch (err) {
+      showNotice((err as Error).message, 'error');
+    } finally {
+      setSavingRepo(false);
+    }
   };
 
   const handleSaveModels = async () => {
@@ -333,6 +357,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
                           style={{ width: 32, height: 32 }}
                           aria-label={`删除 ${item.name}`}
                           title="删除"
+                          disabled={savingRepo}
                           onClick={() => handleDeleteRepo(item)}
                         >
                           <Trash2 size={14} />
@@ -457,10 +482,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
                 type="checkbox"
                 checked={requireWorktreeOnEdit}
                 onChange={async (e) => {
+                  const prev = requireWorktreeOnEdit;
                   const val = e.target.checked;
                   setRequireWorktreeOnEdit(val);
-                  await api.updateWorktreePolicy(val);
-                  showNotice(val ? '已开启：修改代码前通过内置提示词要求 Codex 使用独立 Worktree' : '已关闭：不再强制要求独立 Worktree');
+                  try {
+                    await api.updateWorktreePolicy(val);
+                    showNotice(val ? '已开启：修改代码前通过内置提示词要求 Codex 使用独立 Worktree' : '已关闭：不再强制要求独立 Worktree');
+                  } catch (err) {
+                    setRequireWorktreeOnEdit(prev);
+                    showNotice((err as Error).message, 'error');
+                  }
                 }}
               />
               <span>修改代码时要求 Codex 为对应仓库使用独立 Git Worktree（通过内置提示词控制，支持跨多仓库）</span>
@@ -531,22 +562,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
             <div style={{ display: 'flex', gap: 8 }}>
               <button
                 className="btn-secondary"
+                disabled={savingSlack}
                 onClick={async () => {
-                  await api.updateSlackConfig(slackConfig);
-                  showNotice('已保存 Slack 扫描计划');
+                  if (savingSlack) return;
+                  setSavingSlack(true);
+                  try {
+                    await api.updateSlackConfig(slackConfig);
+                    showNotice('已保存 Slack 扫描计划');
+                  } catch (err) {
+                    showNotice((err as Error).message, 'error');
+                  } finally {
+                    setSavingSlack(false);
+                  }
                 }}
               >
-                保存扫描计划
+                {savingSlack ? '保存中...' : '保存扫描计划'}
               </button>
               <button
                 className="btn-primary"
+                disabled={scanningSlack}
                 onClick={async () => {
-                  await api.triggerSlackScan([]);
-                  showNotice('已手动触发 Slack 增量扫描（相关消息会自动推断优先级并加入「已计划」）');
-                  onBoardUpdated();
+                  if (scanningSlack) return;
+                  setScanningSlack(true);
+                  try {
+                    await api.triggerSlackScan([]);
+                    showNotice('已手动触发 Slack 增量扫描（相关消息会自动推断优先级并加入「已计划」）');
+                    onBoardUpdated();
+                  } catch (err) {
+                    showNotice((err as Error).message, 'error');
+                  } finally {
+                    setScanningSlack(false);
+                  }
                 }}
               >
-                <RefreshCw size={14} /> 立即扫描 Slack
+                <RefreshCw size={14} /> {scanningSlack ? '扫描中...' : '立即扫描 Slack'}
               </button>
             </div>
           </section>
@@ -560,13 +609,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
             </div>
             <button
               className="btn-primary"
+              disabled={creatingBackup}
               onClick={async () => {
-                const res = await api.createBackup();
-                showNotice(`备份成功：${String(res.manifest.backup_id)}`);
-                await load();
+                if (creatingBackup) return;
+                setCreatingBackup(true);
+                try {
+                  const res = await api.createBackup();
+                  showNotice(`备份成功：${String(res.manifest.backup_id)}`);
+                  await load();
+                } catch (err) {
+                  showNotice((err as Error).message, 'error');
+                } finally {
+                  setCreatingBackup(false);
+                }
               }}
             >
-              <Download size={14} /> 立即创建备份
+              <Download size={14} /> {creatingBackup ? '备份中...' : '立即创建备份'}
             </button>
           </div>
           {backups.map((b) => (
@@ -650,8 +708,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ board, onBoardUpdate
                 <button type="button" className="btn-secondary" onClick={() => setRepoModal(null)}>
                   取消
                 </button>
-                <button type="submit" className="btn-primary">
-                  <Save size={14} /> 保存
+                <button type="submit" className="btn-primary" disabled={savingRepo}>
+                  <Save size={14} /> {savingRepo ? '保存中...' : '保存'}
                 </button>
               </div>
             </form>

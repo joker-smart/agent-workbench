@@ -45,6 +45,9 @@ export class BoardService {
     repository_refs?: string[];
     default_branch?: string;
   }): Project {
+    if (typeof input?.name !== 'string' || !input.name.trim()) {
+      throw new Error('项目名称不能为空');
+    }
     const id = `proj-${crypto.randomBytes(4).toString('hex')}`;
     const now = nowUtcIso();
     this.wbDb.db
@@ -56,7 +59,7 @@ export class BoardService {
         id,
         input.name.trim(),
         input.description ?? '',
-        JSON.stringify(input.repository_refs ?? []),
+        JSON.stringify(Array.isArray(input.repository_refs) ? input.repository_refs : []),
         input.default_branch ?? 'main',
         now,
         now
@@ -74,32 +77,38 @@ export class BoardService {
       archived_at: string | null;
     }>
   ): Project {
+    return this.wbDb.transaction(() => {
+      const existing = this.getProject(id);
+      if (!existing) throw new Error(`项目不存在：${id}`);
+      const nextName = patch.name !== undefined ? String(patch.name).trim() : existing.name;
+      if (!nextName) throw new Error('项目名称不能为空');
+      const now = nowUtcIso();
+      this.wbDb.db
+        .prepare(
+          `UPDATE projects SET
+            name = ?, description = ?, repository_refs_json = ?, default_branch = ?,
+            archived_at = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          nextName,
+          patch.description ?? existing.description,
+          JSON.stringify(patch.repository_refs ?? existing.repository_refs),
+          patch.default_branch ?? existing.default_branch,
+          patch.archived_at !== undefined ? patch.archived_at : existing.archived_at,
+          now,
+          id
+        );
+      return this.getProject(id)!;
+    });
+  }
+
+  public softDeleteProject(id: string, reason: string, actor = 'me'): void {
     const existing = this.getProject(id);
     if (!existing) throw new Error(`项目不存在：${id}`);
     const now = nowUtcIso();
     this.wbDb.db
-      .prepare(
-        `UPDATE projects SET
-          name = ?, description = ?, repository_refs_json = ?, default_branch = ?,
-          archived_at = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
-        patch.name ?? existing.name,
-        patch.description ?? existing.description,
-        JSON.stringify(patch.repository_refs ?? existing.repository_refs),
-        patch.default_branch ?? existing.default_branch,
-        patch.archived_at !== undefined ? patch.archived_at : existing.archived_at,
-        now,
-        id
-      );
-    return this.getProject(id)!;
-  }
-
-  public softDeleteProject(id: string, reason: string, actor = 'me'): void {
-    const now = nowUtcIso();
-    this.wbDb.db
-      .prepare('UPDATE projects SET deleted_at = ?, deleted_by = ?, delete_reason = ?, updated_at = ? WHERE id = ?')
+      .prepare('UPDATE projects SET deleted_at = ?, deleted_by = ?, delete_reason = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL')
       .run(now, actor, reason, now, id);
   }
 
@@ -124,6 +133,9 @@ export class BoardService {
   }
 
   public createBoard(input: { name: string; project_id?: string | null }): Board {
+    if (typeof input?.name !== 'string' || !input.name.trim()) {
+      throw new Error('看板名称不能为空');
+    }
     const id = `board-${crypto.randomBytes(4).toString('hex')}`;
     const now = nowUtcIso();
     this.wbDb.db
@@ -160,33 +172,62 @@ export class BoardService {
     },
     actor = 'me'
   ): Board {
-    const existing = this.getBoard(boardId);
-    if (!existing) throw new Error(`看板不存在：${boardId}`);
+    return this.wbDb.transaction(() => {
+      const existing = this.getBoard(boardId);
+      if (!existing) throw new Error(`看板不存在：${boardId}`);
 
-    let nextColumns = existing.columns;
-    if (patch.columns) {
-      // Validate that all 7 core statuses remain present and no custom statuses are invented
-      const seen = new Set(patch.columns.map((c) => c.status));
-      for (const s of CORE_STATUSES) {
-        if (!seen.has(s)) {
-          throw new Error(`核心状态 ${s} 不可删除`);
+      let nextColumns = existing.columns;
+      if (patch.columns) {
+        if (!Array.isArray(patch.columns)) {
+          throw new Error('columns 必须为数组');
+        }
+        // Validate that all core statuses remain present, no custom statuses, and no duplicates
+        const seen = new Set(patch.columns.map((c) => c.status));
+        if (seen.size !== patch.columns.length) {
+          throw new Error('看板列状态不可重复');
+        }
+        for (const s of CORE_STATUSES) {
+          if (!seen.has(s)) {
+            throw new Error(`核心状态 ${s} 不可删除`);
+          }
+        }
+        for (const col of patch.columns) {
+          if (!CORE_STATUSES.includes(col.status)) {
+            throw new Error(`MVP 不允许创建无核心状态语义的自定义状态：${col.status}`);
+          }
+        }
+        nextColumns = [...patch.columns].sort((a, b) => a.order - b.order);
+      }
+
+      if (patch.auto_transitions !== undefined) {
+        if (
+          !patch.auto_transitions ||
+          typeof patch.auto_transitions !== 'object' ||
+          Array.isArray(patch.auto_transitions)
+        ) {
+          throw new Error('auto_transitions 必须为对象');
+        }
+        for (const [k, v] of Object.entries(patch.auto_transitions)) {
+          if (v !== undefined && typeof v !== 'boolean') {
+            throw new Error(`auto_transitions.${k} 必须为布尔值`);
+          }
         }
       }
-      for (const col of patch.columns) {
-        if (!CORE_STATUSES.includes(col.status)) {
-          throw new Error(`MVP 不允许创建无核心状态语义的自定义状态：${col.status}`);
+
+      const nextAuto: BoardAutoTransitionConfig = {
+        ...existing.auto_transitions,
+        ...(patch.auto_transitions ?? {}),
+      };
+
+      let nextName = existing.name;
+      if (patch.name !== undefined) {
+        nextName = String(patch.name).trim();
+        if (!nextName) {
+          throw new Error('看板名称不能为空');
         }
       }
-      nextColumns = [...patch.columns].sort((a, b) => a.order - b.order);
-    }
 
-    const nextAuto: BoardAutoTransitionConfig = {
-      ...existing.auto_transitions,
-      ...(patch.auto_transitions ?? {}),
-    };
-
-    const now = nowUtcIso();
-    this.wbDb.transaction(() => {
+      const now = nowUtcIso();
       this.wbDb.db
         .prepare(
           `UPDATE boards SET
@@ -195,7 +236,7 @@ export class BoardService {
            WHERE id = ?`
         )
         .run(
-          patch.name ?? existing.name,
+          nextName,
           JSON.stringify(nextColumns),
           JSON.stringify(nextAuto),
           JSON.stringify(patch.default_filter ?? existing.default_filter),
@@ -218,9 +259,9 @@ export class BoardService {
           JSON.stringify({ columns: nextColumns, auto_transitions: nextAuto }),
           now
         );
-    });
 
-    return this.getBoard(boardId)!;
+      return this.getBoard(boardId)!;
+    });
   }
 
   // --- Model Profiles (Sec 4.8 & 6.4 strict isolation) ---
@@ -270,68 +311,91 @@ export class BoardService {
       credential_ref?: string | null;
       api_key?: string; // transient only -> keychain
     },
-    actor = 'me'
+    _actor = 'me'
   ): ModelProfile & { has_credential: boolean } {
-    const existing = this.getModelProfile(id);
-    if (!existing) throw new Error(`模型配置不存在：${id}`);
-
-    const nextBaseUrl = patch.base_url ?? existing.base_url;
-    const execution_location = inferExecutionLocation(nextBaseUrl);
-    const allowRemote = patch.allow_remote_api ?? existing.allow_remote_api;
-    const policyAck = patch.remote_policy_acknowledged ?? existing.remote_policy_acknowledged;
-    const dataPolicyKnown = patch.remote_data_policy_known ?? existing.remote_data_policy_known;
-
-    // Only enforce remote policy guard when explicitly configuring a third-party remote HTTP URL (not local Codex App Server)
-    if (
-      existing.kind === 'slack_model_profile' &&
-      allowRemote &&
-      execution_location === 'remote_api' &&
-      !nextBaseUrl.startsWith('stdio://')
-    ) {
-      if (!policyAck || !dataPolicyKnown) {
-        throw new Error('启用 Slack 远程 API 前必须确认外发字段/脱敏规则且供应商数据保留与训练政策已知');
+    for (const [k, v] of [
+      ['enabled', patch.enabled],
+      ['allow_remote_api', patch.allow_remote_api],
+      ['remote_policy_acknowledged', patch.remote_policy_acknowledged],
+      ['remote_data_policy_known', patch.remote_data_policy_known],
+    ] as const) {
+      if (v !== undefined && typeof v !== 'boolean') {
+        throw new Error(`${k} 必须为布尔值`);
       }
     }
-
-    let nextCredRef = patch.credential_ref !== undefined ? patch.credential_ref : existing.credential_ref;
-    if (patch.api_key && patch.api_key.trim()) {
-      nextCredRef = nextCredRef || `workbench:${existing.kind}:${existing.id}`;
-      this.keychain.setSecret(nextCredRef, patch.api_key.trim());
+    if (patch.timeout_ms !== undefined && (!Number.isInteger(patch.timeout_ms) || patch.timeout_ms <= 0)) {
+      throw new Error('timeout_ms 必须为正整数');
+    }
+    if (patch.max_concurrency !== undefined && (!Number.isInteger(patch.max_concurrency) || patch.max_concurrency <= 0)) {
+      throw new Error('max_concurrency 必须为正整数');
     }
 
-    const now = nowUtcIso();
-    const nextVersion = existing.version + 1;
+    return this.wbDb.transaction(() => {
+      const existing = this.getModelProfile(id);
+      if (!existing) throw new Error(`模型配置不存在：${id}`);
 
-    this.wbDb.db
-      .prepare(
-        `UPDATE model_profiles SET
-          name = ?, provider = ?, base_url = ?, model = ?, execution_location = ?,
-          timeout_ms = ?, max_concurrency = ?, reasoning_params_json = ?,
-          enabled = ?, allow_remote_api = ?, remote_policy_acknowledged = ?,
-          remote_data_policy_known = ?, credential_ref = ?, version = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
-        patch.name ?? existing.name,
-        patch.provider ?? existing.provider,
-        nextBaseUrl,
-        patch.model ?? existing.model,
-        execution_location,
-        patch.timeout_ms ?? existing.timeout_ms,
-        patch.max_concurrency ?? existing.max_concurrency,
-        JSON.stringify(patch.reasoning_params ?? existing.reasoning_params),
-        (patch.enabled ?? existing.enabled) ? 1 : 0,
-        allowRemote ? 1 : 0,
-        policyAck ? 1 : 0,
-        dataPolicyKnown ? 1 : 0,
-        nextCredRef,
-        nextVersion,
-        now,
-        id
-      );
+      const nextBaseUrl = patch.base_url ?? existing.base_url;
+      const execution_location = inferExecutionLocation(nextBaseUrl);
+      const allowRemote = patch.allow_remote_api ?? existing.allow_remote_api;
+      const policyAck = patch.remote_policy_acknowledged ?? existing.remote_policy_acknowledged;
+      const dataPolicyKnown = patch.remote_data_policy_known ?? existing.remote_data_policy_known;
 
-    const updated = this.getModelProfile(id)!;
-    return { ...updated, has_credential: this.keychain.hasSecret(updated.credential_ref) };
+      // Only enforce remote policy guard when explicitly configuring a third-party remote HTTP URL (not local Codex App Server)
+      if (
+        existing.kind === 'slack_model_profile' &&
+        allowRemote &&
+        execution_location === 'remote_api' &&
+        !nextBaseUrl.startsWith('stdio://')
+      ) {
+        if (!policyAck || !dataPolicyKnown) {
+          throw new Error('启用 Slack 远程 API 前必须确认外发字段/脱敏规则且供应商数据保留与训练政策已知');
+        }
+      }
+
+      let nextCredRef = patch.credential_ref !== undefined ? patch.credential_ref : existing.credential_ref;
+      if (patch.api_key && patch.api_key.trim()) {
+        nextCredRef = nextCredRef || `workbench:${existing.kind}:${existing.id}`;
+        this.keychain.setSecret(nextCredRef, patch.api_key.trim());
+      }
+
+      const now = nowUtcIso();
+      const nextVersion = existing.version + 1;
+
+      const res = this.wbDb.db
+        .prepare(
+          `UPDATE model_profiles SET
+            name = ?, provider = ?, base_url = ?, model = ?, execution_location = ?,
+            timeout_ms = ?, max_concurrency = ?, reasoning_params_json = ?,
+            enabled = ?, allow_remote_api = ?, remote_policy_acknowledged = ?,
+            remote_data_policy_known = ?, credential_ref = ?, version = ?, updated_at = ?
+           WHERE id = ? AND version = ?`
+        )
+        .run(
+          patch.name ?? existing.name,
+          patch.provider ?? existing.provider,
+          nextBaseUrl,
+          patch.model ?? existing.model,
+          execution_location,
+          patch.timeout_ms ?? existing.timeout_ms,
+          patch.max_concurrency ?? existing.max_concurrency,
+          JSON.stringify(patch.reasoning_params ?? existing.reasoning_params),
+          (patch.enabled ?? existing.enabled) ? 1 : 0,
+          allowRemote ? 1 : 0,
+          policyAck ? 1 : 0,
+          dataPolicyKnown ? 1 : 0,
+          nextCredRef,
+          nextVersion,
+          now,
+          id,
+          existing.version
+        );
+      if (Number(res.changes) === 0) {
+        throw new Error('模型配置版本冲突，请重试');
+      }
+
+      const updated = this.getModelProfile(id)!;
+      return { ...updated, has_credential: this.keychain.hasSecret(updated.credential_ref) };
+    });
   }
 
   // --- Repository Keyword Index (Auto-locate local repos from task/prompt keywords) ---
@@ -351,14 +415,19 @@ export class BoardService {
   }
 
   public saveRepoIndex(entries: RepoIndexEntry[]): RepoIndexEntry[] {
+    if (!Array.isArray(entries)) {
+      throw new Error('repos 必须为数组');
+    }
     const cleaned: RepoIndexEntry[] = entries
-      .filter((e) => e.name.trim() && e.path.trim())
+      .filter((e) => e && typeof e === 'object' && typeof e.name === 'string' && typeof e.path === 'string' && e.name.trim() && e.path.trim())
       .map((e) => ({
-        id: e.id || `repo-${crypto.randomBytes(4).toString('hex')}`,
+        id: typeof e.id === 'string' && e.id.trim() ? e.id.trim() : `repo-${crypto.randomBytes(4).toString('hex')}`,
         name: e.name.trim(),
         path: e.path.trim(),
-        keywords: Array.from(new Set((e.keywords ?? []).map((k) => k.trim()).filter(Boolean))),
-        description: e.description?.trim() || '',
+        keywords: Array.from(
+          new Set((Array.isArray(e.keywords) ? e.keywords : []).filter((k): k is string => typeof k === 'string').map((k) => k.trim()).filter(Boolean))
+        ),
+        description: typeof e.description === 'string' ? e.description.trim() : '',
       }));
     this.wbDb.db
       .prepare('INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)')

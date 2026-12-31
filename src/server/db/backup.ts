@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { WorkbenchDatabase } from './database.js';
+import { CURRENT_SCHEMA_VERSION, WorkbenchDatabase } from './database.js';
 import { assertPathInsideAllowedRoots, WorkbenchConfig } from '../config.js';
 import { nowUtcIso } from '../../shared/time.js';
 
@@ -44,12 +44,10 @@ export class BackupService {
     fs.mkdirSync(tempDir, { recursive: true });
 
     try {
-      // Checkpoint WAL before copying so DB file is self-contained
-      this.wbDb.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-
       const dbFilename = 'workbench.sqlite3';
       const tempDbPath = path.join(tempDir, dbFilename);
-      fs.copyFileSync(this.wbDb.dbPath, tempDbPath);
+      // Use SQLite VACUUM INTO for a transactionally consistent, self-contained snapshot
+      this.wbDb.db.exec(`VACUUM INTO '${tempDbPath.replace(/'/g, "''")}';`);
 
       const dbHash = sha256File(tempDbPath);
 
@@ -137,13 +135,35 @@ export class BackupService {
       return { valid: false, reason: '校验和不匹配：备份文件可能已被篡改或损坏' };
     }
 
-    // Isolated integrity check
+    // Isolated integrity & schema version check
     let checkDb: DatabaseSync | null = null;
     try {
       checkDb = new DatabaseSync(dbFile, { readOnly: true });
       const res = checkDb.prepare('PRAGMA integrity_check;').get() as { integrity_check: string };
       if (res?.integrity_check !== 'ok') {
         return { valid: false, reason: `SQLite 完整性检查失败：${res?.integrity_check}` };
+      }
+      if (
+        typeof manifest.schema_version === 'number' &&
+        (!Number.isInteger(manifest.schema_version) || manifest.schema_version < 1 || manifest.schema_version > CURRENT_SCHEMA_VERSION)
+      ) {
+        return {
+          valid: false,
+          reason: `备份 schema_version (${manifest.schema_version}) 不兼容当前版本 (${CURRENT_SCHEMA_VERSION})`,
+        };
+      }
+      const hasMig = checkDb
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
+        .get();
+      if (hasMig) {
+        const verRow = checkDb.prepare('SELECT MAX(version) as v FROM schema_migrations').get() as { v: number | null };
+        const dbVer = verRow?.v ?? 0;
+        if (dbVer > CURRENT_SCHEMA_VERSION) {
+          return {
+            valid: false,
+            reason: `备份数据库版本 (v${dbVer}) 高于当前程序支持版本 (v${CURRENT_SCHEMA_VERSION})，请升级程序后再恢复`,
+          };
+        }
       }
     } catch (err) {
       return { valid: false, reason: `无法打开备份数据库：${(err as Error).message}` };
@@ -179,6 +199,30 @@ export class BackupService {
       // Re-verify staged copy
       if (sha256File(stagedDb) !== verification.manifest.db_sha256) {
         throw new Error('隔离暂存校验失败，已中止恢复');
+      }
+
+      // If backup is from an older schema version, migrate it in isolation before importing
+      let stagedVersion = 0;
+      const probeDb = new DatabaseSync(stagedDb, { readOnly: true });
+      try {
+        const hasMig = probeDb
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
+          .get();
+        if (hasMig) {
+          const verRow = probeDb.prepare('SELECT MAX(version) as v FROM schema_migrations').get() as { v: number | null };
+          stagedVersion = verRow?.v ?? 0;
+        }
+      } finally {
+        probeDb.close();
+      }
+      if (stagedVersion > CURRENT_SCHEMA_VERSION) {
+        throw new Error(`备份数据库版本 (v${stagedVersion}) 高于当前支持版本 (v${CURRENT_SCHEMA_VERSION})`);
+      }
+      if (stagedVersion < CURRENT_SCHEMA_VERSION) {
+        const migrated = new WorkbenchDatabase(stagedDb, path.join(stagedDir, 'mig-backups'), {
+          migrateSecretsToKeychain: false,
+        });
+        migrated.close();
       }
 
       // Create automatic pre-restore snapshot of current live DB
@@ -231,6 +275,10 @@ export class BackupService {
               this.wbDb.db.exec(
                 `INSERT INTO main.${escapeIdent(tableName)} (${colList}) SELECT ${colList} FROM restore_src.${escapeIdent(tableName)};`
               );
+            }
+            const fkViolations = this.wbDb.db.prepare('PRAGMA main.foreign_key_check;').all() as Array<Record<string, unknown>>;
+            if (fkViolations.length > 0) {
+              throw new Error(`备份数据存在外键完整性违例（共 ${fkViolations.length} 条），已回滚恢复`);
             }
           });
         } finally {

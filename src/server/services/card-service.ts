@@ -95,6 +95,23 @@ export class CardService extends EventEmitter {
     const now = input.created_at_override ?? nowUtcIso();
     const id = `CARD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
+    if (input.source_refs !== undefined) {
+      if (
+        !Array.isArray(input.source_refs) ||
+        !input.source_refs.every(
+          (s) =>
+            Boolean(s) &&
+            typeof s === 'object' &&
+            !Array.isArray(s) &&
+            typeof s.source_system === 'string' &&
+            s.source_system.trim().length > 0 &&
+            typeof s.label === 'string' &&
+            s.label.trim().length > 0
+        )
+      ) {
+        throw new Error('source_refs 必须为包含有效 source_system 与 label 的对象数组');
+      }
+    }
     const parsedSources = extractLinksFromText(`${title}\n${input.description ?? ''}`);
     const sourceRefs: SourceRef[] = [...(input.source_refs ?? []), ...parsedSources];
 
@@ -124,6 +141,39 @@ export class CardService extends EventEmitter {
         }
       }
 
+      if (input.labels !== undefined && (!Array.isArray(input.labels) || !input.labels.every((l) => typeof l === 'string'))) {
+        throw new Error('labels 必须为字符串数组');
+      }
+      if (
+        input.repository_refs !== undefined &&
+        (!Array.isArray(input.repository_refs) || !input.repository_refs.every((r) => typeof r === 'string'))
+      ) {
+        throw new Error('repository_refs 必须为字符串数组');
+      }
+      if (
+        input.external_ids !== undefined &&
+        (typeof input.external_ids !== 'object' ||
+          input.external_ids === null ||
+          Array.isArray(input.external_ids) ||
+          !Object.values(input.external_ids).every((v) => typeof v === 'string'))
+      ) {
+        throw new Error('external_ids 必须为字符串键值对象');
+      }
+      if (input.source_refs !== undefined && !Array.isArray(input.source_refs)) {
+        throw new Error('source_refs 必须为数组');
+      }
+
+      let resolvedProjectId: string | null = null;
+      if (input.project_id !== undefined) {
+        resolvedProjectId = input.project_id;
+      } else {
+        const board = this.boardService.getBoard(boardId);
+        const candidateId = board?.project_id ?? null;
+        if (candidateId && this.boardService.getProject(candidateId)) {
+          resolvedProjectId = candidateId;
+        }
+      }
+
       this.wbDb.db
         .prepare(
           `INSERT INTO cards (
@@ -136,7 +186,7 @@ export class CardService extends EventEmitter {
         )
         .run(
           id,
-          input.project_id === undefined ? 'proj-default' : input.project_id,
+          resolvedProjectId,
           boardId,
           title,
           input.summary ?? '',
@@ -269,13 +319,14 @@ export class CardService extends EventEmitter {
     // Full-text search across title, summary, description, comments, source summaries, external IDs, card ID
     if (options.search && options.search.trim()) {
       const q = options.search.trim().toLowerCase();
+      const escapedQ = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
       const commentMatches = new Set<string>();
       const matchingComments = this.wbDb.db
         .prepare(
           `SELECT DISTINCT card_id FROM card_events
-           WHERE event_type = 'comment_added' AND LOWER(new_value_json) LIKE ?`
+           WHERE event_type = 'comment_added' AND LOWER(COALESCE(json_extract(new_value_json, '$.body'), '')) LIKE ? ESCAPE '\\'`
         )
-        .all(`%${q}%`) as Array<{ card_id: string }>;
+        .all(`%${escapedQ}%`) as Array<{ card_id: string }>;
       for (const r of matchingComments) commentMatches.add(r.card_id);
 
       cards = cards.filter((c) => {
@@ -318,11 +369,18 @@ export class CardService extends EventEmitter {
       idempotency_key?: string;
     }
   ): Card {
-    return this.wbDb.transaction(() => {
+    let didUpdate = false;
+    const updatedCard = this.wbDb.transaction(() => {
       const existing = this.getCard(cardId);
       if (!existing) throw new Error(`卡片不存在：${cardId}`);
       if (patch.labels !== undefined && (!Array.isArray(patch.labels) || !patch.labels.every((l) => typeof l === 'string'))) {
         throw new Error('labels 必须为字符串数组');
+      }
+      if (
+        patch.repository_refs !== undefined &&
+        (!Array.isArray(patch.repository_refs) || !patch.repository_refs.every((r) => typeof r === 'string'))
+      ) {
+        throw new Error('repository_refs 必须为字符串数组');
       }
       if (patch.priority !== undefined && patch.priority !== null && !['P0', 'P1', 'P2', 'P3'].includes(patch.priority)) {
         throw new Error(`非法的优先级：${String(patch.priority)}`);
@@ -331,13 +389,14 @@ export class CardService extends EventEmitter {
       // Check idempotency_key before expected_version so retries with both headers deduplicate cleanly
       if (patch.idempotency_key) {
         const dup = this.wbDb.db
-          .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key IN (?, ?, ?, ?) LIMIT 1')
+          .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key IN (?, ?, ?, ?, ?) LIMIT 1')
           .get(
             cardId,
             `${patch.idempotency_key}:title`,
             `${patch.idempotency_key}:desc`,
             `${patch.idempotency_key}:prio`,
-            `${patch.idempotency_key}:repos`
+            `${patch.idempotency_key}:repos`,
+            `${patch.idempotency_key}:meta`
           );
         if (dup) {
           return existing;
@@ -376,6 +435,23 @@ export class CardService extends EventEmitter {
       const nextUnread = patch.unread !== undefined ? patch.unread : existing.unread;
       const nextHumanEditedTitle =
         existing.human_edited_title || (actorType === 'user' && patch.title !== undefined && nextTitle !== existing.title);
+
+      const metaChanged =
+        nextProjectId !== existing.project_id ||
+        nextDueAt !== existing.due_at ||
+        nextUnread !== existing.unread ||
+        JSON.stringify(nextLabels) !== JSON.stringify(existing.labels);
+      const anyChanged =
+        nextTitle !== existing.title ||
+        nextSummary !== existing.summary ||
+        nextDesc !== existing.description ||
+        nextPriority !== existing.priority ||
+        JSON.stringify(nextRepos) !== JSON.stringify(existing.repository_refs) ||
+        metaChanged;
+
+      if (!anyChanged) {
+        return existing;
+      }
 
       const now = nowUtcIso();
       const nextVersion = existing.version + 1;
@@ -456,6 +532,36 @@ export class CardService extends EventEmitter {
         });
       }
 
+      if (metaChanged) {
+        pendingEvents.push({
+          card_id: cardId,
+          sequence: ++nextSeq,
+          event_type: 'metadata_changed',
+          actor_type: actorType,
+          actor_name: actorName,
+          source,
+          old_value: {
+            project_id: existing.project_id,
+            due_at: existing.due_at,
+            labels: existing.labels,
+            unread: existing.unread,
+          },
+          new_value: {
+            project_id: nextProjectId,
+            due_at: nextDueAt,
+            labels: nextLabels,
+            unread: nextUnread,
+          },
+          reason: null,
+          related_object: null,
+          correlation_id: null,
+          idempotency_key: patch.idempotency_key ? `${patch.idempotency_key}:meta` : null,
+          card_version_before: existing.version,
+          card_version_after: nextVersion,
+          created_at: now,
+        });
+      }
+
       const res = this.wbDb.db
         .prepare(
           `UPDATE cards SET
@@ -483,15 +589,21 @@ export class CardService extends EventEmitter {
         );
 
       if (res.changes === 0) {
-        throw new VersionConflictError(existing.version, existing.version + 1);
+        const latest = this.getCard(cardId);
+        throw new VersionConflictError(existing.version, latest?.version ?? existing.version + 1);
       }
 
       for (const evt of pendingEvents) {
         this.appendEventInternal(evt);
       }
 
+      didUpdate = true;
       return this.getCard(cardId)!;
     });
+    if (didUpdate) {
+      this.emit('card_updated', updatedCard);
+    }
+    return updatedCard;
   }
 
   /**
@@ -512,92 +624,96 @@ export class CardService extends EventEmitter {
       completion_evidence?: Record<string, unknown> | null;
     } = {}
   ): { card: Card; event: CardEvent | null; deduplicated: boolean } {
-    const existing = this.getCard(cardId);
-    if (!existing) throw new Error(`卡片不存在：${cardId}`);
+    type TxOutcome =
+      | { kind: 'ok'; result: { card: Card; event: CardEvent | null; deduplicated: boolean } }
+      | { kind: 'conflict'; existing: Card; attemptedStatus: CoreStatus; expectedVersion: number; recordConflict: boolean };
 
-    // Idempotency key check
-    if (options.idempotency_key) {
-      const prevEvt = this.wbDb.db
-        .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key = ? LIMIT 1')
-        .get(cardId, options.idempotency_key) as { event_id: string } | undefined;
-      if (prevEvt) {
-        return { card: existing, event: this.getEventById(prevEvt.event_id), deduplicated: true };
+    const txOutcome = this.wbDb.transaction((): TxOutcome => {
+      const existing = this.getCard(cardId);
+      if (!existing) throw new Error(`卡片不存在：${cardId}`);
+
+      // Idempotency key check inside transaction
+      if (options.idempotency_key) {
+        const prevEvt = this.wbDb.db
+          .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key = ? LIMIT 1')
+          .get(cardId, options.idempotency_key) as { event_id: string } | undefined;
+        if (prevEvt) {
+          return { kind: 'ok', result: { card: existing, event: this.getEventById(prevEvt.event_id), deduplicated: true } };
+        }
       }
-    }
 
-    // Same-status idempotency (Sec 5.3)
-    if (existing.status === targetStatus) {
-      return { card: existing, event: null, deduplicated: true };
-    }
-
-    // Version conflict detection (Sec 17.3: stale auto events cannot overwrite newer human state)
-    if (options.expected_version !== undefined && options.expected_version !== existing.version) {
-      if ((options.actor_type ?? 'user') !== 'user') {
-        this.recordConflictEvent(existing, targetStatus, options);
+      // Same-status idempotency (Sec 5.3)
+      if (existing.status === targetStatus) {
+        return { kind: 'ok', result: { card: existing, event: null, deduplicated: true } };
       }
-      throw new VersionConflictError(options.expected_version, existing.version);
-    }
 
-    const board = this.boardService.getBoard(existing.board_id);
-    const actorType = options.actor_type ?? 'user';
-    const explicitUserAction = options.explicit_user_action ?? actorType === 'user';
-    const hasEvidence = Boolean(options.completion_evidence) || this.hasCompletionEvidence(existing);
+      // Version conflict detection (Sec 17.3: stale auto events cannot overwrite newer human state)
+      if (options.expected_version !== undefined && options.expected_version !== existing.version) {
+        return {
+          kind: 'conflict',
+          existing,
+          attemptedStatus: targetStatus,
+          expectedVersion: options.expected_version,
+          recordConflict: (options.actor_type ?? 'user') !== 'user',
+        };
+      }
 
-    const validation = validateStatusTransition(existing.status, targetStatus, {
-      actorType,
-      hasCompletionEvidence: hasEvidence,
-      allowAgentAcceptReview: board?.auto_transitions.allow_agent_accept_review ?? false,
-      explicitUserAction,
-    });
+      const board = this.boardService.getBoard(existing.board_id);
+      const actorType = options.actor_type ?? 'user';
+      const explicitUserAction = options.explicit_user_action ?? actorType === 'user';
+      const hasEvidence = Boolean(options.completion_evidence) || this.hasCompletionEvidence(existing);
 
-    if (!validation.allowed) {
-      throw new Error(validation.reason ?? `非法状态转换：${existing.status} -> ${targetStatus}`);
-    }
-    const isSensitiveTransition =
-      targetStatus === 'done' ||
-      targetStatus === 'canceled' ||
-      existing.status === 'done' ||
-      existing.status === 'canceled';
-    if (validation.requiresConfirmation && isSensitiveTransition && (actorType !== 'user' || !explicitUserAction)) {
-      throw new Error(validation.reason ?? `状态转换 ${existing.status} -> ${targetStatus} 需要用户明确确认`);
-    }
+      const validation = validateStatusTransition(existing.status, targetStatus, {
+        actorType,
+        hasCompletionEvidence: hasEvidence,
+        allowAgentAcceptReview: board?.auto_transitions.allow_agent_accept_review ?? false,
+        explicitUserAction,
+      });
 
-    if (targetStatus === 'blocked' && !options.reason?.trim()) {
-      throw new Error('进入阻塞中状态必须填写阻塞原因');
-    }
+      if (!validation.allowed) {
+        throw new Error(validation.reason ?? `非法状态转换：${existing.status} -> ${targetStatus}`);
+      }
+      const isSensitiveTransition =
+        targetStatus === 'done' ||
+        targetStatus === 'canceled' ||
+        existing.status === 'done' ||
+        existing.status === 'canceled';
+      if (validation.requiresConfirmation && isSensitiveTransition && (actorType !== 'user' || !explicitUserAction)) {
+        throw new Error(validation.reason ?? `状态转换 ${existing.status} -> ${targetStatus} 需要用户明确确认`);
+      }
 
-    const now = nowUtcIso();
-    const nextVersion = existing.version + 1;
-    const nextSeq = existing.last_event_sequence + 1;
-    const isReopening = (existing.status === 'done' || existing.status === 'canceled') && targetStatus === 'planned';
+      if (targetStatus === 'blocked' && !options.reason?.trim()) {
+        throw new Error('进入阻塞中状态必须填写阻塞原因');
+      }
 
-    // Determine timestamp columns to update per Sec 17.2
-    const plannedAt = targetStatus === 'planned' ? now : existing.planned_at;
-    // started_at records first start time; resuming from blocked updates last_resumed_at without altering started_at
-    const startedAt =
-      targetStatus === 'in_progress' && !existing.started_at ? now : existing.started_at;
-    const lastResumedAt =
-      targetStatus === 'in_progress' && existing.status === 'blocked' ? now : existing.last_resumed_at;
-    const blockedAt = targetStatus === 'blocked' ? now : existing.blocked_at;
-    const blockedReason = targetStatus === 'blocked' ? (options.reason ?? null) : null;
-    const reviewRequestedAt = targetStatus === 'pending_review' ? now : isReopening ? null : existing.review_requested_at;
-    const completedAt = targetStatus === 'done' ? now : isReopening ? null : existing.completed_at;
-    const acceptedAt = targetStatus === 'done' ? now : isReopening ? null : existing.accepted_at;
-    const canceledAt = targetStatus === 'canceled' ? now : isReopening ? null : existing.canceled_at;
-    const cancelReason = targetStatus === 'canceled' ? (options.reason ?? null) : isReopening ? null : existing.cancel_reason;
-    const processedAt = existing.processed_at;
-    const unread = actorType === 'user' ? false : targetStatus === 'pending_review' || targetStatus === 'blocked' ? true : existing.unread;
+      const now = nowUtcIso();
+      const nextVersion = existing.version + 1;
+      const nextSeq = existing.last_event_sequence + 1;
+      const isReopening = (existing.status === 'done' || existing.status === 'canceled') && targetStatus === 'planned';
 
-    let eventType: CardEventType = 'status_changed';
-    if (targetStatus === 'blocked') eventType = 'blocked';
-    else if (existing.status === 'blocked' && targetStatus === 'in_progress') eventType = 'resumed';
-    else if (targetStatus === 'done') eventType = 'completed';
-    else if (targetStatus === 'canceled') eventType = 'canceled';
-    else if ((existing.status === 'done' || existing.status === 'canceled') && targetStatus === 'planned')
-      eventType = 'reopened';
+      // Determine timestamp columns to update per Sec 17.2
+      const plannedAt = targetStatus === 'planned' ? now : existing.planned_at;
+      const startedAt = targetStatus === 'in_progress' && !existing.started_at ? now : existing.started_at;
+      const lastResumedAt =
+        targetStatus === 'in_progress' && existing.status === 'blocked' ? now : existing.last_resumed_at;
+      const blockedAt = targetStatus === 'blocked' ? now : existing.blocked_at;
+      const blockedReason = targetStatus === 'blocked' ? (options.reason ?? null) : null;
+      const reviewRequestedAt = targetStatus === 'pending_review' ? now : isReopening ? null : existing.review_requested_at;
+      const completedAt = targetStatus === 'done' ? now : isReopening ? null : existing.completed_at;
+      const acceptedAt = targetStatus === 'done' ? now : isReopening ? null : existing.accepted_at;
+      const canceledAt = targetStatus === 'canceled' ? now : isReopening ? null : existing.canceled_at;
+      const cancelReason = targetStatus === 'canceled' ? (options.reason ?? null) : isReopening ? null : existing.cancel_reason;
+      const processedAt = existing.processed_at;
+      const unread = actorType === 'user' ? false : targetStatus === 'pending_review' || targetStatus === 'blocked' ? true : existing.unread;
 
-    let createdEvent!: CardEvent;
-    this.wbDb.transaction(() => {
+      let eventType: CardEventType = 'status_changed';
+      if (targetStatus === 'blocked') eventType = 'blocked';
+      else if (existing.status === 'blocked' && targetStatus === 'in_progress') eventType = 'resumed';
+      else if (targetStatus === 'done') eventType = 'completed';
+      else if (targetStatus === 'canceled') eventType = 'canceled';
+      else if ((existing.status === 'done' || existing.status === 'canceled') && targetStatus === 'planned')
+        eventType = 'reopened';
+
       const res = this.wbDb.db
         .prepare(
           `UPDATE cards SET
@@ -629,10 +745,11 @@ export class CardService extends EventEmitter {
         );
 
       if (res.changes === 0) {
-        throw new VersionConflictError(existing.version, existing.version + 1);
+        const latest = this.getCard(cardId);
+        throw new VersionConflictError(existing.version, latest?.version ?? existing.version + 1);
       }
 
-      createdEvent = this.appendEventInternal({
+      const createdEvent = this.appendEventInternal({
         card_id: cardId,
         sequence: nextSeq,
         event_type: eventType,
@@ -668,11 +785,21 @@ export class CardService extends EventEmitter {
           .prepare("UPDATE agent_sessions SET status = 'idle' WHERE card_id = ? AND status = 'completed'")
           .run(cardId);
       }
+
+      return { kind: 'ok', result: { card: this.getCard(cardId)!, event: createdEvent, deduplicated: false } };
     });
 
-    const transitioned = this.getCard(cardId)!;
-    this.emit('card_updated', transitioned);
-    return { card: transitioned, event: createdEvent, deduplicated: false };
+    if (txOutcome.kind === 'conflict') {
+      if (txOutcome.recordConflict) {
+        this.recordConflictEvent(txOutcome.existing, txOutcome.attemptedStatus, options);
+      }
+      throw new VersionConflictError(txOutcome.expectedVersion, txOutcome.existing.version);
+    }
+    const result = txOutcome.result;
+    if (!result.deduplicated) {
+      this.emit('card_updated', result.card);
+    }
+    return result;
   }
 
   /**
@@ -689,24 +816,24 @@ export class CardService extends EventEmitter {
       idempotency_key?: string;
     }
   ): { card: Card; event: CardEvent } {
-    const existing = this.getCard(cardId);
-    if (!existing) throw new Error(`卡片不存在：${cardId}`);
     if (!body.trim()) throw new Error('评论内容不能为空');
 
-    if (options?.idempotency_key) {
-      const prev = this.wbDb.db
-        .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key = ? LIMIT 1')
-        .get(cardId, options.idempotency_key) as { event_id: string } | undefined;
-      if (prev) {
-        return { card: existing, event: this.getEventById(prev.event_id)! };
-      }
-    }
-
     const now = nowUtcIso();
-    let evt!: CardEvent;
-    this.wbDb.transaction(() => {
+    let deduplicated = false;
+    const result = this.wbDb.transaction(() => {
       const latest = this.getCard(cardId);
       if (!latest) throw new Error(`卡片不存在：${cardId}`);
+
+      if (options?.idempotency_key) {
+        const prev = this.wbDb.db
+          .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key = ? LIMIT 1')
+          .get(cardId, options.idempotency_key) as { event_id: string } | undefined;
+        if (prev) {
+          deduplicated = true;
+          return { card: latest, event: this.getEventById(prev.event_id)! };
+        }
+      }
+
       const nextSeq = latest.last_event_sequence + 1;
       const nextVersion = latest.version + 1;
 
@@ -717,7 +844,7 @@ export class CardService extends EventEmitter {
         )
         .run(nextSeq, nextVersion, now, cardId);
 
-      evt = this.appendEventInternal({
+      const evt = this.appendEventInternal({
         card_id: cardId,
         sequence: nextSeq,
         event_type: 'comment_added',
@@ -734,11 +861,13 @@ export class CardService extends EventEmitter {
         card_version_after: nextVersion,
         created_at: now,
       });
+      return { card: this.getCard(cardId)!, event: evt };
     });
 
-    const updatedCard = this.getCard(cardId)!;
-    this.emit('card_updated', updatedCard);
-    return { card: updatedCard, event: evt };
+    if (!deduplicated) {
+      this.emit('card_updated', result.card);
+    }
+    return result;
   }
 
   public addSourceRef(
@@ -794,13 +923,17 @@ export class CardService extends EventEmitter {
   }
 
   public archiveCard(cardId: string, archive: boolean): Card {
-    const existing = this.getCard(cardId);
-    if (!existing) throw new Error(`卡片不存在：${cardId}`);
-    const now = nowUtcIso();
-    const nextSeq = existing.last_event_sequence + 1;
-    const nextVer = existing.version + 1;
+    let changed = false;
+    const archivedCard = this.wbDb.transaction(() => {
+      const existing = this.getCard(cardId);
+      if (!existing) throw new Error(`卡片不存在：${cardId}`);
+      if (Boolean(existing.archived_at) === archive) {
+        return existing;
+      }
+      const now = nowUtcIso();
+      const nextSeq = existing.last_event_sequence + 1;
+      const nextVer = existing.version + 1;
 
-    this.wbDb.transaction(() => {
       this.wbDb.db
         .prepare(
           'UPDATE cards SET archived_at = ?, last_event_sequence = ?, version = ?, updated_at = ? WHERE id = ?'
@@ -824,20 +957,50 @@ export class CardService extends EventEmitter {
         card_version_after: nextVer,
         created_at: now,
       });
+      changed = true;
+      return this.getCard(cardId)!;
     });
 
-    const archivedCard = this.getCard(cardId)!;
-    this.emit('card_updated', archivedCard);
+    if (changed) {
+      this.emit('card_updated', archivedCard);
+    }
     return archivedCard;
   }
 
   public softDeleteCard(cardId: string, reason: string, actor = '我'): void {
-    const existing = this.getCard(cardId);
-    if (!existing) throw new Error(`卡片不存在：${cardId}`);
-    const now = nowUtcIso();
-    this.wbDb.db
-      .prepare('UPDATE cards SET deleted_at = ?, deleted_by = ?, delete_reason = ?, updated_at = ? WHERE id = ?')
-      .run(now, actor, reason, now, cardId);
+    const deletedCard = this.wbDb.transaction(() => {
+      const existing = this.getCard(cardId);
+      if (!existing) throw new Error(`卡片不存在：${cardId}`);
+      const now = nowUtcIso();
+      const nextSeq = existing.last_event_sequence + 1;
+      const nextVer = existing.version + 1;
+      this.wbDb.db
+        .prepare(
+          'UPDATE cards SET deleted_at = ?, deleted_by = ?, delete_reason = ?, last_event_sequence = ?, version = ?, updated_at = ? WHERE id = ?'
+        )
+        .run(now, actor, reason, nextSeq, nextVer, now, cardId);
+      this.appendEventInternal({
+        card_id: cardId,
+        sequence: nextSeq,
+        event_type: 'deleted',
+        actor_type: 'user',
+        actor_name: actor,
+        source: 'web_ui',
+        old_value: null,
+        new_value: { deleted_at: now },
+        reason: reason || null,
+        related_object: null,
+        idempotency_key: null,
+        correlation_id: null,
+        card_version_before: existing.version,
+        card_version_after: nextVer,
+        created_at: now,
+      });
+      return this.getCard(cardId, true);
+    });
+    if (deletedCard) {
+      this.emit('card_updated', deletedCard);
+    }
   }
 
   public getEvents(cardId: string, eventType?: CardEventType): CardEvent[] {
@@ -865,25 +1028,24 @@ export class CardService extends EventEmitter {
       idempotency_key?: string | null;
     }
   ): CardEvent {
-    const existing = this.getCard(cardId);
-    if (!existing) throw new Error(`卡片不存在：${cardId}`);
+    return this.wbDb.transaction(() => {
+      const existing = this.getCard(cardId);
+      if (!existing) throw new Error(`卡片不存在：${cardId}`);
 
-    if (options.idempotency_key) {
-      const prev = this.wbDb.db
-        .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key = ? LIMIT 1')
-        .get(cardId, options.idempotency_key) as { event_id: string } | undefined;
-      if (prev) return this.getEventById(prev.event_id)!;
-    }
+      if (options.idempotency_key) {
+        const prev = this.wbDb.db
+          .prepare('SELECT event_id FROM card_events WHERE card_id = ? AND idempotency_key = ? LIMIT 1')
+          .get(cardId, options.idempotency_key) as { event_id: string } | undefined;
+        if (prev) return this.getEventById(prev.event_id)!;
+      }
 
-    const now = nowUtcIso();
-    const nextSeq = existing.last_event_sequence + 1;
-    let evt!: CardEvent;
-    this.wbDb.transaction(() => {
+      const now = nowUtcIso();
+      const nextSeq = existing.last_event_sequence + 1;
       this.wbDb.db
         .prepare('UPDATE cards SET last_event_sequence = ?, updated_at = ? WHERE id = ?')
         .run(nextSeq, now, cardId);
 
-      evt = this.appendEventInternal({
+      return this.appendEventInternal({
         card_id: cardId,
         sequence: nextSeq,
         event_type: eventType,
@@ -901,7 +1063,6 @@ export class CardService extends EventEmitter {
         created_at: now,
       });
     });
-    return evt;
   }
 
   /**
@@ -955,25 +1116,26 @@ export class CardService extends EventEmitter {
     attemptedStatus: CoreStatus,
     options: { actor_type?: ActorType; actor_name?: string; source?: string; expected_version?: number }
   ): void {
-    const now = nowUtcIso();
-    const nextSeq = existing.last_event_sequence + 1;
     this.wbDb.transaction(() => {
-      this.wbDb.db.prepare('UPDATE cards SET last_event_sequence = ? WHERE id = ?').run(nextSeq, existing.id);
+      const latest = this.getCard(existing.id) ?? existing;
+      const now = nowUtcIso();
+      const nextSeq = latest.last_event_sequence + 1;
+      this.wbDb.db.prepare('UPDATE cards SET last_event_sequence = ? WHERE id = ?').run(nextSeq, latest.id);
       this.appendEventInternal({
-        card_id: existing.id,
+        card_id: latest.id,
         sequence: nextSeq,
         event_type: 'conflict_detected',
         actor_type: options.actor_type ?? 'system',
         actor_name: options.actor_name ?? 'system',
         source: options.source ?? 'auto_event',
-        old_value: { current_status: existing.status, current_version: existing.version },
+        old_value: { current_status: latest.status, current_version: latest.version },
         new_value: { attempted_status: attemptedStatus, expected_version: options.expected_version },
         reason: '迟到的自动事件与当前人工状态版本冲突，已拒绝覆盖',
         related_object: null,
         idempotency_key: null,
         correlation_id: null,
-        card_version_before: existing.version,
-        card_version_after: existing.version,
+        card_version_before: latest.version,
+        card_version_after: latest.version,
         created_at: now,
       });
     });
@@ -1038,36 +1200,40 @@ export function sortCards(cards: Card[], sortMode: 'default' | 'updated_desc' | 
   }
 
   return copy.sort((a, b) => {
-    // When sorting cards of the same status, apply exact Sec 17.2 rules
-    if (a.status === b.status) {
-      switch (a.status) {
-        case 'planned':
-          return (
-            comparePriority(a.priority, b.priority) ||
-            compareDesc(a.planned_at ?? a.created_at, b.planned_at ?? b.created_at) ||
-            tieBreak(a, b)
-          );
-        case 'in_progress':
-          return (
-            comparePriority(a.priority, b.priority) ||
-            compareDesc(a.started_at ?? a.created_at, b.started_at ?? b.created_at) ||
-            tieBreak(a, b)
-          );
-        case 'pending_review':
-          return (
-            comparePriority(a.priority, b.priority) ||
-            compareDesc(a.review_requested_at ?? a.updated_at, b.review_requested_at ?? b.updated_at) ||
-            tieBreak(a, b)
-          );
-        case 'blocked':
-          return compareDesc(a.blocked_at ?? a.updated_at, b.blocked_at ?? b.updated_at) || tieBreak(a, b);
-        case 'done':
-          return compareDesc(a.completed_at ?? a.updated_at, b.completed_at ?? b.updated_at) || tieBreak(a, b);
-        case 'canceled':
-          return compareDesc(a.canceled_at ?? a.updated_at, b.canceled_at ?? b.updated_at) || tieBreak(a, b);
-      }
+    // Compare by fixed CORE_STATUSES order first to guarantee strict weak ordering (transitivity)
+    if (a.status !== b.status) {
+      const sa = CORE_STATUSES.indexOf(a.status);
+      const sb = CORE_STATUSES.indexOf(b.status);
+      if (sa !== sb) return sa - sb;
+      return compareDesc(a.updated_at, b.updated_at) || tieBreak(a, b);
     }
-    return compareDesc(a.updated_at, b.updated_at) || tieBreak(a, b);
+    // Same status: apply exact Sec 17.2 rules
+    switch (a.status) {
+      case 'planned':
+        return (
+          comparePriority(a.priority, b.priority) ||
+          compareDesc(a.planned_at ?? a.created_at, b.planned_at ?? b.created_at) ||
+          tieBreak(a, b)
+        );
+      case 'in_progress':
+        return (
+          comparePriority(a.priority, b.priority) ||
+          compareDesc(a.started_at ?? a.created_at, b.started_at ?? b.created_at) ||
+          tieBreak(a, b)
+        );
+      case 'pending_review':
+        return (
+          comparePriority(a.priority, b.priority) ||
+          compareDesc(a.review_requested_at ?? a.updated_at, b.review_requested_at ?? b.updated_at) ||
+          tieBreak(a, b)
+        );
+      case 'blocked':
+        return compareDesc(a.blocked_at ?? a.updated_at, b.blocked_at ?? b.updated_at) || tieBreak(a, b);
+      case 'done':
+        return compareDesc(a.completed_at ?? a.updated_at, b.completed_at ?? b.updated_at) || tieBreak(a, b);
+      case 'canceled':
+        return compareDesc(a.canceled_at ?? a.updated_at, b.canceled_at ?? b.updated_at) || tieBreak(a, b);
+    }
   });
 }
 
@@ -1132,6 +1298,38 @@ function extractLinksFromText(text: string): SourceRef[] {
   return results;
 }
 
+function safeParseStringArray(raw: unknown): string[] {
+  try {
+    const parsed = JSON.parse(String(raw ?? '[]'));
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeParseArray<T>(raw: unknown): T[] {
+  try {
+    const parsed = JSON.parse(String(raw ?? '[]'));
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeParseStringRecord(raw: unknown): Record<string, string> {
+  try {
+    const parsed = JSON.parse(String(raw ?? '{}'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string') out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 function rowToCard(r: Record<string, unknown>): Card {
   return {
     id: String(r.id),
@@ -1157,16 +1355,18 @@ function rowToCard(r: Record<string, unknown>): Card {
     due_at: r.due_at ? String(r.due_at) : null,
     archived_at: r.archived_at ? String(r.archived_at) : null,
     deleted_at: r.deleted_at ? String(r.deleted_at) : null,
-    labels: JSON.parse(String(r.labels_json ?? '[]')),
+    labels: safeParseStringArray(r.labels_json),
     unread: Boolean(r.unread),
     processed_at: r.processed_at ? String(r.processed_at) : null,
-    source_refs: JSON.parse(String(r.source_refs_json ?? '[]')),
-    repository_refs: JSON.parse(String(r.repository_refs_json ?? '[]')),
-    branch_refs: JSON.parse(String(r.branch_refs_json ?? '[]')),
-    session_refs: JSON.parse(String(r.session_refs_json ?? '[]')),
+    source_refs: safeParseArray<SourceRef>(r.source_refs_json).filter(
+      (s) => Boolean(s) && typeof s === 'object' && !Array.isArray(s)
+    ),
+    repository_refs: safeParseStringArray(r.repository_refs_json),
+    branch_refs: safeParseStringArray(r.branch_refs_json),
+    session_refs: safeParseStringArray(r.session_refs_json),
     comment_count: Number(r.comment_count ?? 0),
     attachment_count: Number(r.attachment_count ?? 0),
-    external_ids: JSON.parse(String(r.external_ids_json ?? '{}')),
+    external_ids: safeParseStringRecord(r.external_ids_json),
     human_edited_title: Boolean(r.human_edited_title),
     last_event_sequence: Number(r.last_event_sequence ?? 0),
     version: Number(r.version ?? 1),

@@ -2,11 +2,12 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { WorkbenchDatabase } from '../db/database.js';
 import type { Card, Priority, SessionEvent, SlackRemoteRule, SlackScanConfig, SourceRef } from '../../shared/types.js';
-import { getMinutesInTimeZone, isValidTimeZone, isWithinScheduleWindow, nowUtcIso } from '../../shared/time.js';
+import { getMinutesInTimeZone, isValidScheduleTime, isValidTimeZone, isWithinScheduleWindow, nowUtcIso } from '../../shared/time.js';
 import { BoardService } from './board-service.js';
 import { CardService } from './card-service.js';
 import { CodexAppServerProvider } from './codex-provider.js';
 import { KeychainService } from './keychain.js';
+import { parseGithubOwnerRepo, validateSafePrUrl } from './pr-status-service.js';
 import type { SessionService } from './session-service.js';
 import { discoverSlackMcpInfo, SLACK_READ_ONLY } from './slack-mcp-discovery.js';
 import {
@@ -117,12 +118,14 @@ export type SlackScanErrorKind = 'malformed' | 'timeout' | 'outage' | 'rate_limi
 export class SlackScanError extends Error {
   public readonly kind: SlackScanErrorKind;
   public readonly retryable: boolean;
+  public readonly retryAfterMs?: number;
 
-  constructor(kind: SlackScanErrorKind, message: string, retryable = false) {
+  constructor(kind: SlackScanErrorKind, message: string, retryable = false, retryAfterMs?: number) {
     super(message);
     this.name = 'SlackScanError';
     this.kind = kind;
     this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -431,10 +434,14 @@ export class SlackService {
   private lastScheduledAtMs = 0;
   private scanInFlight = false;
   private readonly sendingDraftIds = new Set<string>();
+  private readonly reviewingPrKeys = new Set<string>();
+  private ingestQueue: Promise<unknown> = Promise.resolve();
   private mcpToolInvoker: SlackMcpToolInvoker | null = null;
+  private mcpToolInvokerUsesCodex = false;
 
   public setMcpToolInvoker(invoker: SlackMcpToolInvoker | null): void {
     this.mcpToolInvoker = invoker;
+    this.mcpToolInvokerUsesCodex = false;
   }
 
   /**
@@ -448,12 +455,14 @@ export class SlackService {
         endpointUrl: directUrl,
         authToken: process.env.WORKBENCH_SLACK_MCP_TOKEN?.trim() || undefined,
       });
+      this.mcpToolInvokerUsesCodex = false;
       return;
     }
     if (!this.codexProvider) return;
     this.mcpToolInvoker = createCodexSlackMcpInvoker(this.codexProvider, () =>
       this.resolveLiveCodexModel('slack_model_profile')
     );
+    this.mcpToolInvokerUsesCodex = true;
   }
 
   /**
@@ -574,6 +583,21 @@ export class SlackService {
     if (patch.timezone !== undefined && !isValidTimeZone(patch.timezone)) {
       throw new Error(`无效的时区名称：${patch.timezone}（请使用标准 IANA 时区，如 Asia/Shanghai）`);
     }
+    if (patch.window_start !== undefined && !isValidScheduleTime(patch.window_start)) {
+      throw new Error(`无效的开始时间格式：${patch.window_start}（请使用 HH:MM，范围 00:00-23:59）`);
+    }
+    if (patch.window_end !== undefined && !isValidScheduleTime(patch.window_end)) {
+      throw new Error(`无效的结束时间格式：${patch.window_end}（请使用 HH:MM，范围 00:00-23:59）`);
+    }
+    for (const [k, v] of [
+      ['enabled', patch.enabled],
+      ['auto_pr_review', patch.auto_pr_review],
+      ['auto_reply_slack_on_pr_issues', patch.auto_reply_slack_on_pr_issues],
+    ] as const) {
+      if (v !== undefined && typeof v !== 'boolean') {
+        throw new Error(`${k} 必须为布尔值`);
+      }
+    }
     if (patch.interval_minutes !== undefined) {
       const n = Number(patch.interval_minutes);
       if (!Number.isFinite(n) || n < 1 || n > 1440) {
@@ -588,7 +612,7 @@ export class SlackService {
     ) {
       throw new Error('custom_sensitive_patterns 必须为字符串数组');
     }
-    const next = { ...this.getScanConfig(), ...patch };
+    const next = { ...this.getScanConfig(), ...patch, auto_reply_slack_on_pr_issues: false };
     this.wbDb.db
       .prepare('INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)')
       .run('slack_scan_config', JSON.stringify(next), nowUtcIso());
@@ -701,12 +725,18 @@ export class SlackService {
       let count = 0;
 
       const patterns: Array<[RegExp, string]> = [
-        [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
+        [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
+        [/\b([a-z][a-z0-9+.-]{1,20}:\/\/)([^\s/@:?#]*):([^\s/@?#]+)@/gi, '$1$2:[REDACTED_PASSWORD]@'],
         [/sk-[a-zA-Z0-9_-]{12,}/g, '[REDACTED_API_KEY]'],
         [/xox[baprs]-[a-zA-Z0-9-]{10,}/g, '[REDACTED_SLACK_TOKEN]'],
         [/gh[pousr]_[a-zA-Z0-9]{16,}/g, '[REDACTED_GITHUB_TOKEN]'],
-        [/Bearer\s+[a-zA-Z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]'],
-        [/(password|passwd|密码|secret|api_?key|token|access_?token)\s*[:=：]\s*(?!\[REDACTED_)(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi, '$1=[REDACTED_SECRET]'],
+        [/\bgithub_pat_[a-zA-Z0-9_]{20,}\b/g, '[REDACTED_GITHUB_TOKEN]'],
+        [/\bglpat-[a-zA-Z0-9_-]{16,}\b/g, '[REDACTED_GITLAB_TOKEN]'],
+        [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]'],
+        [/Bearer\s+[a-zA-Z0-9._~+/-]{12,}=*/gi, 'Bearer [REDACTED_TOKEN]'],
+        [/(Authorization\s*:\s*Basic|Basic)\s+[A-Za-z0-9+/]{12,}={0,2}/gi, '$1 [REDACTED_BASIC_AUTH]'],
+        [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]'],
+        [/(password|passwd|密码|secret|api_?key|token|access_?token|private_?key)\s*[:=：]\s*(?!\[REDACTED_)(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi, '$1=[REDACTED_SECRET]'],
         [/(客户名称|客户账号|customer_name|customer_id)\s*[:=：]\s*(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi, '$1=[REDACTED_CUSTOMER]'],
         [/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]'],
         [/(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]'],
@@ -715,10 +745,14 @@ export class SlackService {
       for (const [re, replacement] of patterns) {
         text = text.replace(re, (...args) => {
           count++;
-          if (replacement.includes('$1') && typeof args[1] === 'string') {
-            return replacement.replace('$1', args[1]);
+          let out = replacement;
+          if (out.includes('$1') && typeof args[1] === 'string') {
+            out = out.replace('$1', args[1]);
           }
-          return replacement;
+          if (out.includes('$2') && typeof args[2] === 'string') {
+            out = out.replace('$2', args[2]);
+          }
+          return out;
         });
       }
 
@@ -766,12 +800,6 @@ export class SlackService {
     if (!profile || !profile.enabled) {
       return { allowed: false, basis: 'slack_model_profile_disabled' };
     }
-    if (profile.execution_location === 'local_service') {
-      return { allowed: true, basis: 'local_model_service' };
-    }
-    if (!profile.allow_remote_api || !profile.remote_policy_acknowledged || !profile.remote_data_policy_known) {
-      return { allowed: false, basis: 'remote_api_not_enabled_or_policy_unconfirmed' };
-    }
 
     const rules = this.listRemoteRules();
     const matchingRules = rules.filter(
@@ -782,9 +810,17 @@ export class SlackService {
         (r.scope_type === 'project' && projectId && r.scope_id === projectId)
     );
 
+    // Explicit deny rules ALWAYS take precedence, even when using stdio://codex-app-server
     const deniedRule = matchingRules.find((r) => !r.allow_remote_api);
     if (deniedRule) {
       return { allowed: false, basis: `blocked_by_rule:${deniedRule.scope_type}:${deniedRule.scope_id}` };
+    }
+
+    if (profile.execution_location === 'local_service') {
+      return { allowed: true, basis: 'local_model_service' };
+    }
+    if (!profile.allow_remote_api || !profile.remote_policy_acknowledged || !profile.remote_data_policy_known) {
+      return { allowed: false, basis: 'remote_api_not_enabled_or_policy_unconfirmed' };
     }
 
     // Sec 22: DMs default to prohibited for remote API unless explicitly allowed by a DM rule
@@ -805,6 +841,59 @@ export class SlackService {
    * - Checkpoints advance safely per channel.
    */
   public async ingestCollectorBatch(input: {
+    trigger_type?: 'scheduled' | 'manual' | 'plugin_webhook';
+    mode?: 'normal' | 'backfill';
+    messages: IncomingSlackMessage[];
+    incomplete_channels?: string[];
+    board_id?: string;
+    project_id?: string | null;
+    customSummarizer?: (redactedText: string, msg: IncomingSlackMessage) => Promise<StructuredSlackSummaryItem[]>;
+    customPrReviewer?: (params: {
+      card: Card;
+      prUrl: string;
+      msg: IncomingSlackMessage;
+    }) => Promise<AutomatedPrReviewResult>;
+    customPrContextFetcher?: (
+      prUrl: string,
+      cwd: string,
+      previousState: PrReviewHistoryState | null
+    ) => Promise<PrContextFetchResult>;
+    customSlackReplier?: (params: {
+      channel_id: string;
+      thread_ts: string;
+      text: string;
+    }) => Promise<{ ok: boolean; error?: string }>;
+    asyncPrReview?: boolean;
+  }): Promise<{
+    scan_run_id: string;
+    fetched: number;
+    prefilter_passed: number;
+    deduped: number;
+    model_judged: number;
+    cards_created: number;
+    cards_updated: number;
+    skipped: number;
+    failed: number;
+    queued_local_count: number;
+    created_card_ids: string[];
+    pr_reviews_triggered: number;
+    slack_replies_sent: number;
+    incomplete_channels?: string[];
+  }> {
+    const prev = this.ingestQueue;
+    let release!: () => void;
+    this.ingestQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await this.ingestCollectorBatchUnlocked(input);
+    } finally {
+      release();
+    }
+  }
+
+  private async ingestCollectorBatchUnlocked(input: {
     trigger_type?: 'scheduled' | 'manual' | 'plugin_webhook';
     mode?: 'normal' | 'backfill';
     messages: IncomingSlackMessage[];
@@ -974,19 +1063,56 @@ export class SlackService {
 
       // Check exact identity deduplication (replay safety).
       // Allow previously 'queued_local' messages to be reprocessed if policy now permits.
+      // For edited messages (edited_at present), deduplicate against ALL existing revisions of this message_ts
+      // so the same edited_at is processed once instead of looping on subsequent scans.
       const existingExact = this.wbDb.db
         .prepare(
-          `SELECT id, card_id, processing_status FROM source_messages
+          `SELECT id, card_id, processing_status, edited_at FROM source_messages
            WHERE provider = 'slack' AND workspace_id = ? AND channel_id = ? AND message_ts = ? AND revision = ?`
         )
         .get(msg.workspace_id, msg.channel_id, msg.message_ts, revision) as
-        | { id: string; card_id: string | null; processing_status: string }
+        | { id: string; card_id: string | null; processing_status: string; edited_at: string | null }
         | undefined;
 
-      if (existingExact && existingExact.processing_status !== 'queued_local') {
+      let isNewEditOfExisting = false;
+      let isQueuedLocalEditRetry = false;
+      if (msg.edited_at) {
+        const existingSameEdit = this.wbDb.db
+          .prepare(
+            `SELECT id, revision, processing_status FROM source_messages
+             WHERE provider = 'slack' AND workspace_id = ? AND channel_id = ? AND message_ts = ? AND edited_at = ? LIMIT 1`
+          )
+          .get(msg.workspace_id, msg.channel_id, msg.message_ts, msg.edited_at) as
+          | { id: string; revision: number; processing_status: string }
+          | undefined;
+        if (existingSameEdit) {
+          if (existingSameEdit.processing_status !== 'queued_local') {
+            steps.push({ kind: 'deduped', msg });
+            continue;
+          }
+          // Reprocess previously queued_local edited message in place under its existing revision
+          msg.revision = existingSameEdit.revision;
+          isQueuedLocalEditRetry = true;
+        } else if (existingExact) {
+          isNewEditOfExisting = true;
+        }
+      }
+
+      if (isNewEditOfExisting) {
+        const maxRevRow = this.wbDb.db
+          .prepare(
+            `SELECT MAX(revision) as max_rev FROM source_messages
+             WHERE provider = 'slack' AND workspace_id = ? AND channel_id = ? AND message_ts = ?`
+          )
+          .get(msg.workspace_id, msg.channel_id, msg.message_ts) as { max_rev: number | null } | undefined;
+        msg.revision = (maxRevRow?.max_rev ?? revision) + 1;
+      } else if (!isQueuedLocalEditRetry && existingExact && existingExact.processing_status !== 'queued_local') {
         steps.push({ kind: 'deduped', msg });
         continue;
       }
+      const effectiveRevision = msg.revision ?? revision;
+      const effectiveSourceIdentityKey = `slack:${msg.workspace_id}:${msg.channel_id}:${msg.message_ts}:${effectiveRevision}`;
+      void sourceIdentityKey;
 
       // Feature 03: Enforce message_ts > last_ts per workspace/channel for normal scans,
       // including unseen older messages, while preserving edits (revision > 1 / edited_at) and backfills.
@@ -1002,11 +1128,17 @@ export class SlackService {
       // Step 1: Deterministic pre-filter
       const pre = this.preFilterMessage(msg);
       if (!pre.passed) {
-        steps.push({ kind: 'prefilter_skipped', msg, revision, pre, baseThreadKey });
+        steps.push({ kind: 'prefilter_skipped', msg, revision: effectiveRevision, pre, baseThreadKey });
         continue;
       }
 
-      const entry: BurstEntry = { msg, revision, pre, sourceIdentityKey, baseThreadKey };
+      const entry: BurstEntry = {
+        msg,
+        revision: effectiveRevision,
+        pre,
+        sourceIdentityKey: effectiveSourceIdentityKey,
+        baseThreadKey,
+      };
       const isBurstEligible = msg.channel_type === 'dm' || msg.channel_type === 'mpim' || Boolean(msg.thread_ts);
       if (isBurstEligible) {
         const threadScope = msg.thread_root_ts ?? msg.thread_ts ?? '';
@@ -1028,7 +1160,8 @@ export class SlackService {
       }
     }
 
-    let batchErrorMessage: string | null = null;
+    let fatalBatchError: string | null = null;
+    let firstTriageError: string | null = null;
     try {
     for (const step of steps) {
       if (step.kind === 'invalid') {
@@ -1152,7 +1285,22 @@ export class SlackService {
             outcome: 'succeeded',
           });
         }
-      } catch {
+      } catch (triageErr) {
+        const errMsg = triageErr instanceof Error ? triageErr.message : String(triageErr);
+        if (!firstTriageError) {
+          firstTriageError = `模型分诊失败：${errMsg}`;
+        }
+        if (profile) {
+          this.logModelCall({
+            profileId: profile.id,
+            profileVersion: profile.version,
+            executionLocation: profile.execution_location,
+            redactionRuleVersion: profile.execution_location === 'remote_api' ? REDACTION_RULE_VERSION : null,
+            outboundBasis: profile.execution_location === 'remote_api' ? remoteCheck.basis : null,
+            outcome: 'failed',
+            errorMessage: errMsg,
+          });
+        }
         failed += step.entries.length;
         failedChannels.add(chKey);
         continue;
@@ -1502,7 +1650,12 @@ export class SlackService {
           cfg.auto_pr_review !== false &&
           (Boolean(input.customPrReviewer) || this.codexProvider?.getCapabilities().mode === 'live');
 
-        if (shouldDispatchPrReview && cardPrUrl && touchedCard) {
+        if (
+          shouldDispatchPrReview &&
+          cardPrUrl &&
+          touchedCard &&
+          !this.reviewingPrKeys.has(`${touchedCard.id}:${cardPrUrl}`)
+        ) {
           prReviewsTriggered++;
           // Immediately transition PR review card to 'in_progress' so it shows up in 「进行中」 right away
           if (
@@ -1527,6 +1680,7 @@ export class SlackService {
           }
 
           const cardForReview = touchedCard;
+          const isAsyncReview = Boolean(input.asyncPrReview);
           const runReview = async () => {
             try {
               const reviewOutcome = await this.dispatchAutomatedPrReview({
@@ -1538,11 +1692,13 @@ export class SlackService {
                 customPrContextFetcher: input.customPrContextFetcher,
                 customSlackReplier: input.customSlackReplier,
               });
-              if (reviewOutcome.repliedToSlack) {
+              if (!isAsyncReview && reviewOutcome.repliedToSlack) {
                 slackRepliesSent++;
               }
             } catch (err) {
-              failed++;
+              if (!isAsyncReview) {
+                failed++;
+              }
               try {
                 this.cardService.addComment(
                   cardForReview.id,
@@ -1559,7 +1715,7 @@ export class SlackService {
             }
           };
 
-          if (input.asyncPrReview) {
+          if (isAsyncReview) {
             void runReview();
           } else {
             await runReview();
@@ -1571,12 +1727,12 @@ export class SlackService {
     }
     } catch (err) {
       failed++;
-      batchErrorMessage = (err as Error).message;
+      fatalBatchError = (err as Error).message;
       throw err;
     } finally {
       const finishedAt = nowUtcIso();
       const hasIncomplete = incompleteChannelSet.size > 0;
-      const finalRunStatus = batchErrorMessage
+      const finalRunStatus = fatalBatchError
         ? 'failed'
         : hasIncomplete
           ? 'incomplete'
@@ -1601,7 +1757,7 @@ export class SlackService {
           cardsUpdated,
           skipped,
           failed,
-          batchErrorMessage ?? (hasIncomplete ? `未完整分页频道：${[...incompleteChannelSet].join(', ')}` : null),
+          fatalBatchError ?? firstTriageError ?? (hasIncomplete ? `未完整分页频道：${[...incompleteChannelSet].join(', ')}` : null),
           scanRunId
         );
     }
@@ -1658,6 +1814,24 @@ export class SlackService {
     this.scanInFlight = true;
     try {
       if (this.mcpToolInvoker) {
+        if (this.mcpToolInvokerUsesCodex && this.codexProvider) {
+          if (this.codexProvider.getCapabilities().mode !== 'live') {
+            try {
+              await this.codexProvider.ensureConnected(process.cwd());
+            } catch {
+              // stay in fallback mode if Codex CLI is unavailable
+            }
+          }
+          if (this.codexProvider.getCapabilities().mode !== 'live') {
+            return await this.ingestCollectorBatch({
+              trigger_type: input?.trigger_type ?? 'manual',
+              mode: input?.mode ?? 'normal',
+              messages: [],
+              board_id: input?.board_id,
+              project_id: input?.project_id,
+            });
+          }
+        }
         return await this.collectViaCodeCollector(this.mcpToolInvoker, {
           trigger_type: input?.trigger_type ?? 'manual',
           mode: input?.mode ?? 'normal',
@@ -1679,6 +1853,7 @@ export class SlackService {
       if (this.codexProvider?.getCapabilities().mode !== 'live') {
         return await this.ingestCollectorBatch({
           trigger_type: input?.trigger_type ?? 'manual',
+          mode: input?.mode ?? 'normal',
           messages: [],
           board_id: input?.board_id,
           project_id: input?.project_id,
@@ -1688,6 +1863,7 @@ export class SlackService {
       const maxRetries = Math.max(0, Math.min(3, input?.maxRetries ?? 1));
       let fetchOutcome: SlackMcpFetchOutcome | null = null;
       let lastErr: unknown = null;
+      const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
           fetchOutcome = await this.fetchNewMessagesViaSlackMcpWithStatus();
@@ -1699,6 +1875,10 @@ export class SlackService {
           if (!classified.retryable || attempt >= maxRetries) {
             throw classified;
           }
+          if (!isTestEnv) {
+            const delayMs = classified.retryAfterMs ?? Math.min(8000, 1000 * 2 ** attempt);
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
         }
       }
       if (lastErr || !fetchOutcome) {
@@ -1707,7 +1887,7 @@ export class SlackService {
 
       return await this.ingestCollectorBatch({
         trigger_type: input?.trigger_type ?? 'manual',
-        mode: 'normal',
+        mode: input?.mode ?? 'normal',
         messages: fetchOutcome.messages,
         incomplete_channels: fetchOutcome.incomplete_channels,
         board_id: input?.board_id,
@@ -1945,6 +2125,9 @@ export class SlackService {
     if (!prUrl) {
       throw new Error('当前卡片未包含有效的 GitHub / GitLab PR 链接');
     }
+    if (this.reviewingPrKeys.has(`${card.id}:${prUrl}`)) {
+      throw new Error(`该卡片的 PR Review 正在进行中，请勿重复触发：${prUrl}`);
+    }
 
     if (this.codexProvider && this.codexProvider.getCapabilities().mode !== 'live') {
       try {
@@ -2044,6 +2227,41 @@ export class SlackService {
    * - If approve_ready -> moves card to pending_review ('待验收') with PR link so user can click to approve.
    */
   public async dispatchAutomatedPrReview(params: {
+    card: Card;
+    prUrl: string;
+    msg: IncomingSlackMessage;
+    autoReplySlack: boolean;
+    customPrReviewer?: (input: {
+      card: Card;
+      prUrl: string;
+      msg: IncomingSlackMessage;
+    }) => Promise<AutomatedPrReviewResult>;
+    customPrContextFetcher?: (
+      prUrl: string,
+      cwd: string,
+      previousState: PrReviewHistoryState | null
+    ) => Promise<PrContextFetchResult>;
+    customSlackReplier?: (input: {
+      channel_id: string;
+      thread_ts: string;
+      text: string;
+    }) => Promise<{ ok: boolean; error?: string }>;
+    prestartedSessionId?: string | null;
+  }): Promise<{ result: AutomatedPrReviewResult; repliedToSlack: boolean }> {
+    const { card, prUrl, msg } = params;
+    const reviewLockKey = `${card.id}:${prUrl}`;
+    if (this.reviewingPrKeys.has(reviewLockKey)) {
+      throw new Error(`该卡片的 PR Review 正在进行中，请勿重复触发：${prUrl}`);
+    }
+    this.reviewingPrKeys.add(reviewLockKey);
+    try {
+      return await this.dispatchAutomatedPrReviewUnlocked(params);
+    } finally {
+      this.reviewingPrKeys.delete(reviewLockKey);
+    }
+  }
+
+  private async dispatchAutomatedPrReviewUnlocked(params: {
     card: Card;
     prUrl: string;
     msg: IncomingSlackMessage;
@@ -2833,6 +3051,7 @@ export class SlackService {
         if (!cfg.enabled) return;
         const now = new Date();
         if (!isWithinScheduleWindow(now, cfg.window_start, cfg.window_end, cfg.timezone)) return;
+        if (this.scanInFlight) return;
         const intervalMs = Math.max(1, cfg.interval_minutes) * 60_000;
         if (this.lastScheduledAtMs > 0 && now.getTime() - this.lastScheduledAtMs < intervalMs) return;
         this.lastScheduledAtMs = now.getTime();
@@ -2869,7 +3088,8 @@ export class SlackService {
       config: this.getScanConfig(),
       mcp: discoverSlackMcpInfo(),
       last_success_at: recentRuns.find((r) => r.status === 'succeeded')?.finished_at ?? null,
-      last_failure_at: recentRuns.find((r) => r.status !== 'succeeded')?.finished_at ?? null,
+      last_failure_at:
+        recentRuns.find((r) => r.status !== 'succeeded' && r.status !== 'running' && Boolean(r.finished_at))?.finished_at ?? null,
       queued_local_count: queuedLocal?.c ?? 0,
       checkpoints,
       recent_runs: recentRuns,
@@ -3378,12 +3598,13 @@ async function fetchPrContextViaHostCli(
     return { ok: false, meta: '', diff: '', headSha: null, baseSha: null, isIncremental: false, error: 'test_mode' };
   }
   try {
-    const ghMatch = prUrl.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/i);
-    if (ghMatch) {
-      const [, owner, repo] = ghMatch;
+    const safePrUrl = validateSafePrUrl(prUrl);
+    const ghRepo = parseGithubOwnerRepo(safePrUrl);
+    if (ghRepo) {
+      const { owner, repo } = ghRepo;
       const metaRaw = await execFileAsync(
         'gh',
-        ['pr', 'view', prUrl, '--json', 'title,body,author,baseRefName,headRefName,headRefOid,baseRefOid,state,files'],
+        ['pr', 'view', '--json', 'title,body,author,baseRefName,headRefName,headRefOid,baseRefOid,state,files', '--', safePrUrl],
         cwd
       );
       const { metaText, headSha, baseSha } = compactPrMetaSummary(metaRaw);
@@ -3426,7 +3647,7 @@ async function fetchPrContextViaHostCli(
         }
       }
 
-      const diffRaw = await execFileAsync('gh', ['pr', 'diff', prUrl], cwd);
+      const diffRaw = await execFileAsync('gh', ['pr', 'diff', '--', safePrUrl], cwd);
       return {
         ok: true,
         meta: metaText,
@@ -3437,10 +3658,10 @@ async function fetchPrContextViaHostCli(
         baselineChanged,
       };
     }
-    if (/\/-\/merge_requests\/\d+/i.test(prUrl)) {
+    if (/\/-\/merge_requests\/\d+/i.test(safePrUrl)) {
       const [metaRaw, diffRaw] = await Promise.all([
-        execFileAsync('glab', ['mr', 'view', prUrl], cwd),
-        execFileAsync('glab', ['mr', 'diff', prUrl], cwd),
+        execFileAsync('glab', ['mr', 'view', safePrUrl], cwd),
+        execFileAsync('glab', ['mr', 'diff', safePrUrl], cwd),
       ]);
       return {
         ok: true,
@@ -3472,37 +3693,38 @@ function extractJsonFromModelReply<T>(text: string): T | null {
   try {
     return JSON.parse(candidate) as T;
   } catch {
-    // Balanced bracket scan so trailing prose containing other brackets won't break extraction
-    const startIdx = candidate.search(/[\[{]/);
-    if (startIdx < 0) return null;
-    const openChar = candidate[startIdx];
-    const closeChar = openChar === '[' ? ']' : '}';
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let i = startIdx; i < candidate.length; i++) {
-      const ch = candidate[i];
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === '\\') {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
+    // Scan every '[' / '{' candidate forward with balanced bracket matching
+    for (let startIdx = 0; startIdx < candidate.length; startIdx++) {
+      const openChar = candidate[startIdx];
+      if (openChar !== '[' && openChar !== '{') continue;
+      const closeChar = openChar === '[' ? ']' : '}';
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let i = startIdx; i < candidate.length; i++) {
+        const ch = candidate[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
         }
-        continue;
-      }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === openChar) {
-        depth++;
-      } else if (ch === closeChar) {
-        depth--;
-        if (depth === 0) {
-          try {
-            return JSON.parse(candidate.slice(startIdx, i + 1)) as T;
-          } catch {
-            return null;
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === openChar) {
+          depth++;
+        } else if (ch === closeChar) {
+          depth--;
+          if (depth === 0) {
+            try {
+              return JSON.parse(candidate.slice(startIdx, i + 1)) as T;
+            } catch {
+              break;
+            }
           }
         }
       }
@@ -3514,7 +3736,7 @@ function extractJsonFromModelReply<T>(text: string): T | null {
 const SLACK_READ_TOOL_ALLOWLIST = /(search|list|get|read|history|replies|info|users|channels|conversations|thread)/i;
 const SLACK_WRITE_TOOL_ALLOWLIST = /(post_message|send_message|reply|add_reaction)/i;
 const SLACK_FORBIDDEN_TOOL_REGEX = /(delete|remove|kick|ban|archive|invite|create_channel|set_topic|set_purpose|upload|admin)/i;
-const SHELL_CHAINING_REGEX = /(&&|\|\||;|\||\$\(|`|>|<|\n|\r)/;
+const SHELL_CHAINING_REGEX = /(&|\|\||;|\||\$\(|\(|\)|`|>|<|\n|\r)/;
 const DANGEROUS_CLI_FLAGS_REGEX =
   /(?:^|\s)(?:--output(?:=|\s|$)|-o(?:\s|$)|--no-index\b|--web\b|-w\b|--ext-diff\b|--textconv\b|--exec(?:=|\s|$)|-c(?:\s|$))/i;
 const SAFE_PR_CLI_REGEX =

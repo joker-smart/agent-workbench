@@ -16,6 +16,8 @@ import { api } from '../api/client';
 
 interface MarkdownViewProps {
   content: string;
+  /** Only enable interactive local file citation cards in trusted session outputs */
+  allowFileCitations?: boolean;
 }
 
 interface ParsedFileCitation {
@@ -111,7 +113,11 @@ function getFileIcon(filePath: string, artifactKind?: string) {
 const FileCitationCard: React.FC<{ citation: ParsedFileCitation }> = ({ citation }) => {
   const [copied, setCopied] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const fileName = citation.label || citation.path.split(/[\\/]/).filter(Boolean).pop() || citation.path;
+  const realBaseName = citation.path.split(/[\\/]/).filter(Boolean).pop() || citation.path;
+  const fileName =
+    citation.label && citation.label !== realBaseName
+      ? `${citation.label} (${realBaseName})`
+      : realBaseName;
   const displayPath = shortenDisplayPath(citation.path);
   const downloadUrl = `/api/files/download?path=${encodeURIComponent(citation.path)}`;
 
@@ -120,11 +126,7 @@ const FileCitationCard: React.FC<{ citation: ParsedFileCitation }> = ({ citation
     try {
       await api.openLocalFile(citation.path, mode);
     } catch (err) {
-      if (mode === 'open') {
-        window.open(downloadUrl, '_blank', 'noreferrer');
-      } else {
-        setStatusMsg((err as Error).message);
-      }
+      setStatusMsg((err as Error).message);
     }
   };
 
@@ -167,7 +169,7 @@ const FileCitationCard: React.FC<{ citation: ParsedFileCitation }> = ({ citation
           className="md-file-citation-btn"
           title="下载文件"
           aria-label={`下载 ${fileName}`}
-          download={fileName}
+          download={realBaseName}
         >
           <Download size={13} />
         </a>
@@ -235,17 +237,22 @@ const CodeBlock: React.FC<{ className?: string; children: React.ReactNode }> = (
   );
 };
 
-export const MarkdownView: React.FC<MarkdownViewProps> = ({ content }) => {
-  const processedContent = useMemo(() => transformCodexFileCitations(content), [content]);
+export const MarkdownView: React.FC<MarkdownViewProps> = ({ content, allowFileCitations = false }) => {
+  const processedContent = useMemo(
+    () => (allowFileCitations ? transformCodexFileCitations(content) : content),
+    [content, allowFileCitations]
+  );
 
   return (
     <div className="md-prose">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        urlTransform={(url) => (url.startsWith(CITATION_PROTOCOL) ? url : defaultUrlTransform(url))}
+        urlTransform={(url) =>
+          allowFileCitations && url.startsWith(CITATION_PROTOCOL) ? url : defaultUrlTransform(url)
+        }
         components={{
           a: ({ href, children }) => {
-            if (href && href.startsWith(CITATION_PROTOCOL)) {
+            if (allowFileCitations && href && href.startsWith(CITATION_PROTOCOL)) {
               const citation = decodeFileCitationUrl(href);
               if (citation) {
                 return <FileCitationCard citation={citation} />;

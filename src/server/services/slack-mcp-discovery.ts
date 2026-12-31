@@ -44,18 +44,23 @@ export function discoverSlackMcpInfo(homeDir = os.homedir()): SlackMcpInfo {
         return true;
       };
 
+      let explicitlyDisabledPlugin = false;
       for (let i = 0; i < activeLines.length; i++) {
         const pluginMatch = activeLines[i].match(/^\[plugins\."(slack@[^"]+)"\]$/i);
-        if (pluginMatch && isSectionEnabled(i)) {
-          const pluginId = pluginMatch[1];
-          const pluginUrl = findCodexSlackPluginUrl(homeDir);
-          return {
-            available: true,
-            serverName: 'slack',
-            source: `codex_plugin:${pluginId}`,
-            url: pluginUrl ?? 'https://mcp.slack.com/mcp',
-            pluginId,
-          };
+        if (pluginMatch) {
+          if (isSectionEnabled(i)) {
+            const pluginId = pluginMatch[1];
+            const pluginUrl = findCodexSlackPluginUrl(homeDir);
+            return {
+              available: true,
+              serverName: 'slack',
+              source: `codex_plugin:${pluginId}`,
+              url: pluginUrl ?? 'https://mcp.slack.com/mcp',
+              pluginId,
+            };
+          } else {
+            explicitlyDisabledPlugin = true;
+          }
         }
         const mcpMatch = activeLines[i].match(/^\[mcp_servers\.(?:"([^"]*slack[^"]*)"|([a-zA-Z0-9_-]*slack[a-zA-Z0-9_-]*))\]$/i);
         if (mcpMatch && isSectionEnabled(i)) {
@@ -67,6 +72,9 @@ export function discoverSlackMcpInfo(homeDir = os.homedir()): SlackMcpInfo {
             pluginId: null,
           };
         }
+      }
+      if (explicitlyDisabledPlugin) {
+        return { available: false, serverName: 'slack', source: 'disabled', url: null, pluginId: null };
       }
     } catch {
       // ignore read errors

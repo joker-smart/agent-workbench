@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import type { UsageDailyRow, UsageMetricsRow, UsageModelRow, UsagePayload, UsageSnapshot } from '../../shared/types.js';
 import { WorkbenchDatabase } from '../db/database.js';
+import { KeychainService } from './keychain.js';
 
 export const USAGE_API_BASE_URL = 'https://sub2api.kurtosys.org/v1/usage';
 export const USAGE_SYNC_ENDPOINT = `${USAGE_API_BASE_URL}?days=90&start_date=1970-01-01`;
@@ -107,9 +109,9 @@ export function validateUsagePayload(raw: unknown): UsagePayload {
     }
   }
 
-  // Upstream omits model_stats / daily_usage for keys with 0 requests
-  const rawDaily = raw.daily_usage === undefined && total.requests === 0 ? [] : raw.daily_usage;
-  const rawModels = raw.model_stats === undefined && total.requests === 0 ? [] : raw.model_stats;
+  // Upstream omits or nulls model_stats / daily_usage for keys with 0 requests
+  const rawDaily = raw.daily_usage == null && total.requests === 0 ? [] : raw.daily_usage;
+  const rawModels = raw.model_stats == null && total.requests === 0 ? [] : raw.model_stats;
 
   if (!Array.isArray(rawDaily)) {
     throw new Error('Invalid usage rows');
@@ -153,10 +155,20 @@ export type FetchLike = typeof fetch;
 export class UsageService {
   private readonly wbDb: WorkbenchDatabase;
   private readonly fetchImpl: FetchLike;
+  private readonly keychain: KeychainService;
 
-  constructor(wbDb: WorkbenchDatabase, fetchImpl: FetchLike = fetch) {
+  constructor(wbDb: WorkbenchDatabase, fetchImpl: FetchLike = fetch, keychain?: KeychainService) {
     this.wbDb = wbDb;
     this.fetchImpl = fetchImpl;
+    this.keychain = keychain ?? new KeychainService();
+  }
+
+  private hashApiKey(apiKey: string): string {
+    return crypto.createHash('sha256').update(apiKey).digest('hex');
+  }
+
+  private credentialRefForHash(hash: string): string {
+    return `workbench:usage_api_key:${hash.slice(0, 16)}`;
   }
 
   public listKeyIds(): number[] {
@@ -179,10 +191,14 @@ export class UsageService {
   }
 
   public saveUsageSnapshot(apiKey: string, fresh: UsagePayload, fetchedAt: string): UsageSnapshot {
+    const apiKeyHash = this.hashApiKey(apiKey);
+    const credentialRef = this.credentialRefForHash(apiKeyHash);
+    this.keychain.setSecret(credentialRef, apiKey);
+
     return this.wbDb.transaction(() => {
       const previous = this.wbDb.db
-        .prepare('SELECT id, payload, fetched_at FROM api_usage_snapshots WHERE api_key = ?')
-        .get(apiKey) as { id: number; payload: string; fetched_at: string } | undefined;
+        .prepare('SELECT id, payload, fetched_at FROM api_usage_snapshots WHERE api_key_hash = ?')
+        .get(apiKeyHash) as { id: number; payload: string; fetched_at: string } | undefined;
 
       if (previous && previous.fetched_at >= fetchedAt) {
         return {
@@ -215,15 +231,15 @@ export class UsageService {
 
       this.wbDb.db
         .prepare(
-          `INSERT INTO api_usage_snapshots (api_key, payload, fetched_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(api_key) DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at`
+          `INSERT INTO api_usage_snapshots (api_key_hash, credential_ref, payload, fetched_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(api_key_hash) DO UPDATE SET credential_ref = excluded.credential_ref, payload = excluded.payload, fetched_at = excluded.fetched_at`
         )
-        .run(apiKey, serialized, fetchedAt);
+        .run(apiKeyHash, credentialRef, serialized, fetchedAt);
 
       const saved = this.wbDb.db
-        .prepare('SELECT id FROM api_usage_snapshots WHERE api_key = ?')
-        .get(apiKey) as { id: number };
+        .prepare('SELECT id FROM api_usage_snapshots WHERE api_key_hash = ?')
+        .get(apiKeyHash) as { id: number };
 
       return {
         id: Number(saved.id),
@@ -269,12 +285,17 @@ export class UsageService {
 
   private getSavedAuthHeader(keyId: number): string {
     const row = this.wbDb.db
-      .prepare('SELECT api_key FROM api_usage_snapshots WHERE id = ?')
-      .get(keyId) as { api_key: string } | undefined;
+      .prepare('SELECT api_key_hash, credential_ref FROM api_usage_snapshots WHERE id = ?')
+      .get(keyId) as { api_key_hash: string; credential_ref: string | null } | undefined;
     if (!row) {
       throw new UsageServiceError(404, 'Saved key not found');
     }
-    return `Bearer ${row.api_key}`;
+    const ref = row.credential_ref || this.credentialRefForHash(row.api_key_hash);
+    const secret = this.keychain.getSecret(ref);
+    if (!secret) {
+      throw new UsageServiceError(404, 'Saved key credential not found in keychain');
+    }
+    return `Bearer ${secret}`;
   }
 
   private async fetchUpstream<T>(authHeader: string, url: string, parse: (raw: unknown) => T): Promise<T> {
@@ -302,9 +323,47 @@ export class UsageService {
         throw new UsageServiceError(status, 'Upstream request failed');
       }
 
-      const buf = Buffer.from(await response.arrayBuffer());
-      if (buf.byteLength > MAX_RESPONSE_BYTES) {
-        throw new UsageServiceError(502, 'Upstream response is too large');
+      const contentLengthHeader = response.headers?.get?.('content-length');
+      if (contentLengthHeader) {
+        const declaredLength = Number(contentLengthHeader);
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+          controller.abort();
+          throw new UsageServiceError(502, 'Upstream response is too large');
+        }
+      }
+
+      let buf: Buffer;
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > MAX_RESPONSE_BYTES) {
+                try {
+                  await reader.cancel();
+                } catch {
+                  // ignore
+                }
+                controller.abort();
+                throw new UsageServiceError(502, 'Upstream response is too large');
+              }
+              chunks.push(value);
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        buf = Buffer.concat(chunks, totalBytes);
+      } else {
+        buf = Buffer.from(await response.arrayBuffer());
+        if (buf.byteLength > MAX_RESPONSE_BYTES) {
+          throw new UsageServiceError(502, 'Upstream response is too large');
+        }
       }
 
       let parsedJson: unknown;

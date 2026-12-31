@@ -23,6 +23,7 @@ import type {
 } from '../../shared/types.js';
 import { parseNaturalLanguageStatusIntent } from '../../shared/state-machine.js';
 import { nowUtcIso } from '../../shared/time.js';
+import { redactSensitivePatternsWithCount } from './redaction.js';
 import { BoardService } from './board-service.js';
 import { CardService } from './card-service.js';
 import { discussionEntries, draftArgs, historyArgs, repoArgs } from './card-tools.js';
@@ -67,6 +68,7 @@ export interface LiveStreamState {
   tools: string[];
   reply: string;
   pending_approval: PendingApproval | null;
+  pending_approval_queue?: PendingApproval[];
   started_at: string;
   approval_mode?: ApprovalMode;
 }
@@ -82,8 +84,7 @@ const LOCAL_AUTOMATION_MCP_SERVER_REGEX =
 const EXTERNAL_WRITE_CMD_REGEX =
   /(?:^|[;&|]\s*|\s)(?:git\s+push\b|gh\s+(?:pr|issue|release)\s+(?:create|merge|close|reopen|edit|review|comment|ready|delete)\b|glab\s+(?:mr|issue|release)\s+(?:create|merge|close|reopen|edit|approve|note|delete)\b|npm\s+publish\b|pnpm\s+publish\b|yarn\s+publish\b|kubectl\s+(?:apply|delete|patch|scale|rollout|replace)\b|terraform\s+(?:apply|destroy)\b|helm\s+(?:install|upgrade|uninstall)\b)/i;
 const CURL_WGET_WRITE_REGEX =
-  /\b(?:curl|wget)\b[^;\n]*(?:(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b|(?:-d|--data|--data-raw|--data-binary|--form|-F|--upload-file|-T)\b)/i;
-const LOCALHOST_URL_REGEX = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|\s|$)/i;
+  /\b(?:curl|wget)\b[\s\S]*(?:^|\s)(?:-[a-zA-Z]*X\s*["']?(?:POST|PUT|PATCH|DELETE)\b|--request(?:=|\s+)["']?(?:POST|PUT|PATCH|DELETE)\b|-[a-zA-Z]*[dFT](?:\S+|\b)|(?:--data|--data-raw|--data-binary|--data-urlencode|--json|--form|--upload-file|--post-data|--post-file|--body-data|--body-file)(?:=|\s|$)|--method(?:=|\s+)["']?(?:POST|PUT|PATCH|DELETE)\b)/i;
 const SHELL_UNSAFE_META_REGEX = /[><`&;()\n\r\0]|\$\{|\\$/;
 
 function tokenizeSimpleShellSegment(segment: string): string[] | null {
@@ -301,9 +302,80 @@ export function classifyServerRequestAction(req: {
       ? params.command.map(String).join(' ')
       : String(params.command ?? (params.parsedCmd as Record<string, unknown>)?.command ?? params.cmd ?? '');
     const cmd = cmdRaw.trim();
+    const isStrictlyLocalHttpWrite = (command: string): boolean => {
+      // Fail-closed if command uses shell chaining, redirects, subshells, backslashes, or variable expansion
+      if (/(&&|\|\||;|\||&|\$|`|>|<|\n|\r|\(|\)|\\)/.test(command)) return false;
+      const tokens = tokenizeSimpleShellSegment(command);
+      if (!tokens || tokens.length < 2) return false;
+      const bin = path.basename(tokens[0]).toLowerCase();
+      if (bin !== 'curl' && bin !== 'wget') return false;
+
+      // Strict allowlist of safe flags (fail-closed on any unknown flag, glued short flag, proxy, resolve, or config)
+      const SAFE_BOOL_FLAGS =
+        bin === 'curl'
+          ? new Set(['-s', '--silent', '-S', '--show-error', '-i', '--include', '-I', '--head', '-v', '--verbose', '-k', '--insecure', '-f', '--fail', '-L', '--location', '--compressed'])
+          : new Set(['-q', '--quiet', '-v', '--verbose', '-S', '--server-response', '--no-check-certificate', '--content-on-error']);
+      const SAFE_VALUE_FLAGS =
+        bin === 'curl'
+          ? new Set([
+              '-X', '--request', '-H', '--header', '-d', '--data', '--data-raw', '--data-binary',
+              '--data-urlencode', '--json', '-F', '--form', '-T', '--upload-file', '-u', '--user',
+              '-A', '--user-agent', '-e', '--referer', '-b', '--cookie', '-c', '--cookie-jar',
+              '-o', '--output', '-w', '--write-out', '--connect-timeout', '-m', '--max-time',
+            ])
+          : new Set([
+              '--header', '--post-data', '--post-file', '--body-data', '--body-file', '--method',
+              '-O', '--output-document', '-T', '--timeout', '--user-agent', '-U',
+            ]);
+
+      const targets: string[] = [];
+      for (let i = 1; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === '--') {
+          targets.push(...tokens.slice(i + 1));
+          break;
+        }
+        if (tok.startsWith('-')) {
+          const eqIdx = tok.indexOf('=');
+          if (eqIdx !== -1) {
+            const flagName = tok.slice(0, eqIdx);
+            if (!SAFE_VALUE_FLAGS.has(flagName)) return false;
+            continue;
+          }
+          if (SAFE_BOOL_FLAGS.has(tok)) continue;
+          if (SAFE_VALUE_FLAGS.has(tok)) {
+            if (i + 1 >= tokens.length) return false;
+            i++; // consume option value
+            continue;
+          }
+          // Combined short boolean flags like -sS or -sfL are allowed ONLY if every char is a safe short bool flag
+          if (tok.length > 2 && tok[0] === '-' && tok[1] !== '-') {
+            const allSafeShortBools = tok.slice(1).split('').every((ch) => SAFE_BOOL_FLAGS.has(`-${ch}`));
+            if (allSafeShortBools) continue;
+          }
+          // Unknown flag or glued short value flag (e.g. -xhttp://evil.com, -K/tmp/cfg, --socks5) -> fail-closed
+          return false;
+        }
+        targets.push(tok);
+      }
+      if (targets.length === 0) return false;
+      for (const target of targets) {
+        if (!/^https?:\/\//i.test(target)) return false;
+        try {
+          const parsed = new URL(target);
+          const host = parsed.hostname.toLowerCase();
+          if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]') {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
     if (
       EXTERNAL_WRITE_CMD_REGEX.test(cmd) ||
-      (CURL_WGET_WRITE_REGEX.test(cmd) && !LOCALHOST_URL_REGEX.test(cmd))
+      (CURL_WGET_WRITE_REGEX.test(cmd) && !isStrictlyLocalHttpWrite(cmd))
     ) {
       return { category: 'external_write', reason: `外部写入命令：${cmd.slice(0, 120)}`, isMcp: false, isSlackWrite: false };
     }
@@ -459,9 +531,24 @@ export class SessionService extends EventEmitter {
           );
           return;
         }
-        if (st) {
-          st.pending_approval = approval;
+        // If liveStreams is missing (e.g., interrupted/raced), fail-closed and decline immediately
+        // instead of deadlocking the session in waiting_user with no way to respond.
+        if (!st) {
+          this.codexProvider.respondToServerRequest(
+            req.requestId,
+            buildServerRequestApprovalResult(req.method, 'decline')
+          );
+          return;
         }
+        if (st.pending_approval) {
+          if (!st.pending_approval_queue) st.pending_approval_queue = [];
+          st.pending_approval_queue.push(approval);
+          if (matchingSession.status !== 'waiting_user') {
+            this.updateSessionStatus(matchingSession.id, 'waiting_user');
+          }
+          return;
+        }
+        st.pending_approval = approval;
         this.updateSessionStatus(matchingSession.id, 'waiting_user');
         this.emit('session_stream', {
           session_id: matchingSession.id,
@@ -471,6 +558,30 @@ export class SessionService extends EventEmitter {
         this.emit('session_updated', this.getSession(matchingSession.id)!);
       }
     );
+  }
+
+  private declineAllPendingApprovals(live: LiveStreamState | undefined): boolean {
+    if (!live) return false;
+    let declinedAny = false;
+    if (live.pending_approval) {
+      this.codexProvider.respondToServerRequest(
+        live.pending_approval.request_id,
+        buildServerRequestApprovalResult(live.pending_approval.method, 'decline')
+      );
+      live.pending_approval = null;
+      declinedAny = true;
+    }
+    if (live.pending_approval_queue && live.pending_approval_queue.length > 0) {
+      for (const queued of live.pending_approval_queue) {
+        this.codexProvider.respondToServerRequest(
+          queued.request_id,
+          buildServerRequestApprovalResult(queued.method, 'decline')
+        );
+        declinedAny = true;
+      }
+      live.pending_approval_queue = [];
+    }
+    return declinedAny;
   }
 
   public respondToApproval(sessionId: string, requestId: number | string, decision: 'accept' | 'decline'): AgentSession {
@@ -486,13 +597,27 @@ export class SessionService extends EventEmitter {
     if (!st?.pending_approval || String(st.pending_approval.request_id) !== String(requestId)) {
       throw new Error(`无效或已过期的审批请求 ID：${requestId}`);
     }
-    this.codexProvider.respondToServerRequest(
-      requestId,
+    const sent = this.codexProvider.respondToServerRequest(
+      st.pending_approval.request_id,
       buildServerRequestApprovalResult(st.pending_approval.method, decision)
     );
+    if (sent === false) {
+      throw new Error('Codex 连接已断开，审批结果未能发送，请恢复会话后重试');
+    }
     st.pending_approval = null;
-    this.updateSessionStatus(sessionId, 'running');
-    this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
+    const nextQueued = st.pending_approval_queue?.shift() ?? null;
+    if (nextQueued) {
+      st.pending_approval = nextQueued;
+      this.updateSessionStatus(sessionId, 'waiting_user');
+      this.emit('session_stream', {
+        session_id: sessionId,
+        kind: 'approval_request',
+        approval: nextQueued,
+      });
+    } else {
+      this.updateSessionStatus(sessionId, 'running');
+      this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
+    }
     const updated = this.getSession(sessionId)!;
     this.emit('session_updated', updated);
     return updated;
@@ -503,9 +628,11 @@ export class SessionService extends EventEmitter {
     session: AgentSession | null
   ): void {
     const { tool, arguments: args, turnId, namespace } = req.params;
-    const reply = (success: boolean, data: unknown) => this.codexProvider.respondToServerRequest(req.requestId, {
-      success, contentItems: [{ type: 'inputText', text: JSON.stringify(data) }],
-    });
+    const reply = (success: boolean, data: unknown): void => {
+      this.codexProvider.respondToServerRequest(req.requestId, {
+        success, contentItems: [{ type: 'inputText', text: JSON.stringify(data) }],
+      });
+    };
     const live = session && this.liveStreams.get(session.id);
     const reqTurnId = typeof turnId === 'string' ? turnId : '';
     if (live && !live.turn_id && reqTurnId) {
@@ -565,8 +692,11 @@ export class SessionService extends EventEmitter {
       }
       return reply(true, { event_id: eventId, sent: false, confirmation_required: true });
     } catch (error) {
-      if (!(error instanceof Error && 'code' in error && String(error.code).startsWith('ERR_SQLITE'))) throw error;
-      return reply(false, '工作台数据库操作失败，请检查卡片状态');
+      const msg = error instanceof Error ? error.message : String(error);
+      if (error instanceof Error && 'code' in error && String(error.code).startsWith('ERR_SQLITE')) {
+        return reply(false, '工作台数据库操作失败，请检查卡片状态');
+      }
+      return reply(false, `工具调用执行失败：${msg}`);
     }
   }
 
@@ -608,19 +738,17 @@ export class SessionService extends EventEmitter {
     const live = this.liveStreams.get(sessionId);
     // Remove live stream synchronously before any await so concurrent interruptSession/sendMessage calls cannot double-persist or steer it
     this.liveStreams.delete(sessionId);
-    if (live?.pending_approval) {
-      this.codexProvider.respondToServerRequest(
-        live.pending_approval.request_id,
-        buildServerRequestApprovalResult(live.pending_approval.method, 'decline')
-      );
-      live.pending_approval = null;
+    if (this.declineAllPendingApprovals(live)) {
       this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
     }
     this.persistInterruptedPartialReply(session, live);
     await this.codexProvider.interruptTurn(session.provider_thread_id ?? session.id, live?.turn_id || undefined);
-    this.updateSessionStatus(sessionId, 'idle');
+    // Only transition to idle / emit done if a new turn hasn't already started concurrently
+    if (!this.liveStreams.has(sessionId)) {
+      this.updateSessionStatus(sessionId, 'idle');
+      this.emit('session_stream', { session_id: sessionId, kind: 'done' });
+    }
     const updated = this.getSession(sessionId)!;
-    this.emit('session_stream', { session_id: sessionId, kind: 'done' });
     this.emit('session_updated', updated);
     return updated;
   }
@@ -792,12 +920,7 @@ export class SessionService extends EventEmitter {
         : requestedModelId;
     const reasoningEffort = requestedReasoningEffort;
 
-    const homeDir = path.resolve(os.homedir());
-    const configuredRepoRoots = this.boardService
-      .getRepoIndex()
-      .map((r) => path.resolve(r.path.trim()))
-      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
-    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+    const allowedRoots = this.worktreeService.getAllowedRoots();
 
     const selectedRepos = Array.from(
       new Set([
@@ -1031,6 +1154,24 @@ export class SessionService extends EventEmitter {
       throw new Error(`非法的独立会话类型：${String(kind)}`);
     }
     const isReadOnlyKind = kind === 'review' || kind === 'question';
+    if (
+      input?.permissionMode !== undefined &&
+      !['read_only', 'local_analysis', 'local_edit'].includes(input.permissionMode)
+    ) {
+      throw new Error(`非法的权限模式：${String(input.permissionMode)}`);
+    }
+    if (
+      input?.approvalMode !== undefined &&
+      !['ask', 'auto', 'full'].includes(input.approvalMode)
+    ) {
+      throw new Error(`非法的审批模式：${String(input.approvalMode)}`);
+    }
+    if (
+      input?.repoPaths !== undefined &&
+      (!Array.isArray(input.repoPaths) || !input.repoPaths.every((p) => typeof p === 'string'))
+    ) {
+      throw new Error('repo_paths 必须为字符串数组');
+    }
     const permissionMode: PermissionMode = isReadOnlyKind
       ? 'read_only'
       : input?.permissionMode ?? 'local_analysis';
@@ -1045,12 +1186,7 @@ export class SessionService extends EventEmitter {
         ? liveModels[0].id
         : requestedModelId;
 
-    const homeDir = path.resolve(os.homedir());
-    const configuredRepoRoots = this.boardService
-      .getRepoIndex()
-      .map((r) => path.resolve(r.path.trim()))
-      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
-    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+    const allowedRoots = this.worktreeService.getAllowedRoots();
 
     const selectedRepos = Array.from(
       new Set((input?.repoPaths ?? []).map((p) => p.trim()).filter(Boolean))
@@ -1297,12 +1433,7 @@ export class SessionService extends EventEmitter {
     const card = session.card_id ? this.cardService.getCard(session.card_id) : null;
     if (!card) throw new Error('会话未关联有效任务卡片');
 
-    const homeDir = path.resolve(os.homedir());
-    const configuredRepoRoots = this.boardService
-      .getRepoIndex()
-      .map((r) => path.resolve(r.path.trim()))
-      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
-    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+    const allowedRoots = this.worktreeService.getAllowedRoots();
 
     const targetRepos = Array.from(
       new Set([...(input?.repoPaths ?? []), ...card.repository_refs].map((p) => p.trim()).filter(Boolean))
@@ -1667,12 +1798,7 @@ export class SessionService extends EventEmitter {
     const modelId = input.modelId ?? codexProfile?.model ?? 'o4-mini';
 
     // P1 Fix (Round 3): Respect explicit repoPaths selection for read-only discussion sessions!
-    const homeDir = path.resolve(os.homedir());
-    const configuredRepoRoots = this.boardService
-      .getRepoIndex()
-      .map((r) => path.resolve(r.path.trim()))
-      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
-    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+    const allowedRoots = this.worktreeService.getAllowedRoots();
 
     const hasExplicitRepoPaths = Array.isArray(input.repoPaths);
     const selectedRepos = hasExplicitRepoPaths
@@ -1804,22 +1930,24 @@ export class SessionService extends EventEmitter {
       this.wbDb.db
         .prepare(
           `INSERT INTO agent_sessions (
-            id, card_id, session_kind, parent_session_id, agent_type, cwd, worktree_path,
-            branch, base_branch, base_commit_sha, status, provider_session_id, provider_thread_id,
-            provider_version, model_profile_id, model_id, reasoning_effort,
+            id, card_id, title, session_kind, parent_session_id, agent_type, cwd, worktree_path,
+            worktree_bindings_json, branch, base_branch, base_commit_sha, status, provider_session_id, provider_thread_id,
+            provider_version, model_profile_id, model_id, requested_model_id, reasoning_effort, requested_reasoning_effort,
             task_context_snapshot_id, context_snapshot_sequence, last_event_sequence,
             last_seen_at, last_message_at, permission_mode, write_lease_owner, write_lease_expires_at,
             created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           newSessionId,
           source.card_id,
+          source.title ?? null,
           source.session_kind,
           source.id,
           source.agent_type,
           source.cwd,
           source.worktree_path,
+          JSON.stringify(source.worktree_bindings ?? []),
           source.branch,
           source.base_branch,
           source.base_commit_sha,
@@ -1828,7 +1956,9 @@ export class SessionService extends EventEmitter {
           this.codexProvider.getCapabilities().providerVersion,
           source.model_profile_id,
           modelId,
+          source.requested_model_id ?? modelId,
           source.reasoning_effort,
+          source.requested_reasoning_effort ?? source.reasoning_effort ?? null,
           source.task_context_snapshot_id,
           source.context_snapshot_sequence,
           eventsToCopy.length,
@@ -1915,12 +2045,7 @@ export class SessionService extends EventEmitter {
     }
 
     // Enforce allowedRoots on image paths & validate skill paths (P0 path-escape protection)
-    const homeDir = path.resolve(os.homedir());
-    const configuredRepoRoots = this.boardService
-      .getRepoIndex()
-      .map((r) => path.resolve(r.path.trim()))
-      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
-    const allowedRoots = Array.from(new Set([...this.worktreeService.getAllowedRoots(), ...configuredRepoRoots]));
+    const allowedRoots = this.worktreeService.getAllowedRoots();
     const safeImages = (input.images ?? []).map((imgPath) => assertPathInsideAllowedRoots(imgPath, allowedRoots));
     const advertisedSkillPaths = new Set(
       this.codexProvider
@@ -2013,11 +2138,7 @@ export class SessionService extends EventEmitter {
     const interruptedPendingApproval = Boolean(preSendStream?.pending_approval);
     if (preSendStream?.pending_approval) {
       this.liveStreams.delete(sessionId);
-      this.codexProvider.respondToServerRequest(
-        preSendStream.pending_approval.request_id,
-        buildServerRequestApprovalResult(preSendStream.pending_approval.method, 'decline')
-      );
-      preSendStream.pending_approval = null;
+      this.declineAllPendingApprovals(preSendStream);
       this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
       this.persistInterruptedPartialReply(session, preSendStream);
       await this.codexProvider.interruptTurn(session.provider_thread_id ?? session.id, preSendStream.turn_id || undefined);
@@ -2167,17 +2288,14 @@ export class SessionService extends EventEmitter {
 
       if (prevStream?.pending_approval) {
         this.liveStreams.delete(sessionId);
-        this.codexProvider.respondToServerRequest(
-          prevStream.pending_approval.request_id,
-          buildServerRequestApprovalResult(prevStream.pending_approval.method, 'decline')
-        );
-        prevStream.pending_approval = null;
+        this.declineAllPendingApprovals(prevStream);
         this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
         this.persistInterruptedPartialReply(session, prevStream);
         await this.codexProvider.interruptTurn(session.provider_thread_id ?? session.id, prevStream.turn_id || undefined);
       }
 
       let newTurnStarted = false;
+      let myStream: LiveStreamState | undefined = wasRunning && !hadPendingApproval ? prevStream : undefined;
       const resetLiveStream = (): LiveStreamState => {
         newTurnStarted = true;
         const next: LiveStreamState = {
@@ -2190,10 +2308,21 @@ export class SessionService extends EventEmitter {
           started_at: nowUtcIso(),
           approval_mode: effectiveApprovalMode,
         };
+        myStream = next;
         this.liveStreams.set(sessionId, next);
         this.emit('session_stream', { session_id: sessionId, kind: 'started', state: next });
         return next;
       };
+
+      if (effectiveApprovalMode) {
+        try {
+          this.wbDb.db
+            .prepare('UPDATE agent_sessions SET approval_mode = ? WHERE id = ?')
+            .run(effectiveApprovalMode, sessionId);
+        } catch {
+          // ignore if column unavailable on legacy test DB
+        }
+      }
 
       if (!wasRunning || hadPendingApproval) {
         resetLiveStream();
@@ -2219,7 +2348,7 @@ export class SessionService extends EventEmitter {
           },
           onTurnId: (turnId) => {
             const st = this.liveStreams.get(sessionId);
-            if (st) st.turn_id = turnId;
+            if (st && (!myStream || st === myStream)) st.turn_id = turnId;
           },
           onReasoningDelta: (delta) => {
             const st = this.liveStreams.get(sessionId);
@@ -2277,7 +2406,7 @@ export class SessionService extends EventEmitter {
         });
 
         const cur = this.liveStreams.get(sessionId);
-        if (cur) {
+        if (cur && (!myStream || cur === myStream)) {
           if (!startRes.steered) cur.turn_id = startRes.turnId;
           else cur.approval_mode = effectiveApprovalMode;
         }
@@ -2292,7 +2421,8 @@ export class SessionService extends EventEmitter {
         };
       } catch (err) {
         this.appendSessionEvent(sessionId, 'error', { text: (err as Error).message });
-        if (newTurnStarted || !wasRunning || hadPendingApproval) {
+        const ownsCurrentStream = Boolean(newTurnStarted && myStream && this.liveStreams.get(sessionId) === myStream);
+        if (ownsCurrentStream) {
           this.liveStreams.delete(sessionId);
           this.updateSessionStatus(sessionId, 'idle', { failureReason: (err as Error).message });
           this.emit('session_stream', { session_id: sessionId, kind: 'error', error: (err as Error).message });
@@ -2469,6 +2599,21 @@ export class SessionService extends EventEmitter {
 
       if (state.latestTurnStatus === 'running') {
         const sessionCwd = session.cwd ?? process.cwd();
+        let persistedApprovalMode: ApprovalMode | undefined;
+        if (session.permission_mode !== 'read_only') {
+          try {
+            const amRow = this.wbDb.db
+              .prepare('SELECT approval_mode FROM agent_sessions WHERE id = ?')
+              .get(session.id) as { approval_mode?: string | null } | undefined;
+            if (amRow?.approval_mode === 'ask' || amRow?.approval_mode === 'auto' || amRow?.approval_mode === 'full') {
+              persistedApprovalMode = amRow.approval_mode;
+            } else {
+              persistedApprovalMode = 'ask';
+            }
+          } catch {
+            persistedApprovalMode = 'ask';
+          }
+        }
         const streamState: LiveStreamState = {
           session_id: session.id,
           turn_id: state.latestTurnId ?? '',
@@ -2477,10 +2622,10 @@ export class SessionService extends EventEmitter {
           reply: state.latestAgentText ?? '',
           pending_approval: null,
           started_at: nowUtcIso(),
-          approval_mode: session.permission_mode === 'read_only' ? undefined : 'full',
+          approval_mode: persistedApprovalMode,
         };
         // Register liveStreams BEFORE subscribeThread so any immediately replayed server_request
-        // sees `approval_mode: 'full'` and never drops a pending approval.
+        // respects the persisted approval_mode (defaulting conservatively to 'ask').
         this.liveStreams.set(session.id, streamState);
         if (session.status !== 'running') {
           this.updateSessionStatus(session.id, 'running');
@@ -2611,15 +2756,16 @@ export class SessionService extends EventEmitter {
 
     if (action === 'pause' || action === 'cancel' || action === 'close') {
       const live = this.liveStreams.get(sessionId);
-      if (live?.pending_approval) {
-        this.codexProvider.respondToServerRequest(
-          live.pending_approval.request_id,
-          buildServerRequestApprovalResult(live.pending_approval.method, 'decline')
-        );
-      }
+      const hadPending = this.declineAllPendingApprovals(live);
       this.liveStreams.delete(sessionId);
+      if (hadPending) {
+        this.emit('session_stream', { session_id: sessionId, kind: 'approval_resolved' });
+      }
+      if (live) {
+        this.emit('session_stream', { session_id: sessionId, kind: 'done' });
+      }
       if (session.provider_thread_id) {
-        void this.codexProvider.interruptTurn(session.provider_thread_id, live?.turn_id);
+        void this.codexProvider.interruptTurn(session.provider_thread_id, live?.turn_id || undefined);
       }
     }
 
@@ -3129,12 +3275,7 @@ export class SessionService extends EventEmitter {
       automated: true,
     });
 
-    const nextRefs = Array.from(new Set([...card.session_refs, sessionId]));
-    this.wbDb.db
-      .prepare('UPDATE cards SET session_refs_json = ?, updated_at = ? WHERE id = ?')
-      .run(JSON.stringify(nextRefs), now, card.id);
-
-    this.liveStreams.set(sessionId, {
+    const nextLiveState: LiveStreamState = {
       session_id: sessionId,
       turn_id: `rev-${Date.now()}`,
       reasoning: '',
@@ -3142,10 +3283,20 @@ export class SessionService extends EventEmitter {
       reply: '',
       started_at: now,
       pending_approval: null,
+    };
+
+    this.wbDb.transaction(() => {
+      const latestCard = this.cardService.getCard(card.id) ?? card;
+      const nextRefs = Array.from(new Set([...latestCard.session_refs, sessionId]));
+      this.wbDb.db
+        .prepare('UPDATE cards SET session_refs_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextRefs), now, card.id);
     });
 
+    this.liveStreams.set(sessionId, nextLiveState);
+
     const created = this.getSession(sessionId)!;
-    this.emit('session_stream', { session_id: sessionId, kind: 'started', tools: [`自动 PR Review: ${params.prUrl}`] });
+    this.emit('session_stream', { session_id: sessionId, kind: 'started', state: nextLiveState, tools: nextLiveState.tools });
     this.emit('session_updated', created);
     const updatedCard = this.cardService.getCard(card.id);
     if (updatedCard) {
@@ -3167,7 +3318,7 @@ export class SessionService extends EventEmitter {
     if (st) {
       st.reply += delta;
     }
-    this.emit('session_stream', { session_id: sessionId, kind: 'agent_delta', delta });
+    this.emit('session_stream', { session_id: sessionId, kind: 'delta', delta, reply: st?.reply ?? delta });
   }
 
   public finishAutomatedReviewSession(
@@ -3557,10 +3708,21 @@ export function extractSlackReplyDraftsFromAgentReply(rawText: string): {
         const rec = item as Record<string, unknown>;
         const text = typeof rec.text === 'string' ? rec.text.trim() : '';
         if (!text) continue;
+        let safePermalink: string | null = null;
+        if (typeof rec.permalink === 'string' && rec.permalink.trim()) {
+          try {
+            const parsedUrl = new URL(rec.permalink.trim());
+            if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+              safePermalink = parsedUrl.toString();
+            }
+          } catch {
+            safePermalink = null;
+          }
+        }
         validItems.push({
           channel_id: typeof rec.channel_id === 'string' ? rec.channel_id.trim() : undefined,
           thread_ts: typeof rec.thread_ts === 'string' ? rec.thread_ts.trim() : undefined,
-          permalink: typeof rec.permalink === 'string' ? rec.permalink.trim() : null,
+          permalink: safePermalink,
           recipient_name: typeof rec.recipient_name === 'string' ? rec.recipient_name.trim() : undefined,
           text,
         });
@@ -3609,27 +3771,7 @@ function resolveSnapshotRepos(snapshot: TaskContextSnapshot, card: Card): string
 }
 
 function redactInspectorText(raw: string): { text: string; count: number } {
-  let text = raw;
-  let count = 0;
-  const patterns: Array<[RegExp, string]> = [
-    [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
-    [/sk-[a-zA-Z0-9_-]{12,}/g, '[REDACTED_API_KEY]'],
-    [/xox[baprs]-[a-zA-Z0-9-]{10,}/g, '[REDACTED_SLACK_TOKEN]'],
-    [/gh[pousr]_[a-zA-Z0-9]{16,}/g, '[REDACTED_GITHUB_TOKEN]'],
-    [/Bearer\s+[a-zA-Z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]'],
-    [/(password|passwd|密码|secret|api_?key|token|access_?token)\s*[:=：]\s*(?!\[REDACTED_)(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi, '$1=[REDACTED_SECRET]'],
-    [/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]'],
-  ];
-  for (const [re, replacement] of patterns) {
-    text = text.replace(re, (...args) => {
-      count++;
-      if (replacement.includes('$1') && typeof args[1] === 'string') {
-        return replacement.replace('$1', args[1]);
-      }
-      return replacement;
-    });
-  }
-  return { text, count };
+  return redactSensitivePatternsWithCount(raw);
 }
 
 function rowToSession(r: Record<string, unknown>): AgentSession {

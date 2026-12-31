@@ -253,10 +253,10 @@ export const UsageView: React.FC = () => {
     try {
       await action(ctrl.signal);
     } catch (err) {
-      const e = err as Error;
-      if (e.name === 'AbortError' && ctrl.signal.aborted && !busyControllerRef.current) {
+      if (busyControllerRef.current !== ctrl) {
         return;
       }
+      const e = err as Error;
       const msg =
         e.name === 'AbortError'
           ? '请求超过 30 秒。'
@@ -296,6 +296,7 @@ export const UsageView: React.FC = () => {
         const fresh = await api.syncSavedUsageKey(targetId, signal);
         if (cancelled) return;
         applySnapshot(fresh);
+        setModelsRefreshTick((t) => t + 1);
       }
     });
     return () => {

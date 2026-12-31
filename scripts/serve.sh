@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 PID_FILE="${SERVE_PID_FILE:-${PROJECT_ROOT}/data/serve.pid}"
 LOG_FILE="${SERVE_LOG_FILE:-${PROJECT_ROOT}/data/serve.log}"
 
@@ -37,9 +37,14 @@ stop_pid() {
   fi
 
   echo "停止旧服务进程 $pid"
-  kill -TERM "$pid" 2>/dev/null || true
+  kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   wait_for_exit "$pid"
 }
+
+if [[ ! -f "${PROJECT_ROOT}/dist/server/server/index.js" ]]; then
+  echo "缺少构建产物 dist/server/server/index.js，请先运行 npm run build" >&2
+  exit 1
+fi
 
 stop_recorded_process() {
   [[ -f "$PID_FILE" ]] || return 0
@@ -54,7 +59,7 @@ stop_port_processes() {
   command -v lsof >/dev/null 2>&1 || return 0
 
   local port pid
-  local ports=("${WORKBENCH_PORT:-4310}" 5173)
+  local ports=("${WORKBENCH_PORT:-4310}" "${WORKBENCH_DEV_PORT:-5173}")
   for port in "${ports[@]}"; do
     while read -r pid; do
       [[ -n "$pid" ]] || continue
@@ -62,6 +67,11 @@ stop_port_processes() {
     done < <(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u)
   done
 }
+
+if [[ ! -f "${PROJECT_ROOT}/dist/server/server/index.js" ]]; then
+  echo "缺少构建产物 dist/server/server/index.js，请先运行 npm run build" >&2
+  exit 1
+fi
 
 stop_recorded_process
 stop_port_processes
@@ -72,7 +82,7 @@ service_pid="$(
     import { spawn } from "node:child_process";
 
     const output = fs.openSync(process.env.SERVE_LOG_FILE, "a");
-    const child = spawn("npm", ["start"], {
+    const child = spawn(process.execPath, ["dist/server/server/index.js"], {
       cwd: process.cwd(),
       detached: true,
       stdio: ["ignore", output, output],

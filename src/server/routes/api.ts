@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import express, { Request, Response, Router } from 'express';
 import multer from 'multer';
-import { assertPathInsideAllowedRoots, WorkbenchConfig } from '../config.js';
+import { assertPathInsideAllowedRoots, PathSecurityError, WorkbenchConfig } from '../config.js';
 import { WorkbenchDatabase } from '../db/database.js';
 import { BackupService } from '../db/backup.js';
 import { BoardService } from '../services/board-service.js';
@@ -74,8 +74,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   const router = express.Router();
 
   // LAN access key guard if LAN mode is explicitly enabled (Sec 11, fail-closed)
+  // Signed webhook endpoints (/webhooks/:source) authenticate via dedicated HMAC-SHA256 + replay protection
+  // rather than requiring the full-admin WORKBENCH_LAN_KEY.
   router.use((req, res, next) => {
-    if (svc.config.allowLan) {
+    if (svc.config.allowLan && !req.path.startsWith('/webhooks/')) {
       if (!svc.config.lanAccessKey) {
         res.status(503).json({ error: '已启用局域网模式但未配置 WORKBENCH_LAN_KEY，已拒绝访问' });
         return;
@@ -92,15 +94,49 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   });
 
   // --- SSE Realtime Event Stream ---
+  const SSE_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
   const sseClients = new Set<Response>();
+  const dropSseClient = (client: Response) => {
+    sseClients.delete(client);
+    try {
+      if (!client.destroyed) client.destroy();
+    } catch {
+      // ignore
+    }
+  };
   const broadcast = (event: string, data: unknown) => {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of sseClients) {
+    for (const client of Array.from(sseClients)) {
+      if (client.writableEnded || client.destroyed || client.writableLength > SSE_MAX_BUFFERED_BYTES) {
+        dropSseClient(client);
+        continue;
+      }
       try {
         client.write(payload);
       } catch {
-        sseClients.delete(client);
+        dropSseClient(client);
       }
+    }
+  };
+
+  const sseKeepaliveTimer = setInterval(() => {
+    for (const client of Array.from(sseClients)) {
+      if (client.writableEnded || client.destroyed || client.writableLength > SSE_MAX_BUFFERED_BYTES) {
+        dropSseClient(client);
+        continue;
+      }
+      try {
+        client.write(': keepalive\n\n');
+      } catch {
+        dropSseClient(client);
+      }
+    }
+  }, 25_000);
+  sseKeepaliveTimer.unref();
+  (router as Router & { dispose?: () => void }).dispose = () => {
+    clearInterval(sseKeepaliveTimer);
+    for (const client of Array.from(sseClients)) {
+      dropSseClient(client);
     }
   };
 
@@ -125,6 +161,8 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       sseClients.delete(res);
     };
     req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('finish', cleanup);
     res.on('error', cleanup);
   });
 
@@ -211,7 +249,6 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         ...req.body,
         idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
       });
-      broadcast('card_updated', result.card);
       res.status(result.deduplicated ? 200 : 201).json(result);
     } catch (err) {
       handleError(res, err);
@@ -227,9 +264,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
     const events = svc.cardService.getEvents(card.id);
     const sessions = svc.sessionService.listSessions({ cardId: card.id });
     const authorizations = svc.sessionService.listAuthorizations(card.id);
-    const attachments = svc.wbDb.db
+    const attachmentRows = svc.wbDb.db
       .prepare('SELECT * FROM attachments WHERE card_id = ? ORDER BY created_at DESC')
-      .all(card.id);
+      .all(card.id) as Array<Record<string, unknown>>;
+    const attachments = attachmentRows.map((a) => ({ ...a, is_image: Boolean(a.is_image) }));
 
     res.json({ card, events, sessions, authorizations, attachments });
   });
@@ -240,7 +278,6 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         ...req.body,
         idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
       });
-      broadcast('card_updated', card);
       res.json({ card });
     } catch (err) {
       handleError(res, err);
@@ -249,17 +286,21 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/cards/:id/transition', (req, res) => {
     try {
+      const explicitUserAction = optionalStrictBoolean(req.body?.explicit_user_action, 'explicit_user_action', true);
+      if (req.body?.reason !== undefined && req.body?.reason !== null && typeof req.body.reason !== 'string') {
+        res.status(400).json({ error: 'reason 必须为字符串或 null' });
+        return;
+      }
       const result = svc.cardService.transitionStatus(req.params.id, req.body.target_status, {
         actor_type: 'user',
         actor_name: typeof req.body?.actor_name === 'string' && req.body.actor_name.trim() ? req.body.actor_name : '我',
         source: typeof req.body?.source === 'string' ? req.body.source : 'web_ui',
         reason: req.body?.reason ?? null,
         expected_version: req.body?.expected_version,
-        explicit_user_action: req.body?.explicit_user_action ?? true,
+        explicit_user_action: explicitUserAction,
         completion_evidence: req.body?.completion_evidence ?? null,
         idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
       });
-      broadcast('card_updated', result.card);
       res.json(result);
     } catch (err) {
       handleError(res, err);
@@ -274,7 +315,6 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         source: req.body.source ?? 'web_ui',
         idempotency_key: req.header('idempotency-key') ?? req.body?.idempotency_key,
       });
-      broadcast('card_updated', result.card);
       res.status(201).json(result);
     } catch (err) {
       handleError(res, err);
@@ -283,8 +323,21 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/cards/:id/sources', (req, res) => {
     try {
-      const card = svc.cardService.addSourceRef(req.params.id, req.body);
-      broadcast('card_updated', card);
+      const sourceSystem = typeof req.body?.source_system === 'string' ? req.body.source_system.trim() : '';
+      const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+      if (!sourceSystem || !['slack', 'notion', 'github', 'gitlab', 'jira', 'linear', 'manual', 'web', 'cli', 'other'].includes(sourceSystem)) {
+        res.status(400).json({ error: '缺少或非法的 source_system' });
+        return;
+      }
+      if (!label) {
+        res.status(400).json({ error: '缺少必填字段 label' });
+        return;
+      }
+      const card = svc.cardService.addSourceRef(req.params.id, {
+        ...req.body,
+        source_system: sourceSystem,
+        label,
+      });
       res.status(201).json({ card });
     } catch (err) {
       handleError(res, err);
@@ -293,8 +346,8 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/cards/:id/archive', (req, res) => {
     try {
-      const card = svc.cardService.archiveCard(req.params.id, req.body.archive !== false);
-      broadcast('card_updated', card);
+      const archive = optionalStrictBoolean(req.body?.archive, 'archive', true);
+      const card = svc.cardService.archiveCard(req.params.id, archive);
       res.json({ card });
     } catch (err) {
       handleError(res, err);
@@ -511,6 +564,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         : IMAGE_EXT_TO_MIME[ext] ?? req.file.mimetype;
       const isImage = ALLOWED_IMAGE_MIMES.has(resolvedMime);
       const now = nowUtcIso();
+      const sessionId =
+        typeof req.body?.session_id === 'string' && req.body.session_id.trim()
+          ? req.body.session_id.trim()
+          : null;
 
       svc.wbDb.transaction(() => {
         svc.wbDb.db
@@ -521,7 +578,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
           .run(
             id,
             card.id,
-            req.body?.session_id ?? null,
+            sessionId,
             turnId,
             req.file!.originalname,
             resolvedMime,
@@ -539,7 +596,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         attachment: {
           id,
           card_id: card.id,
-          session_id: req.body?.session_id ? String(req.body.session_id) : null,
+          session_id: sessionId,
           turn_id: turnId,
           file_name: req.file.originalname,
           mime_type: resolvedMime,
@@ -585,32 +642,38 @@ export function createApiRouter(svc: WorkbenchServices): Router {
           ? 'inline'
           : `attachment; filename*=UTF-8''${encodeURIComponent(row.file_name || 'attachment')}`
       );
-      res.sendFile(safePath);
+      res.sendFile(safePath, { dotfiles: 'allow' });
     } catch (err) {
       handleError(res, err);
     }
   });
 
   router.delete('/attachments/:id', (req, res) => {
-    const row = svc.wbDb.db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as
-      | { id: string; card_id: string; storage_path: string }
-      | undefined;
-    if (!row) {
-      res.status(404).json({ error: '附件不存在' });
-      return;
-    }
     try {
-      if (fs.existsSync(row.storage_path)) fs.unlinkSync(row.storage_path);
-    } catch {
-      // ignore missing file
+      const row = svc.wbDb.db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as
+        | { id: string; card_id: string; storage_path: string }
+        | undefined;
+      if (!row) {
+        res.status(404).json({ error: '附件不存在' });
+        return;
+      }
+      const safePath = assertPathInsideAllowedRoots(row.storage_path, [svc.config.attachmentsDir]);
+      const now = nowUtcIso();
+      svc.wbDb.transaction(() => {
+        svc.wbDb.db.prepare('DELETE FROM attachments WHERE id = ?').run(row.id);
+        svc.wbDb.db
+          .prepare('UPDATE cards SET attachment_count = MAX(0, attachment_count - 1), updated_at = ? WHERE id = ?')
+          .run(now, row.card_id);
+      });
+      try {
+        if (fs.existsSync(safePath)) fs.unlinkSync(safePath);
+      } catch {
+        // ignore missing file
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      handleError(res, err);
     }
-    svc.wbDb.transaction(() => {
-      svc.wbDb.db.prepare('DELETE FROM attachments WHERE id = ?').run(row.id);
-      svc.wbDb.db
-        .prepare('UPDATE cards SET attachment_count = MAX(0, attachment_count - 1) WHERE id = ?')
-        .run(row.card_id);
-    });
-    res.json({ ok: true });
   });
 
   // --- Agent Sessions & Codex App Server ---
@@ -647,12 +710,25 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         res.status(400).json({ error: `非法的 permission_mode：${String(req.body.permission_mode)}` });
         return;
       }
+      const allowedApprovalModes = new Set(['ask', 'auto', 'full']);
+      if (req.body.approval_mode !== undefined && !allowedApprovalModes.has(req.body.approval_mode)) {
+        res.status(400).json({ error: `非法的 approval_mode：${String(req.body.approval_mode)}` });
+        return;
+      }
+      if (
+        req.body.repo_paths !== undefined &&
+        (!Array.isArray(req.body.repo_paths) || !req.body.repo_paths.every((p: unknown) => typeof p === 'string'))
+      ) {
+        res.status(400).json({ error: 'repo_paths 必须为字符串数组' });
+        return;
+      }
+      const skipWorktree = optionalStrictBoolean(req.body.skip_worktree, 'skip_worktree', false);
       const result = await svc.sessionService.startWorkSession({
         cardId: req.params.id,
         createNew: req.body.create_new,
-        repoPath: req.body.repo_path,
+        repoPath: typeof req.body.repo_path === 'string' ? req.body.repo_path : undefined,
         repoPaths: req.body.repo_paths,
-        baseBranch: req.body.base_branch,
+        baseBranch: typeof req.body.base_branch === 'string' ? req.body.base_branch : undefined,
         permissionMode: req.body.permission_mode,
         approvalMode: req.body.approval_mode,
         modelId: req.body.model_id,
@@ -660,7 +736,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         confirmedScope: req.body.confirmed_scope,
         prohibitions: req.body.prohibitions,
         leaseOwner: req.body.lease_owner,
-        skipWorktree: req.body.skip_worktree,
+        skipWorktree,
         idempotencyKey: req.header('idempotency-key') ?? req.body?.idempotency_key,
       });
       res.status(result.reused ? 200 : 201).json(result);
@@ -777,7 +853,12 @@ export function createApiRouter(svc: WorkbenchServices): Router {
   });
 
   router.get('/sessions/:id/events', (req, res) => {
-    const afterSeq = Number(req.query.afterSequence ?? 0);
+    const rawAfter = req.query.afterSequence;
+    const afterSeq = rawAfter === undefined ? 0 : Number(rawAfter);
+    if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+      res.status(400).json({ error: 'afterSequence 必须为非负整数' });
+      return;
+    }
     const events = svc.sessionService.getSessionEvents(req.params.id, afterSeq);
     res.json({ events });
   });
@@ -797,8 +878,17 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/sessions/:id/approval', (req, res) => {
     try {
-      const decision = req.body.decision === 'accept' ? 'accept' : 'decline';
-      const session = svc.sessionService.respondToApproval(req.params.id, req.body.request_id, decision);
+      const decision = req.body?.decision;
+      if (decision !== 'accept' && decision !== 'decline') {
+        res.status(400).json({ error: 'decision 必须为 accept 或 decline' });
+        return;
+      }
+      const reqId = req.body?.request_id;
+      if (reqId === undefined || reqId === null || (typeof reqId !== 'string' && typeof reqId !== 'number') || String(reqId).trim() === '') {
+        res.status(400).json({ error: '缺少必填字段 request_id' });
+        return;
+      }
+      const session = svc.sessionService.respondToApproval(req.params.id, reqId, decision);
       res.json({ session });
     } catch (err) {
       handleError(res, err);
@@ -830,7 +920,12 @@ export function createApiRouter(svc: WorkbenchServices): Router {
     }
   });
 
-  const FORBIDDEN_FILE_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', 'Keychains']);
+  const FORBIDDEN_FILE_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', 'Keychains', '.codex', '.git']);
+  const FORBIDDEN_OPEN_EXTENSIONS = new Set([
+    '.command', '.sh', '.bash', '.zsh', '.scpt', '.applescript', '.webloc', '.app',
+    '.tool', '.terminal', '.action', '.inetloc',
+    '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.jar', '.dmg', '.pkg', '.msi', '.workflow',
+  ]);
   const resolveSafeLocalFile = (rawPath: string): string => {
     const trimmed = rawPath.trim();
     if (!trimmed) {
@@ -838,15 +933,29 @@ export function createApiRouter(svc: WorkbenchServices): Router {
     }
     const homeDir = path.resolve(os.homedir());
     const expanded = trimmed.startsWith('~/') ? path.join(homeDir, trimmed.slice(2)) : trimmed;
-    const configuredRepoRoots = svc.boardService
-      .getRepoIndex()
-      .map((r) => path.resolve(r.path.trim()))
-      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
-    const allowedRoots = Array.from(new Set([...svc.worktreeService.getAllowedRoots(), ...configuredRepoRoots, homeDir]));
+    const allowedRoots = svc.worktreeService.getAllowedRoots();
     const safePath = assertPathInsideAllowedRoots(expanded, allowedRoots);
+    // Explicitly block accessing workbench internal database, backups, and secrets
+    const realDbPath = fs.existsSync(svc.config.dbPath)
+      ? fs.realpathSync(svc.config.dbPath)
+      : path.resolve(svc.config.dbPath);
+    const realBackupsDir = fs.existsSync(svc.config.backupsDir)
+      ? fs.realpathSync(svc.config.backupsDir)
+      : path.resolve(svc.config.backupsDir);
+    if (
+      safePath === realDbPath ||
+      safePath === realBackupsDir ||
+      safePath.startsWith(`${realBackupsDir}${path.sep}`)
+    ) {
+      throw new PathSecurityError('出于安全限制，不允许访问工作台内部数据库或备份目录中的文件');
+    }
     const segments = safePath.split(path.sep);
     if (segments.some((seg) => FORBIDDEN_FILE_SEGMENTS.has(seg))) {
-      throw new Error('出于安全限制，不允许访问敏感目录中的文件');
+      throw new PathSecurityError('出于安全限制，不允许访问敏感目录中的文件');
+    }
+    const baseName = path.basename(safePath).toLowerCase();
+    if (baseName.endsWith('.sqlite3') || baseName.endsWith('.sqlite3-wal') || baseName.endsWith('.sqlite3-shm') || baseName === '.env' || baseName.startsWith('.env.')) {
+      throw new PathSecurityError('出于安全限制，不允许访问数据库或敏感配置文件');
     }
     if (!fs.existsSync(safePath)) {
       throw new Error(`文件不存在：${trimmed}`);
@@ -865,7 +974,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       const fileName = path.basename(safePath);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`);
-      res.sendFile(safePath);
+      res.sendFile(safePath, { dotfiles: 'allow' });
     } catch (err) {
       const msg = (err as Error).message;
       if (msg.startsWith('文件不存在')) {
@@ -885,6 +994,14 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       const rawPath = typeof req.body?.path === 'string' ? req.body.path : '';
       const mode = req.body?.mode === 'reveal' ? 'reveal' : 'open';
       const safePath = resolveSafeLocalFile(rawPath);
+      if (mode === 'open') {
+        const ext = path.extname(safePath).toLowerCase();
+        const isPosixExec = process.platform !== 'win32' && (fs.statSync(safePath).mode & 0o111) !== 0;
+        if (FORBIDDEN_OPEN_EXTENSIONS.has(ext) || isPosixExec) {
+          res.status(403).json({ error: '出于安全限制，不允许直接执行脚本或可执行文件，请使用 reveal 定位' });
+          return;
+        }
+      }
       const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
       const args =
         process.platform === 'darwin'
@@ -930,6 +1047,44 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/sessions/:id/messages', async (req, res) => {
     try {
+      if (
+        req.body.approval_mode !== undefined &&
+        req.body.approval_mode !== 'ask' &&
+        req.body.approval_mode !== 'auto' &&
+        req.body.approval_mode !== 'full'
+      ) {
+        res.status(400).json({ error: `非法的 approval_mode：${String(req.body.approval_mode)}` });
+        return;
+      }
+      if (
+        req.body.images !== undefined &&
+        (!Array.isArray(req.body.images) || !req.body.images.every((x: unknown) => typeof x === 'string'))
+      ) {
+        res.status(400).json({ error: 'images 必须为字符串数组' });
+        return;
+      }
+      if (
+        req.body.skills !== undefined &&
+        (!Array.isArray(req.body.skills) ||
+          !req.body.skills.every(
+            (s: unknown) =>
+              Boolean(s) &&
+              typeof s === 'object' &&
+              typeof (s as Record<string, unknown>).name === 'string' &&
+              typeof (s as Record<string, unknown>).path === 'string'
+          ))
+      ) {
+        res.status(400).json({ error: 'skills 必须为包含 name 和 path 字符串的对象数组' });
+        return;
+      }
+      if (
+        req.body.attachments !== undefined &&
+        (!Array.isArray(req.body.attachments) ||
+          !req.body.attachments.every((a: unknown) => Boolean(a) && typeof a === 'object' && !Array.isArray(a)))
+      ) {
+        res.status(400).json({ error: 'attachments 必须为对象数组' });
+        return;
+      }
       const result = await svc.sessionService.sendMessage(req.params.id, {
         text: String(req.body.text ?? ''),
         modelId: req.body.model_id,
@@ -939,7 +1094,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         images: req.body.images,
         attachments: req.body.attachments,
         leaseOwner: req.body.lease_owner,
-        confirmIntent: Boolean(req.body.confirm_intent),
+        confirmIntent: optionalStrictBoolean(req.body.confirm_intent, 'confirm_intent', false),
         contextRevision: req.body.context_revision,
       });
       res.json(result);
@@ -966,30 +1121,58 @@ export function createApiRouter(svc: WorkbenchServices): Router {
     }
   });
 
+  const VALID_SESSION_CONTROL_ACTIONS = new Set([
+    'pause', 'cancel', 'close', 'takeover_lease', 'pin', 'unpin', 'archive', 'unarchive', 'mark_read',
+  ]);
   router.post('/sessions/:id/control', (req, res) => {
     try {
-      const session = svc.sessionService.updateSessionControl(req.params.id, req.body.action, {
-        reason: req.body.reason,
-        leaseOwner: req.body.lease_owner,
-      });
+      const action = typeof req.body?.action === 'string' ? req.body.action : '';
+      if (!VALID_SESSION_CONTROL_ACTIONS.has(action)) {
+        res.status(400).json({ error: `非法的会话控制动作：${action || '(空)'}` });
+        return;
+      }
+      const session = svc.sessionService.updateSessionControl(
+        req.params.id,
+        action as Parameters<typeof svc.sessionService.updateSessionControl>[1],
+        {
+          reason: req.body.reason,
+          leaseOwner: req.body.lease_owner,
+        }
+      );
       res.json({ session });
     } catch (err) {
       handleError(res, err);
     }
   });
 
+  const VALID_AUTH_CATEGORIES = new Set(['local_read', 'local_file_edit', 'local_command', 'external_write']);
   router.post('/cards/:id/authorizations', (req, res) => {
     try {
+      const actionCategory = typeof req.body?.action_category === 'string' ? req.body.action_category : '';
+      if (!VALID_AUTH_CATEGORIES.has(actionCategory)) {
+        res.status(400).json({ error: `非法的授权类别：${actionCategory || '(空)'}` });
+        return;
+      }
+      const networkAccess = optionalStrictBoolean(req.body?.network_access, 'network_access', false);
+      let expiresInMinutes: number | undefined;
+      if (req.body?.expires_in_minutes !== undefined) {
+        const exp = Number(req.body.expires_in_minutes);
+        if (!Number.isFinite(exp) || exp <= 0 || exp > 10080) {
+          res.status(400).json({ error: 'expires_in_minutes 必须为 1 到 10080 之间的正数' });
+          return;
+        }
+        expiresInMinutes = exp;
+      }
       const auth = svc.sessionService.grantAuthorization({
         cardId: req.params.id,
         sessionId: req.body.session_id,
         worktreePath: req.body.worktree_path,
-        targetPaths: req.body.target_paths ?? [],
-        actionCategory: req.body.action_category,
+        targetPaths: Array.isArray(req.body.target_paths) ? req.body.target_paths : [],
+        actionCategory: actionCategory as Parameters<typeof svc.sessionService.grantAuthorization>[0]['actionCategory'],
         commandPreview: req.body.command_preview,
         expectedSideEffects: req.body.expected_side_effects,
-        networkAccess: Boolean(req.body.network_access),
-        expiresInMinutes: req.body.expires_in_minutes,
+        networkAccess,
+        expiresInMinutes,
       });
       res.status(201).json({ authorization: auth });
     } catch (err) {
@@ -1010,11 +1193,14 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/worktrees/remove', (req, res) => {
     try {
-      const result = svc.worktreeService.removeWorktree(
-        String(req.body.repo_path),
-        String(req.body.worktree_path),
-        Boolean(req.body.force)
-      );
+      const repoPath = typeof req.body?.repo_path === 'string' ? req.body.repo_path.trim() : '';
+      const worktreePath = typeof req.body?.worktree_path === 'string' ? req.body.worktree_path.trim() : '';
+      if (!repoPath || !worktreePath) {
+        res.status(400).json({ error: '缺少必填参数 repo_path 或 worktree_path' });
+        return;
+      }
+      const force = optionalStrictBoolean(req.body?.force, 'force', false);
+      const result = svc.worktreeService.removeWorktree(repoPath, worktreePath, force);
       res.json(result);
     } catch (err) {
       handleError(res, err);
@@ -1188,7 +1374,12 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   router.post('/backups/restore', (req, res) => {
     try {
-      const result = svc.backupService.restoreBackup(String(req.body.backup_dir));
+      const backupDir = typeof req.body?.backup_dir === 'string' ? req.body.backup_dir.trim() : '';
+      if (!backupDir) {
+        res.status(400).json({ error: '缺少必填参数 backup_dir' });
+        return;
+      }
+      const result = svc.backupService.restoreBackup(backupDir);
       res.json(result);
     } catch (err) {
       handleError(res, err);
@@ -1275,7 +1466,13 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
   // --- Signed Webhooks (Sec 10.2 & 19.4) ---
   router.post('/webhooks/:source', async (req, res) => {
+    const replayId = req.header('x-workbench-replay-id');
+    let recorded = false;
     try {
+      if (req.params.source === 'slack' && req.body?.messages !== undefined && !Array.isArray(req.body.messages)) {
+        res.status(400).json({ error: 'messages 必须为数组' });
+        return;
+      }
       const rawBody =
         (req as Request & { rawBody?: string }).rawBody ??
         (typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {}));
@@ -1284,13 +1481,14 @@ export function createApiRouter(svc: WorkbenchServices): Router {
         rawBody,
         signature: req.header('x-workbench-signature'),
         timestampHeader: req.header('x-workbench-timestamp'),
-        replayId: req.header('x-workbench-replay-id'),
+        replayId,
       });
 
       if (!check.ok) {
         res.status(check.statusCode).json({ error: check.reason });
         return;
       }
+      recorded = true;
 
       if (req.params.source === 'slack') {
         const result = await svc.slackService.ingestCollectorBatch({
@@ -1303,6 +1501,13 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 
       res.json({ ok: true, source: req.params.source });
     } catch (err) {
+      if (recorded && replayId) {
+        try {
+          svc.webhookService.releaseReceipt(req.params.source, replayId);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
       handleError(res, err);
     }
   });
@@ -1311,6 +1516,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
 }
 
 function handleError(res: Response, err: unknown): void {
+  if (err instanceof PathSecurityError) {
+    res.status(403).json({ error: err.message, code: 'PATH_SECURITY_ERROR' });
+    return;
+  }
   if (err instanceof ContextRefreshRequired) {
     res.status(409).json({ error: err.message, code: 'CONTEXT_REFRESH_REQUIRED', revision: err.revision });
     return;
@@ -1326,6 +1535,10 @@ function handleError(res: Response, err: unknown): void {
       expected_version: err.expectedVersion,
       actual_version: err.actualVersion,
     });
+    return;
+  }
+  if (err instanceof TypeError || err instanceof RangeError || (err instanceof Error && 'code' in err && String(err.code).startsWith('ERR_SQLITE'))) {
+    res.status(500).json({ error: err.message || '服务器内部错误' });
     return;
   }
   const message = err instanceof Error ? err.message : String(err);

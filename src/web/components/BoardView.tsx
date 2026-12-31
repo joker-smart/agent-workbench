@@ -190,7 +190,11 @@ export const BoardView: React.FC<BoardViewProps> = ({
                     e.preventDefault();
                     setDragOverStatus(col.status);
                   }}
-                  onDragLeave={() => setDragOverStatus(null)}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragOverStatus(null);
+                    }
+                  }}
                   onDrop={(e) => handleDrop(e, col.status)}
                 >
                   {colCards.map((card) => (
@@ -233,21 +237,31 @@ export const BoardView: React.FC<BoardViewProps> = ({
               </tr>
             </thead>
             <tbody>
-              {cards.map((c) => (
-                <tr
-                  key={c.id}
-                  onClick={() => onSelectCard(c)}
-                  style={{ borderBottom: '1px solid var(--color-border)', cursor: 'pointer' }}
-                >
-                  <td className="mono" style={{ padding: '12px 8px', color: 'var(--color-text-tertiary)' }}>{c.id}</td>
-                  <td style={{ padding: '12px 8px', fontWeight: 500 }}>{c.title}</td>
-                  <td style={{ padding: '12px 8px' }}>{c.status}</td>
-                  <td style={{ padding: '12px 8px' }}>{c.priority ?? '—'}</td>
-                  <td style={{ padding: '12px 8px', color: 'var(--color-text-tertiary)' }}>
-                    {formatDisplayTime(c.updated_at)}
+              {cards.map((c) => {
+                const statusLabel = board?.columns.find((col) => col.status === c.status)?.label ?? c.status;
+                return (
+                  <tr
+                    key={c.id}
+                    onClick={() => onSelectCard(c)}
+                    style={{ borderBottom: '1px solid var(--color-border)', cursor: 'pointer' }}
+                  >
+                    <td className="mono" style={{ padding: '12px 8px', color: 'var(--color-text-tertiary)' }}>{c.id}</td>
+                    <td style={{ padding: '12px 8px', fontWeight: 500 }}>{c.title}</td>
+                    <td style={{ padding: '12px 8px' }}>{statusLabel}</td>
+                    <td style={{ padding: '12px 8px' }}>{c.priority ?? '—'}</td>
+                    <td style={{ padding: '12px 8px', color: 'var(--color-text-tertiary)' }}>
+                      {formatDisplayTime(c.updated_at)}
+                    </td>
+                  </tr>
+                );
+              })}
+              {cards.length === 0 && (
+                <tr>
+                  <td colSpan={5} style={{ padding: 24, textAlign: 'center', color: 'var(--color-text-placeholder)' }}>
+                    暂无任务
                   </td>
                 </tr>
-              ))}
+              )}
             </tbody>
           </table>
         </div>

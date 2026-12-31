@@ -20,9 +20,11 @@ export interface WorkbenchConfig {
 
 export function loadConfig(overrides?: Partial<WorkbenchConfig>): WorkbenchConfig {
   const cwd = process.cwd();
-  const dataDir = path.resolve(overrides?.dataDir ?? process.env.WORKBENCH_DATA_DIR ?? path.join(cwd, 'data'));
+  const dataDir = path.resolve(
+    (overrides?.dataDir ?? process.env.WORKBENCH_DATA_DIR ?? '').trim() || path.join(cwd, 'data')
+  );
   const worktreesRoot = path.resolve(
-    overrides?.worktreesRoot ?? process.env.WORKBENCH_WORKTREES_ROOT ?? path.join(dataDir, 'worktrees')
+    (overrides?.worktreesRoot ?? process.env.WORKBENCH_WORKTREES_ROOT ?? '').trim() || path.join(dataDir, 'worktrees')
   );
   const backupsDir = path.resolve(overrides?.backupsDir ?? path.join(dataDir, 'backups'));
   const attachmentsDir = path.resolve(overrides?.attachmentsDir ?? path.join(dataDir, 'attachments'));

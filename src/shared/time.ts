@@ -12,7 +12,7 @@ export function formatDisplayTime(
   const date = new Date(utcIso);
   if (Number.isNaN(date.getTime())) return utcIso;
 
-  const tz = options?.timeZone ?? DEFAULT_TIMEZONE;
+  const tz = options?.timeZone && isValidTimeZone(options.timeZone) ? options.timeZone : DEFAULT_TIMEZONE;
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: tz,
     year: 'numeric',
@@ -57,6 +57,18 @@ export function isValidTimeZone(timeZone: string): boolean {
   }
 }
 
+const SCHEDULE_TIME_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function isValidScheduleTime(value: string): boolean {
+  return typeof value === 'string' && SCHEDULE_TIME_REGEX.test(value.trim());
+}
+
+function parseScheduleMinutes(value: string, fallbackMinutes: number): number {
+  const m = typeof value === 'string' ? value.trim().match(SCHEDULE_TIME_REGEX) : null;
+  if (!m) return fallbackMinutes;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
 export function isWithinScheduleWindow(
   date: Date,
   windowStart: string,
@@ -75,10 +87,8 @@ export function isWithinScheduleWindow(
   const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   const currentMinutes = hh * 60 + mm;
 
-  const [sh, sm] = windowStart.split(':').map(Number);
-  const [eh, em] = windowEnd.split(':').map(Number);
-  const startMinutes = (Number.isFinite(sh) ? sh : 10) * 60 + (Number.isFinite(sm) ? sm : 0);
-  const endMinutes = (Number.isFinite(eh) ? eh : 19) * 60 + (Number.isFinite(em) ? em : 0);
+  const startMinutes = parseScheduleMinutes(windowStart, 10 * 60);
+  const endMinutes = parseScheduleMinutes(windowEnd, 19 * 60);
 
   if (startMinutes <= endMinutes) {
     return currentMinutes >= startMinutes && currentMinutes <= endMinutes;

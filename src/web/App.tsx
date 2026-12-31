@@ -14,6 +14,7 @@ export const App: React.FC = () => {
   const [activePage, setActivePage] = useState<ActivePage>('board');
   const [boards, setBoards] = useState<Board[]>([]);
   const [cards, setCards] = useState<Card[]>([]);
+  const [allCards, setAllCards] = useState<Card[]>([]);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [capabilities, setCapabilities] = useState<ProviderCapabilities | null>(null);
   const [resources, setResources] = useState<Record<string, unknown> | null>(null);
@@ -46,7 +47,8 @@ export const App: React.FC = () => {
   const refreshData = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
     try {
-      const [boardRes, cardsRes, sessRes, capRes] = await Promise.all([
+      const needsAllCards = Boolean(search || priorityFilter || sourceFilter || archiveScope !== 'all');
+      const [boardRes, cardsRes, allCardsRes, sessRes, capRes] = await Promise.all([
         api.getBoards(),
         api.getCards({
           archiveScope,
@@ -55,12 +57,14 @@ export const App: React.FC = () => {
           sourceSystem: sourceFilter || undefined,
           sortMode,
         }),
+        needsAllCards ? api.getCards({ archiveScope: 'all' }) : Promise.resolve(null),
         api.getSessions(),
         api.getCapabilities(),
       ]);
       if (seq !== refreshSeqRef.current) return;
       setBoards(boardRes.boards);
       setCards(cardsRes.cards);
+      setAllCards(allCardsRes ? allCardsRes.cards : cardsRes.cards);
       setSessions(sessRes.sessions);
       setResources(sessRes.resources);
       setCapabilities(capRes.capabilities);
@@ -80,14 +84,27 @@ export const App: React.FC = () => {
   // SSE realtime refresh (mount once; never tear down on search/filter changes)
   useEffect(() => {
     const es = new EventSource('/api/events/stream');
+    let hasConnectedOnce = false;
+    const onConnected = () => {
+      if (hasConnectedOnce) {
+        refreshDataRef.current();
+      }
+      hasConnectedOnce = true;
+    };
     const onUpdate = () => refreshDataRef.current();
+    es.addEventListener('connected', onConnected);
     es.addEventListener('card_updated', onUpdate);
     es.addEventListener('board_updated', onUpdate);
     es.addEventListener('session_updated', onUpdate);
     return () => es.close();
   }, []);
 
-  const cardsById = useMemo(() => new Map(cards.map((c) => [c.id, c])), [cards]);
+  const cardsById = useMemo(() => {
+    const map = new Map<string, Card>();
+    for (const c of allCards) map.set(c.id, c);
+    for (const c of cards) map.set(c.id, c);
+    return map;
+  }, [allCards, cards]);
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
     [sessions, activeSessionId]
@@ -112,30 +129,40 @@ export const App: React.FC = () => {
   };
 
   const handleResizeStart = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     const startX = e.clientX;
     const startWidth = sessionPaneWidth;
+    let latestWidth = startWidth;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
     const onMove = (ev: PointerEvent) => {
       const maxWidth = Math.max(520, Math.floor(window.innerWidth * 0.88));
-      const next = Math.min(maxWidth, Math.max(360, startWidth + (startX - ev.clientX)));
-      setSessionPaneWidth(next);
+      latestWidth = Math.min(maxWidth, Math.max(360, startWidth + (startX - ev.clientX)));
+      setSessionPaneWidth(latestWidth);
     };
 
-    const onUp = (ev: PointerEvent) => {
-      const maxWidth = Math.max(520, Math.floor(window.innerWidth * 0.88));
-      const finalWidth = Math.min(maxWidth, Math.max(360, startWidth + (startX - ev.clientX)));
-      window.localStorage.setItem('workbench:session_drawer_width_v2', String(finalWidth));
+    const cleanup = () => {
+      window.localStorage.setItem('workbench:session_drawer_width_v2', String(latestWidth));
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', cleanup);
+      window.removeEventListener('blur', cleanup);
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      const maxWidth = Math.max(520, Math.floor(window.innerWidth * 0.88));
+      latestWidth = Math.min(maxWidth, Math.max(360, startWidth + (startX - ev.clientX)));
+      cleanup();
     };
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', cleanup);
+    window.addEventListener('blur', cleanup);
   };
 
   return (
@@ -157,8 +184,13 @@ export const App: React.FC = () => {
           }
         }}
         onSessionAction={async (sessionId, action) => {
-          await api.controlSession(sessionId, action);
-          await refreshData();
+          setToastError(null);
+          try {
+            await api.controlSession(sessionId, action);
+            await refreshData();
+          } catch (err) {
+            setToastError((err as Error).message);
+          }
         }}
         onStartStandaloneSession={async () => {
           setToastError(null);

@@ -77,14 +77,14 @@ export const ReasonDialog: React.FC<ReasonDialogProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !submitting) {
         e.stopPropagation();
         onCancel();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onCancel]);
+  }, [open, onCancel, submitting]);
 
   if (!open) return null;
 

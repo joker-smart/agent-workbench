@@ -75,9 +75,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [skillQuery, setSkillQuery] = useState<string | null>(null);
   const [skillActiveIdx, setSkillActiveIdx] = useState(0);
   const [pendingImagesBySession, setPendingImagesBySession] = useState<Record<string, Attachment[]>>({});
-  const [uploadingImage, setUploadingImage] = useState(false);
+  const [uploadingImageBySession, setUploadingImageBySession] = useState<Record<string, boolean>>({});
   const [isDraggingImage, setIsDraggingImage] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [sendingBySession, setSendingBySession] = useState<Record<string, boolean>>({});
+  const uploadingImage = session ? Boolean(uploadingImageBySession[session.id]) : false;
+  const sending = session ? Boolean(sendingBySession[session.id]) : false;
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const [approving, setApproving] = useState(false);
   const [copiedEventId, setCopiedEventId] = useState<string | null>(null);
   const [forkingEventId, setForkingEventId] = useState<string | null>(null);
@@ -144,11 +148,19 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setSkillQuery(null);
     setReplyDraftEdits({});
     setReplyDraftBusy({});
+    setInspectorOpen(false);
+    setContextInspection(null);
 
     if (!session) {
       return;
     }
     const sid = session.id;
+    const mergeSessionEvents = (prev: SessionEvent[], incoming: SessionEvent[]): SessionEvent[] => {
+      const byId = new Map<string, SessionEvent>();
+      for (const e of prev) byId.set(e.id, e);
+      for (const e of incoming) byId.set(e.id, e);
+      return Array.from(byId.values()).sort((a, b) => a.sequence - b.sequence);
+    };
     if (session.unread_count > 0) {
       api.controlSession(sid, 'mark_read').then(() => {
         if (!cancelled) onRefreshAllRef.current();
@@ -157,7 +169,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     Promise.allSettled([api.getSessionEvents(sid), api.getLiveStream(sid)]).then(
       ([eventsRes, streamRes]) => {
         if (cancelled) return;
-        setEvents(eventsRes.status === 'fulfilled' ? eventsRes.value.events : []);
+        if (eventsRes.status === 'fulfilled') {
+          setEvents((prev) => mergeSessionEvents(prev, eventsRes.value.events));
+        }
         if (streamRes.status === 'fulfilled' && streamRes.value.stream) {
           setLiveStream({
             reasoning: streamRes.value.stream.reasoning,
@@ -181,6 +195,34 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     if (!session) return;
     const sid = session.id;
     const es = new EventSource('/api/events/stream');
+    let hasConnectedOnce = false;
+
+    const onConnected = () => {
+      if (hasConnectedOnce) {
+        Promise.allSettled([api.getSessionEvents(sid), api.getLiveStream(sid)]).then(([eventsRes, streamRes]) => {
+          if (activeSessionIdRef.current !== sid) return;
+          if (eventsRes.status === 'fulfilled') {
+            setEvents((prev) => {
+              const byId = new Map<string, SessionEvent>();
+              for (const e of prev) byId.set(e.id, e);
+              for (const e of eventsRes.value.events) byId.set(e.id, e);
+              return Array.from(byId.values()).sort((a, b) => a.sequence - b.sequence);
+            });
+          }
+          if (streamRes.status === 'fulfilled' && streamRes.value.stream) {
+            setLiveStream({
+              reasoning: streamRes.value.stream.reasoning,
+              tools: streamRes.value.stream.tools,
+              reply: streamRes.value.stream.reply,
+              pending_approval: streamRes.value.stream.pending_approval ?? null,
+            });
+          } else {
+            setLiveStream(null);
+          }
+        });
+      }
+      hasConnectedOnce = true;
+    };
 
     const onStream = (e: MessageEvent) => {
       try {
@@ -253,6 +295,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       }
     };
 
+    es.addEventListener('connected', onConnected);
     es.addEventListener('session_stream', onStream);
     es.addEventListener('session_event', onSessionEvent);
     es.addEventListener('session_event_updated', onSessionEventUpdated);
@@ -335,22 +378,23 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     !currentModel?.inputModalities ||
     currentModel.inputModalities.length === 0 ||
     currentModel.inputModalities.includes('image');
-  const rawEfforts = currentModel?.supportedReasoningEfforts;
-  const efforts: string[] =
-    Array.isArray(rawEfforts) && rawEfforts.length > 0
-      ? rawEfforts
-          .map((item: unknown) =>
-            typeof item === 'string'
-              ? item
-              : String(
-                  (item as Record<string, unknown>)?.reasoningEffort ??
-                    (item as Record<string, unknown>)?.effort ??
-                    (item as Record<string, unknown>)?.id ??
-                    ''
-                )
-          )
-          .filter(Boolean)
-      : ['low', 'medium', 'high'];
+  const normalizeEfforts = (raw: unknown): string[] => {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    return raw
+      .map((item: unknown) =>
+        typeof item === 'string'
+          ? item
+          : String(
+              (item as Record<string, unknown>)?.reasoningEffort ??
+                (item as Record<string, unknown>)?.effort ??
+                (item as Record<string, unknown>)?.id ??
+                ''
+            )
+      )
+      .filter(Boolean);
+  };
+  const normalizedEfforts = normalizeEfforts(currentModel?.supportedReasoningEfforts);
+  const efforts: string[] = normalizedEfforts.length > 0 ? normalizedEfforts : ['low', 'medium', 'high'];
 
   const validSkills = (capabilities?.skills ?? []).filter((s) => s.name && s.name.trim().length > 0);
   const filteredSkills =
@@ -376,7 +420,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
   const applySkillSelection = (skillName: string) => {
     const replaced = draft.replace(/(?:^|\s)\$([a-zA-Z0-9_-]*)$/, (m) => {
-      const leadingSpace = m.startsWith(' ') ? ' ' : '';
+      const leadingSpace = /^\s/.test(m) ? m[0] : '';
       return `${leadingSpace}$${skillName} `;
     });
     onDraftChange(session.id, replaced);
@@ -409,7 +453,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       showFeedback('独立对话暂不支持卡片附件上传，请先一键转为任务卡片', 'error');
       return;
     }
-    setUploadingImage(true);
+    setUploadingImageBySession((prev) => ({ ...prev, [targetSessionId]: true }));
     try {
       const uploaded: Attachment[] = [];
       for (const file of validFiles) {
@@ -428,7 +472,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         showFeedback(`上传图片失败：${(err as Error).message}`, 'error');
       }
     } finally {
-      setUploadingImage(false);
+      setUploadingImageBySession((prev) => ({ ...prev, [targetSessionId]: false }));
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -447,7 +491,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   };
 
   const handleSend = async (confirmIntent = false) => {
-    if ((!draft.trim() && pendingImages.length === 0) || sending || uploadingImage) return;
+    const canSteer = Boolean(liveStream || session.status === 'running');
+    if ((!draft.trim() && pendingImages.length === 0) || (sending && !canSteer) || uploadingImage) return;
     if (pendingImages.length > 0 && !supportsImageInput) {
       showFeedback(`当前模型 ${modelId} 不支持图片输入，请切换支持图片的模型`, 'error');
       return;
@@ -455,17 +500,21 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     const targetSessionId = session.id;
     const textToSend = draft.trim();
     const imagesToSend = [...pendingImages];
-    setSending(true);
+    const skillsToSend = [...selectedSkills];
+    setSendingBySession((prev) => ({ ...prev, [targetSessionId]: true }));
     setFeedback(null);
     shouldAutoScrollRef.current = true;
     setShowScrollToBottom(false);
     onDraftChange(targetSessionId, '');
+    if (skillsToSend.length > 0) {
+      setSelectedSkills([]);
+    }
     if (imagesToSend.length > 0) {
       setPendingImagesBySession((prev) => ({ ...prev, [targetSessionId]: [] }));
     }
     try {
       const skillsPayload = validSkills
-        .filter((s) => selectedSkills.includes(s.name))
+        .filter((s) => skillsToSend.includes(s.name))
         .map((s) => ({ name: s.name, path: s.path }));
 
       const isReadOnlySend =
@@ -507,7 +556,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       }
       onRefreshAllRef.current();
     } catch (err) {
-      onDraftChange(targetSessionId, textToSend);
+      if (!(draftsRef.current[targetSessionId] ?? '').trim()) {
+        onDraftChange(targetSessionId, textToSend);
+      }
+      if (skillsToSend.length > 0 && activeSessionIdRef.current === targetSessionId) {
+        setSelectedSkills((prev) => (prev.length === 0 ? skillsToSend : prev));
+      }
       if (imagesToSend.length > 0) {
         setPendingImagesBySession((prev) => ({
           ...prev,
@@ -522,7 +576,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         }
       }
     } finally {
-      setSending(false);
+      setSendingBySession((prev) => ({ ...prev, [targetSessionId]: false }));
     }
   };
 
@@ -540,17 +594,22 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
   const handleForkFromEvent = async (eventId: string) => {
     if (forkingEventId) return;
+    const targetSessionId = session.id;
     setForkingEventId(eventId);
     try {
-      const res = await api.forkSession(session.id, {
+      const res = await api.forkSession(targetSessionId, {
         event_id: eventId,
         approval_mode: approvalMode,
       });
       await onRefreshAllRef.current();
-      onSelectSession?.(res.session);
-      showFeedback('已从此回复分叉新会话', 'info');
+      if (activeSessionIdRef.current === targetSessionId) {
+        onSelectSession?.(res.session);
+        showFeedback('已从此回复分叉新会话', 'info');
+      }
     } catch (err) {
-      showFeedback(`Fork 失败：${(err as Error).message}`, 'error');
+      if (activeSessionIdRef.current === targetSessionId) {
+        showFeedback(`Fork 失败：${(err as Error).message}`, 'error');
+      }
     } finally {
       setForkingEventId(null);
     }
@@ -572,11 +631,17 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     const nextOpen = !inspectorOpen;
     setInspectorOpen(nextOpen);
     if (nextOpen && session) {
+      const targetSessionId = session.id;
       try {
-        const res = await api.getSessionContext(session.id, approvalMode);
-        setContextInspection(res.context);
+        const res = await api.getSessionContext(targetSessionId, approvalMode);
+        if (activeSessionIdRef.current === targetSessionId) {
+          setContextInspection(res.context);
+        }
       } catch (err) {
-        showFeedback(`加载上下文检查器失败：${(err as Error).message}`, 'error');
+        if (activeSessionIdRef.current === targetSessionId) {
+          setInspectorOpen(false);
+          showFeedback(`加载上下文检查器失败：${(err as Error).message}`, 'error');
+        }
       }
     }
   };
@@ -862,8 +927,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               className="btn-secondary"
               style={{ minHeight: 28, fontSize: 12, padding: '0 8px' }}
               onClick={async () => {
-                await api.recoverSession(session.id);
-                onRefreshAll();
+                try {
+                  await api.recoverSession(session.id);
+                  onRefreshAll();
+                } catch (err) {
+                  showFeedback(`恢复会话失败：${(err as Error).message}`, 'error');
+                }
               }}
             >
               尝试恢复
@@ -988,11 +1057,11 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                       #{draftPayload.channel_id}
                       {draftPayload.recipient_name ? ` · ${draftPayload.recipient_name}` : ''}
                     </span>
-                    {draftPayload.permalink && (
+                    {draftPayload.permalink && /^https?:\/\//i.test(draftPayload.permalink) && (
                       <a
                         href={draftPayload.permalink}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noreferrer noopener"
                         style={{ display: 'inline-flex', alignItems: 'center', gap: 3, color: 'var(--color-primary)', textDecoration: 'none' }}
                       >
                         查看原线程 <ExternalLink size={11} />
@@ -1060,18 +1129,23 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                       disabled={busy || !currentText.trim()}
                       onClick={async () => {
                         if (busy || !currentText.trim()) return;
+                        const targetSessionId = session.id;
                         setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: true }));
                         try {
-                          const res = await api.confirmSlackReplyDraft(session.id, ev.id, currentText);
-                          setEvents((prev) => prev.map((x) => (x.id === res.event.id ? res.event : x)));
-                          if (res.ok) {
-                            showFeedback('已回复至 Slack', 'info');
-                          } else {
-                            showFeedback(`回复 Slack 失败：${res.error ?? '未知错误'}`, 'error');
+                          const res = await api.confirmSlackReplyDraft(targetSessionId, ev.id, currentText);
+                          if (activeSessionIdRef.current === targetSessionId) {
+                            setEvents((prev) => prev.map((x) => (x.id === res.event.id ? res.event : x)));
+                            if (res.ok) {
+                              showFeedback('已回复至 Slack', 'info');
+                            } else {
+                              showFeedback(`回复 Slack 失败：${res.error ?? '未知错误'}`, 'error');
+                            }
                           }
                           onRefreshAllRef.current();
                         } catch (err) {
-                          showFeedback(`回复 Slack 失败：${(err as Error).message}`, 'error');
+                          if (activeSessionIdRef.current === targetSessionId) {
+                            showFeedback(`回复 Slack 失败：${(err as Error).message}`, 'error');
+                          }
                         } finally {
                           setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: false }));
                         }
@@ -1092,14 +1166,19 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                       disabled={busy}
                       onClick={async () => {
                         if (busy) return;
+                        const targetSessionId = session.id;
                         setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: true }));
                         try {
-                          const res = await api.dismissSlackReplyDraft(session.id, ev.id);
-                          setEvents((prev) => prev.map((x) => (x.id === res.event.id ? res.event : x)));
-                          showFeedback('已取消本次 Slack 回复', 'info');
+                          const res = await api.dismissSlackReplyDraft(targetSessionId, ev.id);
+                          if (activeSessionIdRef.current === targetSessionId) {
+                            setEvents((prev) => prev.map((x) => (x.id === res.event.id ? res.event : x)));
+                            showFeedback('已取消本次 Slack 回复', 'info');
+                          }
                           onRefreshAllRef.current();
                         } catch (err) {
-                          showFeedback(`取消失败：${(err as Error).message}`, 'error');
+                          if (activeSessionIdRef.current === targetSessionId) {
+                            showFeedback(`取消失败：${(err as Error).message}`, 'error');
+                          }
                         } finally {
                           setReplyDraftBusy((prev) => ({ ...prev, [ev.id]: false }));
                         }
@@ -1192,7 +1271,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 </div>
               )}
               <div className="msg-agent-text">
-                <MarkdownView content={displayAgentText} />
+                <MarkdownView content={displayAgentText} allowFileCitations />
               </div>
               <div className="msg-agent-actions">
                 <button
@@ -1334,7 +1413,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             )}
             {liveStream?.reply && (
               <div className="msg-agent-text">
-                <MarkdownView content={formatAgentMessageForDisplay(liveStream.reply, true)} />
+                <MarkdownView content={formatAgentMessageForDisplay(liveStream.reply, true)} allowFileCitations />
               </div>
             )}
           </div>
@@ -1552,12 +1631,11 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 onChange={(e) => {
                   const nextM = e.target.value;
                   setModelId(nextM);
-                  const nextEfforts = availableModels.find((m) => m.id === nextM)?.supportedReasoningEfforts;
-                  if (Array.isArray(nextEfforts) && nextEfforts.length > 0) {
-                    const normalized = nextEfforts.map((x: unknown) =>
-                      typeof x === 'string' ? x : String((x as Record<string, unknown>)?.reasoningEffort ?? '')
-                    );
-                    if (!normalized.includes(effort) && normalized[0]) setEffort(normalized[0]);
+                  const normalized = normalizeEfforts(
+                    availableModels.find((m) => m.id === nextM)?.supportedReasoningEfforts
+                  );
+                  if (normalized.length > 0 && !normalized.includes(effort)) {
+                    setEffort(normalized[0]);
                   }
                 }}
               >
@@ -1622,9 +1700,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                   style={{ minHeight: 30, height: 30, padding: '0 10px', borderRadius: 999, fontSize: 12 }}
                   title="强制停止当前思考"
                   onClick={async () => {
-                    await api.interruptSession(session.id);
-                    setLiveStream(null);
-                    onRefreshAll();
+                    try {
+                      await api.interruptSession(session.id);
+                      setLiveStream(null);
+                      onRefreshAll();
+                    } catch (err) {
+                      showFeedback(`停止失败：${(err as Error).message}`, 'error');
+                    }
                   }}
                 >
                   <Square size={11} />
@@ -1634,7 +1716,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               <button
                 className="btn-dark"
                 style={{ minHeight: 30, height: 30, padding: '0 12px', borderRadius: 999, fontSize: 12 }}
-                disabled={sending || uploadingImage || (!draft.trim() && pendingImages.length === 0)}
+                disabled={(sending && !isRunning) || uploadingImage || (!draft.trim() && pendingImages.length === 0)}
                 onClick={() => handleSend(false)}
               >
                 <Send size={13} />

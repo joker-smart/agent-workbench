@@ -89,7 +89,20 @@ export class CodexAppServerProvider extends EventEmitter {
     if (!this.simulationEnabled) throw new Error('Codex App Server 未连接，请刷新连接后重试，未发送消息');
   }
 
+  private probePromise: Promise<ProviderCapabilities> | null = null;
+  private transportInitialized = false;
+
   public async connectAndProbe(cwd = process.cwd()): Promise<ProviderCapabilities> {
+    if (this.probePromise) {
+      return this.probePromise;
+    }
+    this.probePromise = this.connectAndProbeInternal(cwd).finally(() => {
+      this.probePromise = null;
+    });
+    return this.probePromise;
+  }
+
+  private async connectAndProbeInternal(cwd = process.cwd()): Promise<ProviderCapabilities> {
     if (this.simulationEnabled) {
       this.capabilities = {
         connected: true,
@@ -125,13 +138,18 @@ export class CodexAppServerProvider extends EventEmitter {
           await this.spawnStdioProcess(cwd);
         }
       }
-      const initResult = (await this.sendRpc('initialize', {
-        clientInfo: { name: 'agent-workbench', version: '0.1.0' },
-        capabilities: { experimentalApi: true },
-      })) as Record<string, unknown>;
+      let providerVersion = this.capabilities.providerVersion || 'codex-app-server';
+      if (!this.transportInitialized) {
+        const initResult = (await this.sendRpc('initialize', {
+          clientInfo: { name: 'agent-workbench', version: '0.1.0' },
+          capabilities: { experimentalApi: true },
+        })) as Record<string, unknown>;
 
-      // Send initialized notification
-      this.sendNotification('initialized', {});
+        // Send initialized notification
+        this.sendNotification('initialized', {});
+        this.transportInitialized = true;
+        providerVersion = String((initResult?.serverInfo as Record<string, unknown>)?.version ?? 'codex-app-server');
+      }
 
       // Keep `this.loadedThreads` strictly for threads subscribed on THIS transport connection;
       // daemon-wide `thread/loaded/list` threads still require `thread/resume` on a fresh WS connection
@@ -193,7 +211,7 @@ export class CodexAppServerProvider extends EventEmitter {
       this.capabilities = {
         connected: true,
         mode: 'live',
-        providerVersion: String((initResult?.serverInfo as Record<string, unknown>)?.version ?? 'codex-app-server'),
+        providerVersion,
         protocolVersion: 'v2',
         models,
         skills,
@@ -350,7 +368,7 @@ export class CodexAppServerProvider extends EventEmitter {
 
   public async interruptTurn(threadId: string, turnId?: string): Promise<void> {
     if (this.capabilities.mode !== 'live' || !this.isTransportConnected()) return;
-    const tid = turnId ?? this.activeTurnByThread.get(threadId);
+    const tid = (turnId || undefined) ?? this.activeTurnByThread.get(threadId);
     const prevCleanup = this.activeTurnCleanupByThread.get(threadId);
     if (prevCleanup) {
       prevCleanup();
@@ -360,7 +378,9 @@ export class CodexAppServerProvider extends EventEmitter {
     } catch {
       // ignore if turn already finished
     } finally {
-      this.activeTurnByThread.delete(threadId);
+      if (tid && this.activeTurnByThread.get(threadId) === tid) {
+        this.activeTurnByThread.delete(threadId);
+      }
     }
   }
 
@@ -564,6 +584,14 @@ export class CodexAppServerProvider extends EventEmitter {
         sandbox: sandboxPolicy,
       })) as { turn?: { id: string } };
       const turnId = res?.turn?.id ?? `turn-${Date.now()}`;
+      if (finished) {
+        // Turn was interrupted/cleaned up while turn/start RPC was in-flight: do not overwrite newer turns,
+        // and best-effort interrupt this orphan turn on Codex App Server.
+        if (res?.turn?.id && this.isTransportConnected()) {
+          void this.sendRpc('turn/interrupt', { threadId: activeThreadId, turnId: res.turn.id }, 3000).catch(() => {});
+        }
+        return { turnId };
+      }
       currentTurnId = turnId;
       this.activeTurnByThread.set(activeThreadId, turnId);
       params.onTurnId?.(turnId);
@@ -647,7 +675,9 @@ export class CodexAppServerProvider extends EventEmitter {
       });
 
       let currentTurnId: string | undefined;
-      const onNotif = (msg: JsonRpcResponse) => {
+      let turnStarted = false;
+      const earlyNotifications: JsonRpcResponse[] = [];
+      const processNotif = (msg: JsonRpcResponse) => {
         const method = msg.method ?? '';
         const p = (msg.params ?? {}) as Record<string, unknown>;
         const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
@@ -683,6 +713,13 @@ export class CodexAppServerProvider extends EventEmitter {
           doneResolve();
         }
       };
+      const onNotif = (msg: JsonRpcResponse) => {
+        if (!turnStarted) {
+          earlyNotifications.push(msg);
+          return;
+        }
+        processNotif(msg);
+      };
 
       const onServerRequest = (req: { requestId: number | string; method: string; params: Record<string, unknown> }) => {
         const reqThreadId = String(req.params?.threadId ?? (req.params?.turn as Record<string, unknown>)?.threadId ?? '');
@@ -717,6 +754,11 @@ export class CodexAppServerProvider extends EventEmitter {
         })) as { turn?: { id: string } };
 
         currentTurnId = res?.turn?.id;
+        turnStarted = true;
+        for (const buffered of earlyNotifications) {
+          processNotif(buffered);
+        }
+        earlyNotifications.length = 0;
         const timeoutMs = params.timeoutMs ?? 90_000;
         // Wait up to timeoutMs (default 90s) for turn/completed
         await Promise.race([
@@ -780,8 +822,12 @@ export class CodexAppServerProvider extends EventEmitter {
     };
   }
 
-  public respondToServerRequest(requestId: number | string, result: Record<string, unknown>): void {
-    this.writeRawJson(JSON.stringify({ jsonrpc: '2.0', id: requestId, result }));
+  public respondToServerRequest(requestId: number | string, result: Record<string, unknown>): boolean | void {
+    const written = this.writeRawJson(JSON.stringify({ jsonrpc: '2.0', id: requestId, result }));
+    if (!written && this.capabilities.mode !== 'live') {
+      return true;
+    }
+    return written;
   }
 
   public async subscribeThread(threadId: string, cwd = process.cwd()): Promise<boolean> {
@@ -936,7 +982,9 @@ export class CodexAppServerProvider extends EventEmitter {
     let finished = false;
     let lastActivityAt = Date.now();
     let pollInFlight = false;
-    const targetTurnId = params.turnId ?? null;
+    let consecutiveStalePolls = 0;
+    const MAX_CONSECUTIVE_STALE_POLLS = 8;
+    let targetTurnId = params.turnId ?? null;
     if (targetTurnId) {
       this.activeTurnByThread.set(activeThreadId, targetTurnId);
     }
@@ -951,8 +999,28 @@ export class CodexAppServerProvider extends EventEmitter {
       pollInFlight = true;
       void this.readThreadState(activeThreadId, params.cwd ?? process.cwd())
         .then((st) => {
-          if (finished || !st.ok) return;
-          if (st.latestTurnId && targetTurnId && st.latestTurnId !== targetTurnId) return;
+          if (finished) return;
+          if (!st.ok || st.latestTurnStatus === 'unknown') {
+            consecutiveStalePolls += 1;
+            if (consecutiveStalePolls >= MAX_CONSECUTIVE_STALE_POLLS) {
+              cleanup();
+              params.onError('重连监听超时：未能获取到 Codex 线程运行状态');
+            }
+            return;
+          }
+          if (st.latestTurnId && targetTurnId && st.latestTurnId !== targetTurnId) {
+            consecutiveStalePolls += 1;
+            if (consecutiveStalePolls >= MAX_CONSECUTIVE_STALE_POLLS) {
+              cleanup();
+              params.onError('重连监听超时：原回合已被新回合取代');
+            }
+            return;
+          }
+          consecutiveStalePolls = 0;
+          if (!targetTurnId && st.latestTurnId) {
+            targetTurnId = st.latestTurnId;
+            this.activeTurnByThread.set(activeThreadId, targetTurnId);
+          }
           if (st.latestAgentText && st.latestAgentText.length > collected.length) {
             const delta = st.latestAgentText.startsWith(collected)
               ? st.latestAgentText.slice(collected.length)
@@ -976,7 +1044,11 @@ export class CodexAppServerProvider extends EventEmitter {
           }
         })
         .catch(() => {
-          // ignore transient poll errors
+          consecutiveStalePolls += 1;
+          if (consecutiveStalePolls >= MAX_CONSECUTIVE_STALE_POLLS && !finished) {
+            cleanup();
+            params.onError('重连轮询持续失败：已中止监听');
+          }
         })
         .finally(() => {
           pollInFlight = false;
@@ -1008,8 +1080,13 @@ export class CodexAppServerProvider extends EventEmitter {
       const msgThreadId = String(p.threadId ?? (p.turn as Record<string, unknown>)?.threadId ?? '');
       if (msgThreadId && msgThreadId !== activeThreadId) return;
       const msgTurnId = String(p.turnId ?? (p.turn as Record<string, unknown>)?.id ?? '');
+      if (!targetTurnId && msgTurnId) {
+        targetTurnId = msgTurnId;
+        this.activeTurnByThread.set(activeThreadId, targetTurnId);
+      }
       if (targetTurnId && msgTurnId && msgTurnId !== targetTurnId) return;
       lastActivityAt = Date.now();
+      consecutiveStalePolls = 0;
 
       const method = msg.method ?? '';
       if (
@@ -1022,7 +1099,13 @@ export class CodexAppServerProvider extends EventEmitter {
       } else if (method === 'item/started') {
         const item = (p.item ?? {}) as Record<string, unknown>;
         const itemType = String(item.type ?? '');
-        if (itemType === 'commandExecution' || itemType === 'localShellCall') {
+        if (itemType === 'agentMessage') {
+          if (collected.trim() && !collected.endsWith('\n\n')) {
+            const sep = collected.endsWith('\n') ? '\n' : '\n\n';
+            collected += sep;
+            params.onAgentDelta(sep);
+          }
+        } else if (itemType === 'commandExecution' || itemType === 'localShellCall') {
           params.onToolActivity(`执行命令：${String(item.command ?? item.cmd ?? '执行命令').slice(0, 100)}`);
         } else if (itemType === 'fileChange') {
           params.onToolActivity('修改文件');
@@ -1156,7 +1239,7 @@ export class CodexAppServerProvider extends EventEmitter {
         child.kill('SIGTERM');
         const killTimer = setTimeout(() => {
           try {
-            if (!child.killed) child.kill('SIGKILL');
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
           } catch {
             // ignore
           }
@@ -1166,6 +1249,7 @@ export class CodexAppServerProvider extends EventEmitter {
         // ignore
       }
     }
+    this.transportInitialized = false;
     this.loadedThreads.clear();
     this.activeTurnByThread.clear();
     this.capabilities.connected = false;
@@ -1180,6 +1264,13 @@ export class CodexAppServerProvider extends EventEmitter {
     if (hadTransport && !(options?.graceful && wasPersistentWs)) {
       this.emit('exit', null);
     }
+    for (const cleanupFn of Array.from(this.activeTurnCleanupByThread.values())) {
+      try {
+        cleanupFn();
+      } catch {
+        // ignore cleanup error
+      }
+    }
     this.activeTurnCleanupByThread.clear();
   }
 
@@ -1187,42 +1278,57 @@ export class CodexAppServerProvider extends EventEmitter {
   private spawnPromise: Promise<void> | null = null;
 
   private writeRawJson(payload: string): boolean {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(payload);
-      return true;
-    }
-    if (this.proc && this.proc.stdin?.writable) {
-      this.proc.stdin.write(`${payload}\n`);
-      return true;
+    try {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(payload);
+        return true;
+      }
+      if (this.proc && this.proc.stdin?.writable) {
+        this.proc.stdin.write(`${payload}\n`);
+        return true;
+      }
+    } catch {
+      return false;
     }
     return false;
   }
 
   private handleIncomingJsonLine(line: string): void {
     if (!line.trim()) return;
+    let msg: JsonRpcResponse;
     try {
-      const msg = JSON.parse(line) as JsonRpcResponse;
-      if (msg.id !== undefined && !msg.method && this.pending.has(msg.id)) {
-        const waiter = this.pending.get(msg.id)!;
-        this.pending.delete(msg.id);
-        clearTimeout(waiter.timer);
-        if (msg.error) {
-          waiter.reject(new Error(msg.error.message));
-        } else {
-          waiter.resolve(msg.result);
-        }
-      } else if (msg.id !== undefined && msg.method) {
-        // Server-initiated JSON-RPC request (e.g. commandExecution/requestApproval, fileChange/requestApproval)
+      msg = JSON.parse(line) as JsonRpcResponse;
+    } catch {
+      // ignore non-JSON stderr/stdout banner lines
+      return;
+    }
+
+    if (msg.id !== undefined && !msg.method && this.pending.has(msg.id)) {
+      const waiter = this.pending.get(msg.id)!;
+      this.pending.delete(msg.id);
+      clearTimeout(waiter.timer);
+      if (msg.error) {
+        waiter.reject(new Error(msg.error.message));
+      } else {
+        waiter.resolve(msg.result);
+      }
+    } else if (msg.id !== undefined && msg.method) {
+      // Server-initiated JSON-RPC request (e.g. commandExecution/requestApproval, fileChange/requestApproval)
+      try {
         this.emit('server_request', {
           requestId: msg.id,
           method: msg.method,
           params: msg.params ?? {},
         });
-      } else if (msg.method) {
-        this.emit('notification', msg);
+      } catch (err) {
+        console.error('[codex-provider] server_request listener error:', err);
       }
-    } catch {
-      // ignore non-JSON stderr/stdout banner lines
+    } else if (msg.method) {
+      try {
+        this.emit('notification', msg);
+      } catch (err) {
+        console.error('[codex-provider] notification listener error:', err);
+      }
     }
   }
 
@@ -1260,6 +1366,10 @@ export class CodexAppServerProvider extends EventEmitter {
       stdio: ['ignore', logFd, logFd],
       env: { ...process.env },
     });
+    let spawnErr: Error | null = null;
+    daemon.once('error', (err) => {
+      spawnErr = err;
+    });
     daemon.unref();
     if (typeof logFd === 'number') {
       try {
@@ -1278,8 +1388,14 @@ export class CodexAppServerProvider extends EventEmitter {
 
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
+      if (spawnErr) {
+        throw new Error(`启动 Codex 守护进程失败：${(spawnErr as Error).message}`);
+      }
       if (await this.isDaemonReady(wsUrl)) return;
       await new Promise((r) => setTimeout(r, 150));
+    }
+    if (spawnErr) {
+      throw new Error(`启动 Codex 守护进程失败：${(spawnErr as Error).message}`);
     }
     throw new Error(`Codex 独立守护进程启动超时（${wsUrl}）`);
   }
@@ -1319,6 +1435,7 @@ export class CodexAppServerProvider extends EventEmitter {
       socket.addEventListener('close', () => {
         if (this.ws !== socket) return;
         this.ws = null;
+        this.transportInitialized = false;
         this.loadedThreads.clear();
         this.activeTurnByThread.clear();
         this.capabilities.connected = false;
@@ -1390,6 +1507,7 @@ export class CodexAppServerProvider extends EventEmitter {
           return;
         }
         this.proc = null;
+        this.transportInitialized = false;
         if (this.rl === rl) {
           try {
             rl.close();

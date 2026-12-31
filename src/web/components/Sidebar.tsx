@@ -130,6 +130,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="session-row-actions"
             style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             {!isArchivedRow && (
               <button
@@ -177,7 +178,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               对话
             </span>
           )}
-          {(sess.permission_mode === 'read_only' || sess.session_kind === 'review' || sess.session_kind === 'question') && (
+          {(sess.permission_mode === 'read_only' || sess.session_kind === 'verify' || sess.session_kind === 'question') && (
             <span style={{ fontSize: 10, padding: '1px 4px', borderRadius: 4, background: '#EFF6FF', color: '#1D4ED8', marginRight: 4 }}>
               只读
             </span>

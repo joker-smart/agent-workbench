@@ -84,16 +84,23 @@ export class PrStatusService {
         status: ['planned', 'in_progress', 'pending_review', 'blocked'],
       });
       for (const card of activeCards) {
-        const prUrl = card.source_refs.find((s) => s.url && PR_URL_REGEX.test(s.url))?.url;
-        if (!prUrl) continue;
-        try {
-          const snap = await this.syncCardPrStatus(card.id, {
-            prUrl,
-            customFetcher: opts?.customFetcher,
-          });
-          snapshots.push(snap);
-        } catch {
-          failed++;
+        const prUrls = Array.from(
+          new Set(
+            card.source_refs
+              .map((s) => (s.url && PR_URL_REGEX.test(s.url) ? s.url.trim() : null))
+              .filter((u): u is string => Boolean(u))
+          )
+        );
+        for (const prUrl of prUrls) {
+          try {
+            const snap = await this.syncCardPrStatus(card.id, {
+              prUrl,
+              customFetcher: opts?.customFetcher,
+            });
+            snapshots.push(snap);
+          } catch {
+            failed++;
+          }
         }
       }
       return { synced: snapshots.length, failed, snapshots };
@@ -120,13 +127,14 @@ export class PrStatusService {
     const card = this.cardService.getCard(cardId);
     if (!card) throw new Error(`卡片不存在：${cardId}`);
 
-    const prUrl =
+    const rawPrUrl =
       opts?.prUrl?.trim() ||
       card.source_refs.find((s) => s.url && PR_URL_REGEX.test(s.url))?.url ||
       null;
-    if (!prUrl) {
+    if (!rawPrUrl) {
       throw new Error('当前卡片未关联有效的 PR 链接');
     }
+    const prUrl = validateSafePrUrl(rawPrUrl);
 
     const raw = opts?.customFetcher
       ? await opts.customFetcher(prUrl)
@@ -238,7 +246,9 @@ export function evaluatePrStatusAgainstCommit(
   let checksSummary = '暂无 CI 检查记录';
   if (relevantChecks.length > 0) {
     const failed = relevantChecks.filter((c) =>
-      ['failure', 'timed_out', 'cancelled', 'action_required'].includes(String(c.conclusion ?? '').toLowerCase())
+      ['failure', 'timed_out', 'cancelled', 'action_required', 'error', 'startup_failure'].includes(
+        String(c.conclusion ?? '').toLowerCase()
+      )
     );
     const pending = relevantChecks.filter(
       (c) => String(c.status ?? '').toLowerCase() !== 'completed'
@@ -358,18 +368,68 @@ function execFileAsync(cmd: string, args: string[], cwd: string): Promise<string
   });
 }
 
+const SAFE_REPO_SEGMENT_REGEX = /^[a-zA-Z0-9._-]+$/;
+
+export function validateSafePrUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('-') || /[\s\r\n\0]/.test(trimmed)) {
+    throw new Error('非法的 PR 链接格式');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('非法的 PR 链接：无法解析为有效 URL');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('非法的 PR 链接协议：仅允许 http/https');
+  }
+  if (!PR_URL_REGEX.test(trimmed)) {
+    throw new Error('非法的 PR 链接：仅支持有效的 GitHub/GitLab Pull Request 或 Merge Request 链接');
+  }
+  return trimmed;
+}
+
+export function parseGithubOwnerRepo(prUrl: string): { owner: string; repo: string; number: string } | null {
+  try {
+    const parsed = new URL(prUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.hostname.toLowerCase() !== 'github.com') return null;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length < 4 || segments[2].toLowerCase() !== 'pull' || !/^\d+$/.test(segments[3])) {
+      return null;
+    }
+    const [owner, repo, , num] = segments;
+    if (
+      !SAFE_REPO_SEGMENT_REGEX.test(owner) ||
+      !SAFE_REPO_SEGMENT_REGEX.test(repo) ||
+      owner === '.' ||
+      owner === '..' ||
+      repo === '.' ||
+      repo === '..'
+    ) {
+      return null;
+    }
+    return { owner, repo, number: num };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchGithubPrStatusViaGh(prUrl: string, cwd: string): Promise<RawGithubPrStatus> {
   if (process.env.VITEST || process.env.NODE_ENV === 'test') {
     throw new Error('测试模式下请提供 customFetcher');
   }
+  const safePrUrl = validateSafePrUrl(prUrl);
   const rawJson = await execFileAsync(
     'gh',
     [
       'pr',
       'view',
-      prUrl,
       '--json',
       'state,headRefOid,baseRefOid,mergeable,mergedAt,mergeCommit,reviews,statusCheckRollup',
+      '--',
+      safePrUrl,
     ],
     cwd
   );
@@ -387,10 +447,10 @@ async function fetchGithubPrStatusViaGh(prUrl: string, cwd: string): Promise<Raw
   // P1 #6 & Round 3 Fix: Fetch real GitHub Deployments & latest status; mark deployments_error on failure so status is 'unknown'
   let deployments: NonNullable<RawGithubPrStatus['deployments']> | null = [];
   let deploymentsError: string | null = null;
-  const ghMatch = prUrl.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/\d+/i);
+  const ghRepo = parseGithubOwnerRepo(safePrUrl);
   const deploySha = parsed.mergeCommit?.oid || parsed.headRefOid;
-  if (ghMatch && deploySha) {
-    const [, owner, repo] = ghMatch;
+  if (ghRepo && deploySha) {
+    const { owner, repo } = ghRepo;
     try {
       const depsRaw = await execFileAsync(
         'gh',
@@ -453,12 +513,26 @@ async function fetchGithubPrStatusViaGh(prUrl: string, cwd: string): Promise<Raw
       author: r.author?.login ?? 'unknown',
       commit_oid: r.commit?.oid ?? null,
     })),
-    checks: (parsed.statusCheckRollup ?? []).map((c) => ({
-      name: c.name ?? c.context ?? 'check',
-      status: c.status ? c.status.toLowerCase() : c.state ? 'completed' : 'pending',
-      conclusion: c.conclusion ? c.conclusion.toLowerCase() : c.state ? c.state.toLowerCase() : null,
-      head_sha: parsed.headRefOid ?? null,
-    })),
+    checks: (parsed.statusCheckRollup ?? []).map((c) => {
+      const stateLower = c.state ? c.state.toLowerCase() : null;
+      const isPendingStatusContext = !c.status && (stateLower === 'pending' || stateLower === 'expected');
+      return {
+        name: c.name ?? c.context ?? 'check',
+        status: c.status
+          ? c.status.toLowerCase()
+          : isPendingStatusContext
+            ? 'pending'
+            : stateLower
+              ? 'completed'
+              : 'pending',
+        conclusion: c.conclusion
+          ? c.conclusion.toLowerCase()
+          : isPendingStatusContext
+            ? null
+            : stateLower,
+        head_sha: parsed.headRefOid ?? null,
+      };
+    }),
     deployments,
     deployments_error: deploymentsError,
   };

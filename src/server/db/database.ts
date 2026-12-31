@@ -5,11 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { nowUtcIso } from '../../shared/time.js';
 import { DEFAULT_AUTO_TRANSITIONS, DEFAULT_BOARD_COLUMNS } from '../../shared/state-machine.js';
+import { KeychainService } from '../services/keychain.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 export class WorkbenchDatabase {
   public readonly db: DatabaseSync;
@@ -17,7 +18,7 @@ export class WorkbenchDatabase {
   public readonly backupsDir: string;
   private txDepth = 0;
 
-  constructor(dbPath: string, backupsDir: string) {
+  constructor(dbPath: string, backupsDir: string, options?: { migrateSecretsToKeychain?: boolean }) {
     this.dbPath = dbPath;
     this.backupsDir = backupsDir;
 
@@ -37,11 +38,11 @@ export class WorkbenchDatabase {
       throw new Error(`SQLite 数据库完整性检查失败：${integrity?.integrity_check ?? 'unknown'}`);
     }
 
-    this.runMigrations(existedBefore);
+    this.runMigrations(existedBefore, options?.migrateSecretsToKeychain ?? true);
     this.seedDefaults();
   }
 
-  private runMigrations(existedBefore: boolean): void {
+  private runMigrations(existedBefore: boolean, migrateSecretsToKeychain = true): void {
     const hasMigrationsTable = this.db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
       .get();
@@ -57,10 +58,9 @@ export class WorkbenchDatabase {
     }
 
     if (existedBefore) {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       const snapName = `pre-migration-v${currentVersion}-to-v${CURRENT_SCHEMA_VERSION}-${Date.now()}.sqlite3`;
       const snapPath = path.join(this.backupsDir, snapName);
-      fs.copyFileSync(this.dbPath, snapPath);
+      this.db.exec(`VACUUM INTO '${snapPath.replace(/'/g, "''")}';`);
     }
 
     const schemaPath = this.resolveSchemaPath();
@@ -193,11 +193,76 @@ export class WorkbenchDatabase {
         }
       }
 
+      // Upgrade to v7:
+      // 1) add approval_mode to agent_sessions
+      // 2) composite PK (source, replay_id) on webhook_receipts
+      // 3) hash api_key in api_usage_snapshots (never store plaintext secrets in SQLite)
+      if (currentVersion > 0 && currentVersion < 7) {
+        const sessCols = this.db.prepare('PRAGMA table_info(agent_sessions)').all() as Array<{ name: string }>;
+        if (!sessCols.some((c) => c.name === 'approval_mode')) {
+          this.db.exec('ALTER TABLE agent_sessions ADD COLUMN approval_mode TEXT;');
+        }
+
+        const whCols = this.db.prepare('PRAGMA table_info(webhook_receipts)').all() as Array<{ name: string; pk: number }>;
+        const whPkCount = whCols.filter((c) => c.pk > 0).length;
+        if (whCols.length > 0 && whPkCount < 2) {
+          this.db.exec(`
+            CREATE TABLE webhook_receipts_v7 (
+              replay_id TEXT NOT NULL,
+              source TEXT NOT NULL,
+              received_at TEXT NOT NULL,
+              payload_hash TEXT NOT NULL,
+              PRIMARY KEY (source, replay_id)
+            );
+            INSERT OR IGNORE INTO webhook_receipts_v7 (replay_id, source, received_at, payload_hash)
+            SELECT replay_id, source, received_at, payload_hash FROM webhook_receipts;
+            DROP TABLE webhook_receipts;
+            ALTER TABLE webhook_receipts_v7 RENAME TO webhook_receipts;
+          `);
+        }
+
+        const usageCols = this.db.prepare('PRAGMA table_info(api_usage_snapshots)').all() as Array<{ name: string }>;
+        const usageColNames = new Set(usageCols.map((c) => c.name));
+        if (usageColNames.has('api_key') && !usageColNames.has('api_key_hash')) {
+          const oldRows = this.db
+            .prepare('SELECT id, api_key, payload, fetched_at FROM api_usage_snapshots')
+            .all() as Array<{ id: number; api_key: string; payload: string; fetched_at: string }>;
+          this.db.exec(`
+            CREATE TABLE api_usage_snapshots_v7 (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              api_key_hash TEXT NOT NULL UNIQUE,
+              credential_ref TEXT,
+              payload TEXT NOT NULL,
+              fetched_at TEXT NOT NULL
+            );
+          `);
+          const insertStmt = this.db.prepare(
+            'INSERT OR IGNORE INTO api_usage_snapshots_v7 (id, api_key_hash, credential_ref, payload, fetched_at) VALUES (?, ?, ?, ?, ?)'
+          );
+          const keychain = migrateSecretsToKeychain ? new KeychainService() : null;
+          for (const r of oldRows) {
+            const rawKey = String(r.api_key ?? '').trim();
+            const hash = crypto.createHash('sha256').update(rawKey).digest('hex');
+            const credRef = `workbench:usage_api_key:${hash.slice(0, 16)}`;
+            if (keychain && rawKey) {
+              try {
+                keychain.setSecret(credRef, rawKey);
+              } catch {
+                // ignore keychain errors during migration
+              }
+            }
+            insertStmt.run(r.id, hash, credRef, r.payload, r.fetched_at);
+          }
+          this.db.exec('DROP TABLE api_usage_snapshots;');
+          this.db.exec('ALTER TABLE api_usage_snapshots_v7 RENAME TO api_usage_snapshots;');
+        }
+      }
+
       this.db
         .prepare(
           'INSERT OR REPLACE INTO schema_migrations (version, name, applied_at, checksum) VALUES (?, ?, ?, ?)'
         )
-        .run(CURRENT_SCHEMA_VERSION, 'v6_pr_status_workflows_and_knowledge_drafts', nowUtcIso(), checksum);
+        .run(CURRENT_SCHEMA_VERSION, 'v7_security_and_consistency_hardening', nowUtcIso(), checksum);
       this.db.exec('COMMIT;');
       if (needsFkOff) {
         this.db.exec('PRAGMA foreign_keys = ON;');

@@ -32,13 +32,27 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   const boardService = new BoardService(wbDb, keychain);
   const cardService = new CardService(wbDb, boardService);
   const worktreeService = new WorktreeService(config, () => {
-    const homeDir = path.resolve(os.homedir());
-    return boardService
-      .getRepoIndex()
-      .map((r) => r.path.trim())
-      .filter(Boolean)
-      .map((p) => path.resolve(p))
-      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+    let realHomeDir: string;
+    try {
+      realHomeDir = fs.realpathSync(os.homedir());
+    } catch {
+      realHomeDir = path.resolve(os.homedir());
+    }
+    const validated: string[] = [];
+    for (const r of boardService.getRepoIndex()) {
+      const raw = typeof r?.path === 'string' ? r.path.trim() : '';
+      if (!raw) continue;
+      try {
+        const real = fs.realpathSync(path.resolve(raw));
+        // Strictly inside $HOME (never $HOME itself or symlinks pointing outside $HOME) and must be a Git repo
+        if (real !== realHomeDir && real.startsWith(`${realHomeDir}${path.sep}`) && fs.existsSync(path.join(real, '.git'))) {
+          validated.push(real);
+        }
+      } catch {
+        // skip non-existent or unreadable paths
+      }
+    }
+    return validated;
   });
   const codexProvider = new CodexAppServerProvider();
   const sessionService = new SessionService(wbDb, cardService, boardService, worktreeService, codexProvider);
@@ -46,7 +60,7 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
     slackService.enableDefaultCodeCollector();
   }
-  const usageService = new UsageService(wbDb);
+  const usageService = new UsageService(wbDb, fetch, keychain);
   const webhookService = new WebhookService(wbDb, config);
   const prStatusService = new PrStatusService(wbDb, cardService);
   const workflowService = new WorkflowService(wbDb);
@@ -104,8 +118,22 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
         try {
           const parsedOrigin = new URL(origin);
           const oh = parsedOrigin.hostname.toLowerCase();
-          if (oh !== '127.0.0.1' && oh !== 'localhost' && oh !== '::1' && oh !== '[::1]') {
+          const protoOk = parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:';
+          if (!protoOk || (oh !== '127.0.0.1' && oh !== 'localhost' && oh !== '::1' && oh !== '[::1]')) {
             res.status(403).json({ error: '禁止跨站 Origin 访问本地工作台 API' });
+            return;
+          }
+          const hostPort = rawHost.startsWith('[')
+            ? rawHost.slice(rawHost.indexOf(']') + 1).replace(/^:/, '')
+            : rawHost.includes(':')
+              ? rawHost.split(':')[1]
+              : '';
+          const originPort = parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? '443' : '80');
+          const allowedPorts = new Set(
+            [hostPort, String(config.port), '5173', process.env.WORKBENCH_DEV_PORT ?? ''].filter(Boolean)
+          );
+          if (allowedPorts.size > 0 && !allowedPorts.has(originPort)) {
+            res.status(403).json({ error: '禁止跨端口 Origin 访问本地工作台 API' });
             return;
           }
         } catch {
@@ -148,6 +176,14 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
     }
     if (err instanceof PathSecurityError) {
       res.status(403).json({ error: err.message, code: 'PATH_SECURITY_ERROR' });
+      return;
+    }
+    if (
+      err &&
+      typeof err === 'object' &&
+      ((err as { type?: string }).type === 'entity.too.large' || (err as { status?: number }).status === 413)
+    ) {
+      res.status(413).json({ error: '请求体超过 5MB 大小限制', code: 'PAYLOAD_TOO_LARGE' });
       return;
     }
     if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {

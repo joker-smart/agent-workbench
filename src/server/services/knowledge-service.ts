@@ -6,6 +6,7 @@ import { WorkbenchDatabase } from '../db/database.js';
 import type { KnowledgeDraft, SourceRef } from '../../shared/types.js';
 import { nowUtcIso } from '../../shared/time.js';
 import { CardService } from './card-service.js';
+import { redactSensitivePatterns } from './redaction.js';
 
 /**
  * Feature 13: Extract structured project knowledge drafts from completed tasks
@@ -173,25 +174,64 @@ export class KnowledgeService {
 
     const finalMarkdown = redactKnowledgeText(opts.editedMarkdown ?? existing.markdown_body);
     let publishedPath: string | null = null;
-    if (opts.targetPath && opts.targetPath.trim()) {
-      const safePath = assertPathInsideAllowedRoots(opts.targetPath.trim(), this.config.allowedRoots);
-      if (fs.existsSync(safePath) && opts.overwrite !== true) {
-        throw new Error(`目标文件已存在，为防止覆盖已有文档已中止发布（如需覆盖请明确确认 overwrite）：${safePath}`);
-      }
-      fs.mkdirSync(path.dirname(safePath), { recursive: true });
-      fs.writeFileSync(safePath, finalMarkdown, 'utf8');
-      publishedPath = safePath;
+    const targetPathTrimmed = opts.targetPath?.trim();
+    if (targetPathTrimmed) {
+      publishedPath = assertPathInsideAllowedRoots(targetPathTrimmed, this.config.allowedRoots);
     }
 
     const now = nowUtcIso();
-    this.wbDb.db
-      .prepare(
-        `UPDATE knowledge_drafts SET
-          status = 'published', markdown_body = ?, confirmed_by = ?, published_at = ?,
-          published_path = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(finalMarkdown, opts.confirmedBy ?? '我', now, publishedPath, now, draftId);
+    // Atomically claim the draft in SQLite first to prevent concurrent double-publish races
+    const claimed = this.wbDb.transaction(() => {
+      const current = this.getDraft(draftId);
+      if (!current) throw new Error(`知识草稿不存在：${draftId}`);
+      if (current.status === 'published') return { alreadyPublished: true, draft: current };
+      if (current.status === 'dismissed') throw new Error('该知识草稿已废弃，无法发布');
+      const res = this.wbDb.db
+        .prepare(
+          `UPDATE knowledge_drafts SET
+            status = 'published', markdown_body = ?, confirmed_by = ?, published_at = ?,
+            published_path = ?, updated_at = ?
+           WHERE id = ? AND status = 'draft'`
+        )
+        .run(finalMarkdown, opts.confirmedBy ?? '我', now, publishedPath, now, draftId);
+      if (Number(res.changes) === 0) {
+        const latest = this.getDraft(draftId);
+        if (latest?.status === 'published') return { alreadyPublished: true, draft: latest };
+        throw new Error('知识草稿状态已变更，发布中止');
+      }
+      return { alreadyPublished: false, draft: this.getDraft(draftId)! };
+    });
+
+    if (claimed.alreadyPublished) {
+      return { draft: claimed.draft, alreadyPublished: true };
+    }
+
+    if (publishedPath) {
+      try {
+        fs.mkdirSync(path.dirname(publishedPath), { recursive: true });
+        if (opts.overwrite === true) {
+          const tmpFile = `${publishedPath}.tmp-${process.pid}-${Date.now()}`;
+          fs.writeFileSync(tmpFile, finalMarkdown, 'utf8');
+          fs.renameSync(tmpFile, publishedPath);
+        } else {
+          fs.writeFileSync(publishedPath, finalMarkdown, { encoding: 'utf8', flag: 'wx' });
+        }
+      } catch (err) {
+        // Roll back draft status if file write fails (e.g., EEXIST)
+        this.wbDb.db
+          .prepare(
+            `UPDATE knowledge_drafts SET
+              status = 'draft', confirmed_by = NULL, published_at = NULL,
+              published_path = NULL, updated_at = ?
+             WHERE id = ? AND status = 'published'`
+          )
+          .run(nowUtcIso(), draftId);
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          throw new Error(`目标文件已存在，为防止覆盖已有文档已中止发布（如需覆盖请明确确认 overwrite）：${publishedPath}`);
+        }
+        throw err;
+      }
+    }
 
     return { draft: this.getDraft(draftId)!, alreadyPublished: false };
   }
@@ -210,17 +250,7 @@ export class KnowledgeService {
 }
 
 function redactKnowledgeText(raw: string): string {
-  return raw
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
-    .replace(/sk-[a-zA-Z0-9_-]{12,}/g, '[REDACTED_API_KEY]')
-    .replace(/xox[baprs]-[a-zA-Z0-9-]{10,}/g, '[REDACTED_SLACK_TOKEN]')
-    .replace(/gh[pousr]_[a-zA-Z0-9]{16,}/g, '[REDACTED_GITHUB_TOKEN]')
-    .replace(/Bearer\s+[a-zA-Z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]')
-    .replace(
-      /(password|passwd|密码|secret|api_?key|token|access_?token)\s*[:=：]\s*(?!\[REDACTED_)(?:["'][^"'\r\n]+["']|[^\s,;"'，。]+)/gi,
-      '$1=[REDACTED_SECRET]'
-    )
-    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]');
+  return redactSensitivePatterns(raw);
 }
 
 function rowToDraft(r: Record<string, unknown>): KnowledgeDraft {
