@@ -14,6 +14,7 @@ export interface SlackMcpPageResult {
     ts?: string;
     user?: string;
     username?: string;
+    edited?: { user?: string; ts?: string } | null;
     channel?: string | { id?: string; is_im?: boolean; is_mpim?: boolean };
   }>;
   next_cursor?: string | null;
@@ -40,12 +41,17 @@ export interface SlackMcpToolInvoker {
 
 export interface SlackCollectorOptions {
   checkpoints: Map<string, string>; // key: `${workspace_id}:${channel_id}` -> last_ts
+  mode?: 'normal' | 'backfill';
+  cachedUserId?: string | null;
+  cachedDisplayName?: string | null;
+  parallelStreams?: boolean;
   lookbackSeconds?: number;
   maxPagesPerStream?: number;
   pageSize?: number;
   maxRetries?: number;
   workspaceId?: string;
   fetchOriginalThreads?: boolean;
+  maxThreadEnrichments?: number;
 }
 
 /**
@@ -91,18 +97,23 @@ export class SlackCollector {
       throw classifySlackScanError(lastErr);
     };
 
-    const profile = await callWithRetry(() => this.invoker.readUserProfile());
-    if (!profile || typeof profile.user_id !== 'string' || !profile.user_id.trim()) {
-      throw new SlackScanError('malformed', 'Slack readUserProfile 未返回有效的 user_id', false);
+    let userId = options.cachedUserId?.trim() || '';
+    let displayName = options.cachedDisplayName?.trim() || null;
+    if (!userId) {
+      const rawProfile = await callWithRetry(() => this.invoker.readUserProfile());
+      const extracted = extractUserProfile(rawProfile);
+      if (!extracted.user_id) {
+        throw new SlackScanError('malformed', 'Slack readUserProfile 未返回有效的 user_id', false);
+      }
+      userId = extracted.user_id;
+      displayName = extracted.display_name || displayName;
     }
-    const userId = profile.user_id.trim();
-    const displayName = profile.display_name?.trim() || profile.handle?.trim() || null;
 
     const streams: Array<{
       stream: 'mentions' | 'dm' | 'own';
       params: Omit<Parameters<SlackMcpToolInvoker['searchMessages']>[0], 'cursor' | 'limit' | 'after'>;
     }> = [
-      { stream: 'mentions', params: { stream: 'mentions', keywords: [`<@${userId}>`] } },
+      { stream: 'mentions', params: { stream: 'mentions', query: `<@${userId}>`, keywords: [`<@${userId}>`] } },
       { stream: 'dm', params: { stream: 'dm', channel_types: 'im,mpim' } },
       { stream: 'own', params: { stream: 'own', query: `from:<@${userId}>`, keywords: [`from:<@${userId}>`] } },
     ];
@@ -112,8 +123,9 @@ export class SlackCollector {
     let pagesFetched = 0;
     let dedupedInCollector = 0;
 
-    for (const st of streams) {
+    const collectStream = async (st: (typeof streams)[number]) => {
       let cursor: string | undefined = undefined;
+      const seenCursors = new Set<string>();
       const streamChannels = new Set<string>();
       for (let page = 0; page < maxPages; page++) {
         const res = await callWithRetry(() =>
@@ -134,6 +146,9 @@ export class SlackCollector {
           );
         }
 
+        let pageAccepted = 0;
+        let pageCheckpointSkipped = 0;
+
         for (const raw of res.messages) {
           const normalized = normalizeCollectorMessage(raw, {
             defaultWorkspace,
@@ -145,13 +160,17 @@ export class SlackCollector {
           const chKey = `${normalized.workspace_id}:${normalized.channel_id}`;
           streamChannels.add(chKey);
 
-          // Enforce message_ts > last_ts per workspace/channel unless edit or deleted
-          const cpTs = options.checkpoints.get(chKey);
-          const isEdit = (normalized.revision ?? 1) > 1 || Boolean(normalized.edited_at);
-          if (cpTs && !isEdit && !normalized.deleted && compareSlackTs(normalized.message_ts, cpTs) <= 0) {
-            continue;
+          // Enforce message_ts > last_ts per workspace/channel in normal mode unless edit or deleted
+          if (options.mode !== 'backfill') {
+            const cpTs = options.checkpoints.get(chKey);
+            const isEdit = (normalized.revision ?? 1) > 1 || Boolean(normalized.edited_at);
+            if (cpTs && !isEdit && !normalized.deleted && compareSlackTs(normalized.message_ts, cpTs) <= 0) {
+              pageCheckpointSkipped++;
+              continue;
+            }
           }
 
+          pageAccepted++;
           const identity = `${normalized.workspace_id}:${normalized.channel_id}:${normalized.message_ts}:${normalized.revision ?? 1}`;
           const existing = dedupMap.get(identity);
           if (existing) {
@@ -165,26 +184,43 @@ export class SlackCollector {
           }
         }
 
+        // In normal mode (newest-first), if the entire page is already at/before known checkpoints,
+        // older pages will also be already-scanned, so stop paginating cleanly without freezing checkpoints.
+        if (options.mode !== 'backfill' && pageAccepted === 0 && pageCheckpointSkipped > 0) {
+          break;
+        }
+
         const nextCursor = typeof res.next_cursor === 'string' && res.next_cursor.trim() ? res.next_cursor.trim() : null;
         const hasMore = Boolean(res.has_more || nextCursor);
         if (!hasMore) {
           break;
         }
-        // P1 Fix: If pagination is incomplete (hit maxPages with more pages OR has_more=true without next_cursor),
+        // P1 Fix: If pagination is incomplete (hit maxPages with more pages OR has_more=true without next_cursor OR repeated cursor),
         // freeze ALL channels in this stream AND globally ('*') so no checkpoint advances past unseen older messages!
-        if (!nextCursor || page === maxPages - 1) {
+        if (!nextCursor || seenCursors.has(nextCursor) || page === maxPages - 1) {
           for (const ch of streamChannels) incompleteChannels.add(ch);
           incompleteChannels.add('*');
           break;
         }
+        seenCursors.add(nextCursor);
         cursor = nextCursor;
+      }
+    };
+
+    if (options.parallelStreams) {
+      await Promise.all(streams.map((st) => collectStream(st)));
+    } else {
+      for (const st of streams) {
+        await collectStream(st);
       }
     }
 
     // Optional original thread enrichment for thread replies so triage sees root context
     if (options.fetchOriginalThreads && this.invoker.readThread) {
       const seenThreads = new Set<string>();
+      const maxEnrich = Math.max(0, options.maxThreadEnrichments ?? 5);
       for (const msg of dedupMap.values()) {
+        if (seenThreads.size >= maxEnrich) break;
         if (!msg.thread_ts || msg.thread_ts === msg.message_ts) continue;
         const tKey = `${msg.channel_id}:${msg.thread_ts}`;
         if (seenThreads.has(tKey)) continue;
@@ -257,6 +293,12 @@ function normalizeCollectorMessage(
     text.includes(`<@${ctx.userId}>`) ||
     (ctx.stream === 'mentions' && !fromUser);
 
+  const editedAt =
+    raw.edited_at ??
+    (raw.edited && typeof raw.edited === 'object' && typeof raw.edited.ts === 'string' && raw.edited.ts.trim()
+      ? raw.edited.ts.trim()
+      : null);
+
   return {
     workspace_id: workspaceId,
     channel_id: channelId,
@@ -266,7 +308,7 @@ function normalizeCollectorMessage(
     thread_ts: raw.thread_ts ?? null,
     thread_root_ts: raw.thread_root_ts ?? raw.thread_ts ?? null,
     revision: raw.revision ?? 1,
-    edited_at: raw.edited_at ?? null,
+    edited_at: editedAt,
     deleted: Boolean(raw.deleted),
     sender_id: senderId,
     sender_name: senderName,
@@ -283,6 +325,34 @@ function normalizeCollectorMessage(
   };
 }
 
+function extractUserProfile(raw: unknown): { user_id: string; display_name: string | null } {
+  if (!raw || typeof raw !== 'object') return { user_id: '', display_name: null };
+  const obj = raw as Record<string, unknown>;
+  const nestedUser = obj.user && typeof obj.user === 'object' ? (obj.user as Record<string, unknown>) : null;
+  const nestedProfile =
+    obj.profile && typeof obj.profile === 'object'
+      ? (obj.profile as Record<string, unknown>)
+      : nestedUser?.profile && typeof nestedUser.profile === 'object'
+        ? (nestedUser.profile as Record<string, unknown>)
+        : null;
+  const candidates = [obj.user_id, obj.id, nestedUser?.user_id, nestedUser?.id, nestedProfile?.user_id, nestedProfile?.id];
+  const userId =
+    candidates.find((c): c is string => typeof c === 'string' && c.trim().length > 0)?.trim() ?? '';
+  const nameCandidates = [
+    obj.display_name,
+    obj.real_name,
+    obj.handle,
+    obj.name,
+    nestedUser?.real_name,
+    nestedUser?.name,
+    nestedProfile?.display_name,
+    nestedProfile?.real_name,
+  ];
+  const displayName =
+    nameCandidates.find((c): c is string => typeof c === 'string' && c.trim().length > 0)?.trim() ?? null;
+  return { user_id: userId, display_name: displayName };
+}
+
 function parseJsonStrict<T>(rawText: string, label: string): T {
   const trimmed = String(rawText ?? '').trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -290,14 +360,14 @@ function parseJsonStrict<T>(rawText: string, label: string): T {
   try {
     return JSON.parse(candidate) as T;
   } catch {
-    const startIdx = candidate.search(/[\[{]/);
-    if (startIdx >= 0) {
-      const openChar = candidate[startIdx];
+    for (let pos = 0; pos < candidate.length; pos++) {
+      const openChar = candidate[pos];
+      if (openChar !== '[' && openChar !== '{') continue;
       const closeChar = openChar === '[' ? ']' : '}';
       let depth = 0;
       let inString = false;
       let escaped = false;
-      for (let i = startIdx; i < candidate.length; i++) {
+      for (let i = pos; i < candidate.length; i++) {
         const ch = candidate[i];
         if (inString) {
           if (escaped) escaped = false;
@@ -311,7 +381,7 @@ function parseJsonStrict<T>(rawText: string, label: string): T {
           depth--;
           if (depth === 0) {
             try {
-              return JSON.parse(candidate.slice(startIdx, i + 1)) as T;
+              return JSON.parse(candidate.slice(pos, i + 1)) as T;
             } catch {
               break;
             }
@@ -319,7 +389,11 @@ function parseJsonStrict<T>(rawText: string, label: string): T {
         }
       }
     }
-    throw new SlackScanError('malformed', `Slack MCP 原子调用 ${label} 返回非 JSON 结果`, false);
+    throw new SlackScanError(
+      'malformed',
+      `Slack MCP 原子调用 ${label} 返回非 JSON 结果`,
+      false
+    );
   }
 }
 
@@ -335,39 +409,55 @@ export function createCodexSlackMcpInvoker(
   const serverName = discoverSlackMcpInfo().serverName;
   const runAtomicTool = async <T>(label: string, instruction: string): Promise<T> => {
     const { modelId, effort } = resolveModel();
-    const { replyText } = await codexProvider.sendTurn({
-      ephemeral: true,
-      cwd: process.cwd(),
-      text: `${SLACK_READ_ONLY}服务名 ${serverName}。\n请仅执行以下 1 次只读 Slack MCP 工具调用，不要自行翻页、不要额外调用其他工具，完成后**仅输出严格 JSON**：\n\n${instruction}`,
-      modelId,
-      effort,
-      permissionMode: 'local_analysis',
-      approvalMode: 'auto',
-      timeoutMs: 60_000,
-      autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: false }),
-    });
-    return parseJsonStrict<T>(replyText, label);
+    let lastMalformedErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const strictSuffix =
+        attempt === 0
+          ? ''
+          : '\n\n【重要提醒】上一次回复不是合法 JSON。本次严禁输出任何解释、寒暄、报错说明或 Markdown 表格，只能输出单个合法 JSON 对象。';
+      const { replyText } = await codexProvider.sendTurn({
+        ephemeral: true,
+        cwd: process.cwd(),
+        text: `${SLACK_READ_ONLY}服务名 ${serverName}。\n请仅执行以下 1 次只读 Slack MCP 工具调用，不要自行翻页、不要额外调用其他工具，完成后**仅输出严格 JSON**：\n\n${instruction}${strictSuffix}`,
+        modelId,
+        effort,
+        permissionMode: 'local_analysis',
+        approvalMode: 'auto',
+        timeoutMs: 120_000,
+        resetTimeoutOnProgress: true,
+        autoApproveServerRequests: (req) => isSafeSlackMcpApproval(req, { allowWrite: false }),
+      });
+      try {
+        return parseJsonStrict<T>(replyText, label);
+      } catch (err) {
+        lastMalformedErr = err;
+        if (!(err instanceof SlackScanError) || err.kind !== 'malformed' || attempt >= 1) {
+          throw err;
+        }
+      }
+    }
+    throw lastMalformedErr;
   };
 
   return {
     async readUserProfile() {
       return runAtomicTool<{ user_id: string; display_name?: string; handle?: string }>(
         'slack_read_user_profile',
-        '调用 `slack_read_user_profile`，返回严格 JSON 对象：{"user_id":"U...","display_name":"姓名","handle":"handle"}'
+        '调用 `slack_read_user_profile` 获取当前已登录用户资料，并提取其 Slack User ID（通常以 U 开头），返回严格 JSON 对象：{"user_id":"U...","display_name":"姓名","handle":"handle"}'
       );
     },
     async searchMessages(params) {
+      const toolArgs: Record<string, unknown> = {
+        after: params.after,
+        limit: params.limit ?? 20,
+        sort: 'timestamp',
+      };
+      if (params.query) toolArgs.query = params.query;
+      if (params.channel_types) toolArgs.channel_types = params.channel_types;
+      if (params.cursor) toolArgs.cursor = params.cursor;
       return runAtomicTool<SlackMcpPageResult>(
         `slack_search_public_and_private(${params.stream})`,
-        `调用 1 次 \`slack_search_public_and_private\`，参数：${JSON.stringify({
-          query: params.query,
-          keywords: params.keywords,
-          channel_types: params.channel_types,
-          after: params.after,
-          cursor: params.cursor,
-          limit: params.limit ?? 25,
-          sort: 'timestamp',
-        })}。\n返回严格 JSON 对象：{"messages":[{"workspace_id":"default","channel_id":"C...","channel_type":"channel|dm|mpim","message_ts":"1700000000.000100","thread_ts":null,"sender_id":"U...","sender_name":"姓名","is_bot":false,"text":"正文","forwarded_text":null,"attachments_summary":null,"permalink":"https://..."}],"next_cursor":null,"has_more":false}`
+        `直接调用 1 次 \`slack_search_public_and_private\`，参数严格为：${JSON.stringify(toolArgs)}。\n严禁输出任何解释、标题或 Markdown 表格，仅输出严格合法 JSON 对象（如消息带 edited.ts 请填入 edited_at；单条超长正文可截断至 1500 字但须保留全部 URL；若无真实下一页游标则 next_cursor 填 null 且 has_more 填 false）：\n{"messages":[{"workspace_id":"default","channel_id":"C...","channel_type":"channel|dm|mpim","message_ts":"1700000000.000100","thread_ts":null,"edited_at":null,"sender_id":"U...","sender_name":"姓名","is_bot":false,"text":"正文","forwarded_text":null,"attachments_summary":null,"permalink":"https://..."}],"next_cursor":null,"has_more":false}`
       );
     },
     async readThread(params) {

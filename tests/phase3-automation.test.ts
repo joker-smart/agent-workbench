@@ -137,6 +137,41 @@ describe('Phase 3 Automation, PR Tracking, Resumable Workflows & Knowledge Draft
     expect(cards.some((c) => c.title.includes('Redis 内存告警'))).toBe(true);
     // Auto-persisted user_id into scan config
     expect(slackService.getScanConfig().user_id).toBe('U-ME');
+
+    // Second run: cached user_id skips readUserProfile, mentions passes query, edited message & backfill bypass checkpoint
+    let profileCalls = 0;
+    const seenMentionQueries: Array<string | undefined> = [];
+    const secondInvoker: SlackMcpToolInvoker = {
+      async readUserProfile() {
+        profileCalls++;
+        return { user_id: 'U-ME' };
+      },
+      async searchMessages(params) {
+        if (params.stream === 'mentions') {
+          seenMentionQueries.push(params.query);
+          return {
+            messages: [
+              {
+                workspace_id: 'W1',
+                channel_id: 'C1',
+                message_ts: '1700009999.000100', // older than checkpoint 1700010003.000100
+                edited: { user: 'U-ALICE', ts: '1700010099.000100' },
+                sender_id: 'U-ALICE',
+                sender_name: 'Alice',
+                text: '<@U-ME> 补充 @你：请检查库存扣减幂等性',
+              },
+            ],
+            has_more: false,
+          };
+        }
+        return { messages: [], has_more: false };
+      },
+    };
+    const res2 = await slackService.collectViaCodeCollector(secondInvoker, { fetchOriginalThreads: false });
+    expect(profileCalls).toBe(0);
+    expect(seenMentionQueries).toEqual(['<@U-ME>']);
+    expect(res2.cards_created).toBe(1);
+    expect(cardService.listCards({}).some((c) => c.title.includes('库存扣减幂等性'))).toBe(true);
   });
 
   it('11: tracks GitHub PR, CI checks, review approval, merge and deployment distinctly against card & current commit', async () => {

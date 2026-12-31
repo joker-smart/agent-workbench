@@ -115,7 +115,13 @@ export class CodexAppServerProvider extends EventEmitter {
       } else {
         try {
           await this.connectPersistentWsDaemon(cwd);
-        } catch {
+        } catch (wsErr) {
+          if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+            console.warn(
+              `[${new Date().toISOString()}] [codex-provider] persistent WS daemon unavailable, falling back to stdio:`,
+              (wsErr as Error).message
+            );
+          }
           await this.spawnStdioProcess(cwd);
         }
       }
@@ -127,19 +133,9 @@ export class CodexAppServerProvider extends EventEmitter {
       // Send initialized notification
       this.sendNotification('initialized', {});
 
-      // Sync already-loaded threads from persistent daemon so workbench restarts never lose active thread handles
-      try {
-        const loadedRes = (await this.sendRpc('thread/loaded/list', {})) as { data?: unknown[] };
-        if (Array.isArray(loadedRes?.data)) {
-          for (const id of loadedRes.data) {
-            if (typeof id === 'string' && id.trim()) {
-              this.loadedThreads.add(id.trim());
-            }
-          }
-        }
-      } catch {
-        // thread/loaded/list optional on older servers
-      }
+      // Keep `this.loadedThreads` strictly for threads subscribed on THIS transport connection;
+      // daemon-wide `thread/loaded/list` threads still require `thread/resume` on a fresh WS connection
+      // to receive live turn notifications and must not be blindly unsubscribed on disconnect.
 
       // Probe model/list & skills/list dynamically (Sec 23: never hardcode all models)
       let models = FALLBACK_MODELS;
@@ -205,6 +201,9 @@ export class CodexAppServerProvider extends EventEmitter {
       };
       return this.capabilities;
     } catch (err) {
+      if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+        console.error(`[${new Date().toISOString()}] [codex-provider] connectAndProbe failed:`, (err as Error).message);
+      }
       this.disconnect();
       this.capabilities = {
         connected: false,
@@ -279,13 +278,28 @@ export class CodexAppServerProvider extends EventEmitter {
     return this.simulationEnabled ? { ok: true } : { ok: false, reason: 'Codex App Server 未连接，请刷新连接后恢复' };
   }
 
+  private async resumeThreadWithRetry(threadId: string, cwd: string): Promise<{ ok: boolean; reason?: string }> {
+    let result = await this.resumeThread(threadId, cwd);
+    // After a workbench restart or reconnect, the persistent Codex daemon may still be
+    // releasing the previous WS connection's writer lock; retry briefly before failing.
+    const retryDelays = [350, 700];
+    for (const delayMs of retryDelays) {
+      if (result.ok || !result.reason || !/already has an active writer/i.test(result.reason)) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      result = await this.resumeThread(threadId, cwd);
+    }
+    return result;
+  }
+
   private async requireThread(threadId: string, cwd: string): Promise<void> {
     if (this.loadedThreads.has(threadId)) return;
-    const result = await this.resumeThread(threadId, cwd);
+    const result = await this.resumeThreadWithRetry(threadId, cwd);
     if (!result.ok) {
       if (result.reason && /already has an active writer/i.test(result.reason)) {
         throw new Error(
-          `原 Codex 会话恢复失败，未创建新会话：线程 ${threadId} 正在被其他 Codex 客户端（如 ChatGPT / Codex 桌面端）占用写锁。请在该客户端关闭或切走此会话后重试，或点击「新建会话」。`
+          `原 Codex 会话恢复失败，未创建新会话：线程 ${threadId} 正在被占用写锁（可能是其他 Codex 客户端或后台尚未结束的旧连接/回合）。请稍候重试，或在对应客户端切走此会话后重试 / 点击「新建会话」。`
         );
       }
       throw new Error(`原 Codex 会话恢复失败，未创建新会话。请重试恢复：${result.reason}`);
@@ -363,6 +377,7 @@ export class CodexAppServerProvider extends EventEmitter {
     images?: string[];
     steerIfRunning?: boolean;
     onNewTurnStarted?: () => void;
+    onTurnId?: (turnId: string) => void;
     onReasoningDelta: (delta: string) => void;
     onToolActivity: (label: string) => void;
     onAgentDelta: (delta: string) => void;
@@ -551,6 +566,7 @@ export class CodexAppServerProvider extends EventEmitter {
       const turnId = res?.turn?.id ?? `turn-${Date.now()}`;
       currentTurnId = turnId;
       this.activeTurnByThread.set(activeThreadId, turnId);
+      params.onTurnId?.(turnId);
       for (const buffered of earlyNotifications) {
         if (finished) break;
         const bp = (buffered.params ?? {}) as Record<string, unknown>;
@@ -768,6 +784,23 @@ export class CodexAppServerProvider extends EventEmitter {
     this.writeRawJson(JSON.stringify({ jsonrpc: '2.0', id: requestId, result }));
   }
 
+  public async subscribeThread(threadId: string, cwd = process.cwd()): Promise<boolean> {
+    if (this.capabilities.mode !== 'live' || !this.isTransportConnected()) {
+      return false;
+    }
+    if (this.loadedThreads.has(threadId)) {
+      return true;
+    }
+    const result = await this.resumeThreadWithRetry(threadId, cwd);
+    if (!result.ok) {
+      if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+        console.warn(`[codex-provider] subscribeThread(${threadId}) failed:`, result.reason ?? 'unknown');
+      }
+      return false;
+    }
+    return true;
+  }
+
   public async readThreadState(
     threadId: string,
     cwd = process.cwd()
@@ -776,9 +809,18 @@ export class CodexAppServerProvider extends EventEmitter {
     latestTurnId: string | null;
     latestTurnStatus: 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
     latestAgentText: string | null;
+    latestReasoning: string;
+    recentTools: string[];
   }> {
     if (this.capabilities.mode !== 'live' || !this.isTransportConnected()) {
-      return { ok: false, latestTurnId: null, latestTurnStatus: 'unknown', latestAgentText: null };
+      return {
+        ok: false,
+        latestTurnId: null,
+        latestTurnStatus: 'unknown',
+        latestAgentText: null,
+        latestReasoning: '',
+        recentTools: [],
+      };
     }
     let threadObj: Record<string, unknown> | null = null;
     try {
@@ -793,15 +835,32 @@ export class CodexAppServerProvider extends EventEmitter {
         };
         this.loadedThreads.add(threadId);
         threadObj = res?.thread ?? null;
-      } catch {
-        return { ok: false, latestTurnId: null, latestTurnStatus: 'unknown', latestAgentText: null };
+      } catch (err) {
+        if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+          console.warn(`[codex-provider] readThreadState(${threadId}) failed:`, (err as Error).message);
+        }
+        return {
+          ok: false,
+          latestTurnId: null,
+          latestTurnStatus: 'unknown',
+          latestAgentText: null,
+          latestReasoning: '',
+          recentTools: [],
+        };
       }
     }
 
     const turns = Array.isArray(threadObj?.turns) ? (threadObj!.turns as Array<Record<string, unknown>>) : [];
     const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
     if (!latestTurn) {
-      return { ok: true, latestTurnId: null, latestTurnStatus: 'unknown', latestAgentText: null };
+      return {
+        ok: true,
+        latestTurnId: null,
+        latestTurnStatus: 'unknown',
+        latestAgentText: null,
+        latestReasoning: '',
+        recentTools: [],
+      };
     }
 
     const rawStatus = String(latestTurn.status ?? '').toLowerCase();
@@ -817,12 +876,33 @@ export class CodexAppServerProvider extends EventEmitter {
               : 'unknown';
 
     let latestAgentText: string | null = null;
+    const reasoningParts: string[] = [];
+    const toolsList: string[] = [];
     if (Array.isArray(latestTurn.items)) {
-      const msgs = (latestTurn.items as Array<Record<string, unknown>>)
+      const items = latestTurn.items as Array<Record<string, unknown>>;
+      const msgs = items
         .filter((it) => it.type === 'agentMessage' && typeof it.text === 'string' && String(it.text).trim())
         .map((it) => String(it.text).trim());
       if (msgs.length > 0) {
         latestAgentText = msgs.join('\n\n');
+      }
+      for (const it of items) {
+        const t = String(it.type ?? '');
+        if (t === 'reasoning') {
+          if (Array.isArray(it.summary)) {
+            for (const s of it.summary) {
+              if (typeof s === 'string' && s.trim()) reasoningParts.push(s.trim());
+            }
+          } else if (typeof it.text === 'string' && it.text.trim()) {
+            reasoningParts.push(it.text.trim());
+          }
+        } else if (t === 'commandExecution' || t === 'localShellCall') {
+          toolsList.push(`执行命令：${String(it.command ?? it.cmd ?? '执行命令').slice(0, 100)}`);
+        } else if (t === 'fileChange') {
+          toolsList.push('修改文件');
+        } else if (t === 'mcpToolCall' || t === 'webSearch' || t === 'dynamicToolCall') {
+          toolsList.push(`调用工具：${String(it.tool ?? it.name ?? t)}`);
+        }
       }
     }
 
@@ -831,13 +911,17 @@ export class CodexAppServerProvider extends EventEmitter {
       latestTurnId: typeof latestTurn.id === 'string' ? latestTurn.id : null,
       latestTurnStatus,
       latestAgentText,
+      latestReasoning: reasoningParts.slice(-6).join('\n'),
+      recentTools: toolsList.slice(-20),
     };
   }
 
   public attachToRunningTurn(params: {
     threadId: string;
     turnId?: string | null;
+    cwd?: string;
     initialReply?: string;
+    pollIntervalMs?: number;
     onReasoningDelta: (delta: string) => void;
     onToolActivity: (label: string) => void;
     onAgentDelta: (delta: string) => void;
@@ -850,14 +934,60 @@ export class CodexAppServerProvider extends EventEmitter {
 
     let collected = params.initialReply ?? '';
     let finished = false;
+    let lastActivityAt = Date.now();
+    let pollInFlight = false;
     const targetTurnId = params.turnId ?? null;
     if (targetTurnId) {
       this.activeTurnByThread.set(activeThreadId, targetTurnId);
     }
 
+    // Subscribe the new WS connection to this running thread so Codex App Server streams live notifications
+    void this.subscribeThread(activeThreadId, params.cwd ?? process.cwd());
+
+    const pollIntervalMs = Math.max(1000, params.pollIntervalMs ?? 15_000);
+    const pollTimer = setInterval(() => {
+      if (finished || pollInFlight) return;
+      if (Date.now() - lastActivityAt < pollIntervalMs) return;
+      pollInFlight = true;
+      void this.readThreadState(activeThreadId, params.cwd ?? process.cwd())
+        .then((st) => {
+          if (finished || !st.ok) return;
+          if (st.latestTurnId && targetTurnId && st.latestTurnId !== targetTurnId) return;
+          if (st.latestAgentText && st.latestAgentText.length > collected.length) {
+            const delta = st.latestAgentText.startsWith(collected)
+              ? st.latestAgentText.slice(collected.length)
+              : `\n${st.latestAgentText}`;
+            collected = st.latestAgentText;
+            if (delta) params.onAgentDelta(delta);
+          }
+          if (st.latestTurnStatus === 'completed') {
+            cleanup();
+            params.onCompleted(
+              (st.latestAgentText ?? collected).trim() || 'Codex 已完成当前回合（未返回文本内容）。'
+            );
+          } else if (st.latestTurnStatus === 'failed') {
+            cleanup();
+            params.onError('Codex 回合执行失败');
+          } else if (st.latestTurnStatus === 'interrupted') {
+            cleanup();
+            const text = (st.latestAgentText ?? collected).trim();
+            if (text) params.onCompleted(`${text}\n\n[已打断]`);
+            else params.onError('已打断当前思考');
+          }
+        })
+        .catch(() => {
+          // ignore transient poll errors
+        })
+        .finally(() => {
+          pollInFlight = false;
+        });
+    }, pollIntervalMs);
+    pollTimer.unref();
+
     const cleanup = () => {
       if (finished) return;
       finished = true;
+      clearInterval(pollTimer);
       this.off('notification', onNotif);
       this.off('exit', onExit);
       if (this.activeTurnCleanupByThread.get(activeThreadId) === cleanup) {
@@ -879,6 +1009,7 @@ export class CodexAppServerProvider extends EventEmitter {
       if (msgThreadId && msgThreadId !== activeThreadId) return;
       const msgTurnId = String(p.turnId ?? (p.turn as Record<string, unknown>)?.id ?? '');
       if (targetTurnId && msgTurnId && msgTurnId !== targetTurnId) return;
+      lastActivityAt = Date.now();
 
       const method = msg.method ?? '';
       if (
@@ -946,11 +1077,63 @@ export class CodexAppServerProvider extends EventEmitter {
     this.once('exit', onExit);
   }
 
+  public async disconnectGracefully(timeoutMs = 800): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const idleThreads = Array.from(this.loadedThreads).filter(
+        (threadId) =>
+          !this.activeTurnByThread.has(threadId) &&
+          !this.activeTurnCleanupByThread.has(threadId) &&
+          !this.directTurnThreads.has(threadId)
+      );
+      if (idleThreads.length > 0) {
+        await Promise.race([
+          Promise.allSettled(
+            idleThreads.map((threadId) =>
+              this.sendRpc('thread/unsubscribe', { threadId }, timeoutMs).catch(() => {})
+            )
+          ),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, timeoutMs);
+            t.unref();
+          }),
+        ]);
+        for (const id of idleThreads) {
+          this.loadedThreads.delete(id);
+        }
+      }
+    }
+    this.disconnect({ graceful: true });
+  }
+
   public disconnect(options?: { graceful?: boolean }): void {
     const hadTransport = Boolean(this.ws || this.proc);
     const wasPersistentWs = Boolean(this.ws) && !this.proc;
     if (this.ws) {
       const socket = this.ws;
+      // Release writer locks for idle loaded threads before closing the persistent WS daemon,
+      // while leaving threads with active in-flight turns intact so they can be re-attached on boot.
+      if (socket.readyState === WebSocket.OPEN) {
+        for (const threadId of this.loadedThreads) {
+          if (
+            this.activeTurnByThread.has(threadId) ||
+            this.activeTurnCleanupByThread.has(threadId) ||
+            this.directTurnThreads.has(threadId)
+          ) {
+            continue;
+          }
+          try {
+            const req: JsonRpcRequest = {
+              jsonrpc: '2.0',
+              id: this.nextId++,
+              method: 'thread/unsubscribe',
+              params: { threadId },
+            };
+            socket.send(JSON.stringify(req));
+          } catch {
+            // best-effort unlock on shutdown
+          }
+        }
+      }
       this.ws = null;
       try {
         socket.close();

@@ -13,7 +13,7 @@ import {
   resolveSandboxPolicy,
 } from '../src/server/services/codex-provider.js';
 import { PathSecurityError } from '../src/server/config.js';
-import { extractSlackReplyDraftsFromAgentReply } from '../src/server/services/session-service.js';
+import { extractSlackReplyDraftsFromAgentReply, SessionService } from '../src/server/services/session-service.js';
 import type { SlackReplyDraftPayload } from '../src/shared/types.js';
 
 const tempDirs: string[] = [];
@@ -827,6 +827,55 @@ describe('SessionService Concurrency, Approval Security & Controls', () => {
     expect(await prefix('再看 charge')).toContain('/charge');
     expect(await prefix('继续看 charge')).toBeUndefined();
     expect(await prefix('帮我回复 Slack')).toContain('recipient_name');
+  });
+
+  it('does not re-inject initial card context after restart or fork and trims static rules on refresh', async () => {
+    const { services } = createEnv();
+    const { wbDb, cardService, sessionService, boardService, worktreeService, codexProvider } = services;
+    const { card } = cardService.createCard({
+      title: '重启后不重复注入',
+      description: '完成需求核实',
+      repository_refs: ['/repo-a'],
+    });
+    const { session } = await sessionService.startWorkSession({
+      cardId: card.id,
+      confirmedScope: '仅核实权限',
+      skipWorktree: true,
+    });
+    const send = vi.spyOn(codexProvider, 'sendTurn');
+
+    // Turn 1: initial context injected once, without duplicate [Worktree 约束] when prohibitions already include it
+    await sessionService.sendMessage(session.id, { text: '第一句' });
+    const firstPrefix = send.mock.calls[0][0].contextPrefix ?? '';
+    expect(firstPrefix).toContain('看板任务');
+    expect(firstPrefix).toContain('仅核实权限');
+    expect(firstPrefix).not.toContain('[Worktree 约束]');
+
+    // Simulate backend restart by creating a fresh SessionService instance against the same DB
+    const restartedSessionService = new SessionService(wbDb, cardService, boardService, worktreeService, codexProvider);
+    await restartedSessionService.sendMessage(session.id, { text: '重启后追问一句' });
+    expect(send.mock.calls[1][0].contextPrefix).toBeUndefined();
+
+    // Forked session also inherits prior injected context and does not re-inject
+    const { session: forked } = await restartedSessionService.forkSession(session.id);
+    await restartedSessionService.sendMessage(forked.id, { text: '分叉后追问一句' });
+    expect(send.mock.calls[2][0].contextPrefix).toBeUndefined();
+
+    // Incremental refresh omits static confirmed_scope / Slack rule while preserving prohibitions
+    cardService.addComment(card.id, '补充一条评论');
+    const conflict = await restartedSessionService.sendMessage(session.id, { text: '同步新评论' }).catch((e) => e);
+    expect(conflict).toMatchObject({ revision: expect.any(String) });
+    await restartedSessionService.sendMessage(session.id, {
+      text: '同步新评论',
+      contextRevision: (conflict as { revision: string }).revision,
+    });
+    const refreshPrefix = send.mock.calls[3][0].contextPrefix ?? '';
+    expect(refreshPrefix).toContain('任务更新');
+    expect(refreshPrefix).toContain('补充一条评论');
+    expect(refreshPrefix).toContain('禁止事项');
+    expect(refreshPrefix).not.toContain('仅核实权限');
+    expect(refreshPrefix).not.toContain('[Worktree 约束]');
+    expect(refreshPrefix).not.toContain('[Slack MCP 能力指引]');
   });
 
   it('extracts slack-reply-draft blocks from interactive session replies and resolves Slack thread target from card', async () => {

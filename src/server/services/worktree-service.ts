@@ -19,10 +19,14 @@ export interface WorktreeInfo {
  * no sharing writable worktree across tasks, and uncommitted change check before removal.
  */
 export class WorktreeService {
-  constructor(private readonly config: WorkbenchConfig) {}
+  constructor(
+    private readonly config: WorkbenchConfig,
+    private readonly extraAllowedRootsProvider?: () => string[]
+  ) {}
 
   public getAllowedRoots(): string[] {
-    return this.config.allowedRoots;
+    const extra = this.extraAllowedRootsProvider ? this.extraAllowedRootsProvider() : [];
+    return Array.from(new Set([...this.config.allowedRoots, ...extra].map((r) => path.resolve(r))));
   }
 
   private assertSafeGitRef(refName: string, label: string, allowCommitish = false): string {
@@ -37,7 +41,7 @@ export class WorktreeService {
   public inspectRepo(repoPath: string): { isGitRepo: boolean; defaultBranch: string; headSha: string; error?: string } {
     let safeRepo: string;
     try {
-      safeRepo = assertPathInsideAllowedRoots(repoPath, this.config.allowedRoots);
+      safeRepo = assertPathInsideAllowedRoots(repoPath, this.getAllowedRoots());
     } catch (err) {
       return { isGitRepo: false, defaultBranch: 'main', headSha: '', error: (err as Error).message };
     }
@@ -82,7 +86,7 @@ export class WorktreeService {
     baseBranch?: string;
     branchName?: string;
   }): WorktreeInfo {
-    const safeRepo = assertPathInsideAllowedRoots(input.repoPath, this.config.allowedRoots);
+    const safeRepo = assertPathInsideAllowedRoots(input.repoPath, this.getAllowedRoots());
     const inspection = this.inspectRepo(safeRepo);
     if (!inspection.isGitRepo) {
       throw new Error(inspection.error ?? `无法创建工作树：${safeRepo} 不是有效的 Git 仓库`);
@@ -165,7 +169,7 @@ export class WorktreeService {
   }
 
   public hasUncommittedChanges(worktreePath: string): boolean {
-    const safePath = assertPathInsideAllowedRoots(worktreePath, this.config.allowedRoots);
+    const safePath = assertPathInsideAllowedRoots(worktreePath, this.getAllowedRoots());
     if (!fs.existsSync(safePath)) return false;
     try {
       const status = execFileSync('git', ['-C', safePath, 'status', '--porcelain'], {
@@ -183,7 +187,7 @@ export class WorktreeService {
    * Sec 18.4: Check for uncommitted changes before cleanup; retain and require confirmation if dirty.
    */
   public removeWorktree(repoPath: string, worktreePath: string, force = false): { removed: boolean; reason?: string } {
-    const safeRepo = assertPathInsideAllowedRoots(repoPath, this.config.allowedRoots);
+    const safeRepo = assertPathInsideAllowedRoots(repoPath, this.getAllowedRoots());
     const safeWorktree = assertPathInsideAllowedRoots(worktreePath, this.config.allowedRoots);
 
     if (!fs.existsSync(safeWorktree)) {
@@ -282,7 +286,7 @@ export class WorktreeService {
     base_branch: string;
     base_commit_sha: string;
   }): WorktreeInfo {
-    const safeRepo = assertPathInsideAllowedRoots(binding.repo_path, this.config.allowedRoots);
+    const safeRepo = assertPathInsideAllowedRoots(binding.repo_path, this.getAllowedRoots());
     const safeWorktree = assertPathInsideAllowedRoots(binding.worktree_path, this.config.allowedRoots);
     const validated = this.validateWorktree(binding);
     if (validated.valid) {
@@ -334,7 +338,7 @@ export class WorktreeService {
   public listWorktrees(repoPath: string): Array<{ path: string; branch: string; head: string; dirty: boolean }> {
     const inspection = this.inspectRepo(repoPath);
     if (!inspection.isGitRepo) return [];
-    const safeRepo = assertPathInsideAllowedRoots(repoPath, this.config.allowedRoots);
+    const safeRepo = assertPathInsideAllowedRoots(repoPath, this.getAllowedRoots());
     const out = execFileSync('git', ['-C', safeRepo, 'worktree', 'list', '--porcelain'], {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],

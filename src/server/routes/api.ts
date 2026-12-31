@@ -1141,8 +1141,10 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       // If caller triggers scan with no explicit messages (e.g. "立即扫描 Slack" button),
       // run autonomous Slack MCP scan when Codex live provider is available.
       if (!messages || messages.length === 0) {
+        const mode = req.body?.mode === 'backfill' ? 'backfill' : 'normal';
         const result = await svc.slackService.triggerLiveOrEmptyScan({
           trigger_type: req.body?.trigger_type ?? 'manual',
+          mode,
           board_id: req.body?.board_id,
           project_id: req.body?.project_id,
         });
@@ -1151,6 +1153,7 @@ export function createApiRouter(svc: WorkbenchServices): Router {
       }
       const result = await svc.slackService.ingestCollectorBatch({
         trigger_type: req.body?.trigger_type ?? 'manual',
+        mode: req.body?.mode === 'backfill' ? 'backfill' : 'normal',
         messages,
         board_id: req.body?.board_id,
         project_id: req.body?.project_id,

@@ -535,6 +535,7 @@ describe('Audit Regression Fixes (P0 & P1) + Real WebSocket Reconnection', () =>
 
     let readMode: 'completed' | 'inProgress' = 'completed';
     const wsRef: { send: ((obj: unknown) => void) | null } = { send: null };
+    const resumedThreads: string[] = [];
     let threadCounter = 0;
 
     const wsServer = await startRealJsonRpcWsServer((msg, send) => {
@@ -553,6 +554,10 @@ describe('Audit Regression Fixes (P0 & P1) + Real WebSocket Reconnection', () =>
       } else if (msg.method === 'turn/start') {
         send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: `turn-restart-${threadCounter}` } } });
         // Intentionally do NOT finish the turn before graceful disconnect
+      } else if (msg.method === 'thread/resume') {
+        const tid = String((msg.params as Record<string, unknown>)?.threadId ?? '');
+        resumedThreads.push(tid);
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: tid, turns: [] } } });
       } else if (msg.method === 'thread/read') {
         const tid = String((msg.params as Record<string, unknown>)?.threadId ?? '');
         if (readMode === 'completed') {
@@ -585,7 +590,10 @@ describe('Audit Regression Fixes (P0 & P1) + Real WebSocket Reconnection', () =>
                   {
                     id: 'turn-restart-2',
                     status: 'inProgress',
-                    items: [],
+                    items: [
+                      { type: 'reasoning', summary: ['正在检查重启前的上下文'] },
+                      { type: 'commandExecution', command: 'git status' },
+                    ],
                   },
                 ],
               },
@@ -663,8 +671,12 @@ describe('Audit Regression Fixes (P0 & P1) + Real WebSocket Reconnection', () =>
 
       const reattach2 = await app3.services.sessionService.reattachInFlightSessionsOnStartup();
       expect(reattach2).toEqual({ backfilled: 0, reattached: 1, reset: 0 });
+      expect(resumedThreads).toContain('thr-restart-2');
       expect(app3.services.sessionService.getSession(s2.id)?.status).toBe('running');
-      expect(app3.services.sessionService.getLiveStream(s2.id)).not.toBeNull();
+      const live2 = app3.services.sessionService.getLiveStream(s2.id);
+      expect(live2).not.toBeNull();
+      expect(live2?.reasoning).toContain('正在检查重启前的上下文');
+      expect(live2?.tools.some((t) => t.includes('git status'))).toBe(true);
 
       // Daemon emits remaining delta and completes turn after re-attach
       wsRef.send?.({

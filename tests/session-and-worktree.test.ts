@@ -136,4 +136,54 @@ describe('Agent Sessions & Parallel Worktrees (Sec 18 & 20 #3, #4, #8, #9, #17)'
 
     services.wbDb.close();
   });
+
+  it('allows creating, listing, and removing worktrees for configured home-dir repos outside config.allowedRoots', async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-data-only-'));
+    tempDirs.push(dataRoot);
+    const homeRepoParent = fs.mkdtempSync(path.join(os.homedir(), '.wb-configured-repo-test-'));
+    tempDirs.push(homeRepoParent);
+    const repoDir = path.join(homeRepoParent, 'config-center');
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# test\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    const { services } = createWorkbenchApp({ dataDir: dataRoot, allowedRoots: [dataRoot] });
+    try {
+      // Before registering in repo-index, creating a worktree for this external repo must be rejected
+      const cardBefore = services.cardService.createCard({ title: 'Unregistered repo' }).card;
+      await expect(
+        services.sessionService.startWorkSession({
+          cardId: cardBefore.id,
+          repoPaths: [repoDir],
+          permissionMode: 'local_edit',
+        })
+      ).rejects.toThrow(/路径越权/);
+
+      // Registering in board repo-index (under homedir) allows WorktreeService to create/list/remove worktrees
+      services.boardService.saveRepoIndex([
+        { id: 'config-center', name: 'config-center', path: repoDir, keywords: ['config'], description: '' },
+        { id: 'evil', name: 'etc', path: '/etc', keywords: ['etc'], description: '' },
+      ]);
+
+      const card = services.cardService.createCard({ title: 'Configured repo worktree' }).card;
+      const started = await services.sessionService.startWorkSession({
+        cardId: card.id,
+        repoPaths: [repoDir],
+        permissionMode: 'local_edit',
+      });
+      expect(started.session.worktree_path).toBeTruthy();
+      expect(fs.existsSync(started.session.worktree_path!)).toBe(true);
+      expect(services.worktreeService.listWorktrees(repoDir).length).toBeGreaterThanOrEqual(2);
+      expect(services.worktreeService.removeWorktree(repoDir, started.session.worktree_path!, false).removed).toBe(true);
+
+      // Paths outside homedir registered in repo-index must still be rejected by WorktreeService
+      expect(() => services.worktreeService.createWorktree({ cardId: 'CARD-EVIL', repoPath: '/etc' })).toThrow(/路径越权/);
+    } finally {
+      services.wbDb.close();
+    }
+  });
 });

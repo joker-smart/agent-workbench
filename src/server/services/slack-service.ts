@@ -464,8 +464,10 @@ export class SlackService {
     invoker: SlackMcpToolInvoker,
     opts?: {
       trigger_type?: 'scheduled' | 'manual';
+      mode?: 'normal' | 'backfill';
       board_id?: string;
       project_id?: string | null;
+      lookbackSeconds?: number;
       maxPagesPerStream?: number;
       maxRetries?: number;
       fetchOriginalThreads?: boolean;
@@ -485,12 +487,21 @@ export class SlackService {
       checkpoints.set(`${row.workspace_id}:${row.channel_id}`, row.last_ts);
     }
 
+    const scanCfg = this.getScanConfig();
+    const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
     const collector = new SlackCollector(invoker);
     const collected = await collector.collect({
       checkpoints,
-      maxPagesPerStream: opts?.maxPagesPerStream,
+      mode: opts?.mode ?? 'normal',
+      cachedUserId: scanCfg.user_id?.trim() || null,
+      cachedDisplayName: scanCfg.user_display_name?.trim() || null,
+      parallelStreams: !isTestEnv,
+      lookbackSeconds: opts?.lookbackSeconds,
+      pageSize: 25,
+      maxPagesPerStream: opts?.maxPagesPerStream ?? 5,
       maxRetries: opts?.maxRetries,
       fetchOriginalThreads: opts?.fetchOriginalThreads ?? true,
+      maxThreadEnrichments: isTestEnv ? 10 : 3,
     });
 
     if (collected.user_id) {
@@ -502,13 +513,14 @@ export class SlackService {
 
     const batchRes = await this.ingestCollectorBatch({
       trigger_type: opts?.trigger_type ?? 'manual',
-      mode: 'normal',
+      mode: opts?.mode ?? 'normal',
       messages: collected.messages,
       incomplete_channels: collected.incomplete_channels,
       board_id: opts?.board_id,
       project_id: opts?.project_id,
       customSummarizer: opts?.customSummarizer,
       customPrReviewer: opts?.customPrReviewer,
+      asyncPrReview: !isTestEnv,
     });
 
     return {
@@ -1617,9 +1629,11 @@ export class SlackService {
    */
   public async triggerLiveOrEmptyScan(input?: {
     trigger_type?: 'scheduled' | 'manual';
+    mode?: 'normal' | 'backfill';
     board_id?: string;
     project_id?: string | null;
     maxRetries?: number;
+    lookbackSeconds?: number;
   }) {
     if (this.scanInFlight) {
       return {
@@ -1646,9 +1660,11 @@ export class SlackService {
       if (this.mcpToolInvoker) {
         return await this.collectViaCodeCollector(this.mcpToolInvoker, {
           trigger_type: input?.trigger_type ?? 'manual',
+          mode: input?.mode ?? 'normal',
           board_id: input?.board_id,
           project_id: input?.project_id,
           maxRetries: input?.maxRetries,
+          lookbackSeconds: input?.lookbackSeconds,
         });
       }
 
@@ -1792,9 +1808,9 @@ export class SlackService {
       `1. **最多只调用 4 次 MCP 工具**，不要反复翻查历史线程或列出所有频道！`,
       `   - 第 1 步：调用 \`slack_read_user_profile\` 拿到自己的 User ID（如 U...）；`,
       `   - 第 2 步：并行调用 3 次 \`slack_search_public_and_private\`（\`after: "${lookbackEpochSec}"\`, \`limit: 20\`, \`sort: "timestamp"\`）：`,
-      `     a) 按 \`keywords: ["<@你的UserID>"]\` 搜全工作区公开+私有频道里别人 @你 的消息；`,
+      `     a) 按 \`query: "<@你的UserID>"\` 搜全工作区公开+私有频道里别人 @你 的消息；`,
       `     b) 按 \`channel_types: "im,mpim"\` 搜私聊/群聊消息；`,
-      `     c) 按本人发送者筛选（如 \`query: "from:<@你的UserID>"\` 或 \`keywords: ["from:<@你的UserID>"]\`）搜你本人最近发出的消息（包括线程回复）；`,
+      `     c) 按 \`query: "from:<@你的UserID>"\` 搜你本人最近发出的消息（包括线程回复）；`,
       `   - 第 3 步：立刻去重并整理结果输出 JSON，不要再去逐个 \`slack_read_thread\` 或查找 workspace_id（如果 MCP 没返回 workspace_id，直接填 \`"default"\` 即可）。`,
       `2. 只要消息中 \`<@你的UserID>\` 提及了本人，务必设置 \`mentions_user: true\`；只要消息的 \`sender_id\` 等于你的 User ID，务必设置 \`from_user: true\`；正文里完整保留所有外部链接（GitHub/GitLab PR、RDS 工单、Jira、文档等）。`,
       `3. 如果消息包含转发/引用内容（\`attachments\` / \`blocks\` / 共享消息），将其正文提取到 \`forwarded_text\`（或直接拼入 \`text\`）；如果只有截图/图片/文件而没有正文，请在 \`attachments_summary\` 中填写简短说明（如 \`"图片/文件: <文件名或标题>"\`），不要全部留空。`,

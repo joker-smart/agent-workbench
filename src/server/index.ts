@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { NextFunction, Request, Response } from 'express';
@@ -30,7 +31,15 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   const backupService = new BackupService(wbDb, config);
   const boardService = new BoardService(wbDb, keychain);
   const cardService = new CardService(wbDb, boardService);
-  const worktreeService = new WorktreeService(config);
+  const worktreeService = new WorktreeService(config, () => {
+    const homeDir = path.resolve(os.homedir());
+    return boardService
+      .getRepoIndex()
+      .map((r) => r.path.trim())
+      .filter(Boolean)
+      .map((p) => path.resolve(p))
+      .filter((p) => p === homeDir || p.startsWith(`${homeDir}${path.sep}`));
+  });
   const codexProvider = new CodexAppServerProvider();
   const sessionService = new SessionService(wbDb, cardService, boardService, worktreeService, codexProvider);
   const slackService = new SlackService(wbDb, cardService, boardService, keychain, codexProvider, sessionService);
@@ -122,7 +131,7 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
   }
 
   // Centralized JSON error handler (handles JSON syntax errors, Multer limits, unhandled errors)
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof multer.MulterError) {
       const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
       res.status(status).json({ error: `附件上传失败：${err.message}`, code: err.code });
@@ -146,6 +155,12 @@ export function createWorkbenchApp(configOverrides?: Partial<WorkbenchConfig>) {
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
+    if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+      console.error(
+        `[${new Date().toISOString()}] [workbench] HTTP 500 ${req.method} ${req.path}:`,
+        err instanceof Error ? err.message : message
+      );
+    }
     res.status(500).json({ error: message || '服务器内部错误' });
   });
 
@@ -173,12 +188,12 @@ if (isDirectRun) {
   services.prStatusService.startAutoSync();
   services.codexProvider
     .connectAndProbe()
-    .catch(() => {
-      // fallback handled inside provider
+    .catch((err) => {
+      console.error(`[${new Date().toISOString()}] [workbench] connectAndProbe failed:`, (err as Error)?.message ?? err);
     })
     .finally(() => {
-      void services.sessionService.reattachInFlightSessionsOnStartup().catch(() => {
-        // never crash startup on reattach failure
+      void services.sessionService.reattachInFlightSessionsOnStartup().catch((err) => {
+        console.error(`[${new Date().toISOString()}] [workbench] reattachInFlightSessionsOnStartup failed:`, (err as Error)?.message ?? err);
       });
     });
 
@@ -194,7 +209,6 @@ if (isDirectRun) {
     shuttingDown = true;
     services.slackService.stopScheduler();
     services.prStatusService.stopAutoSync();
-    services.codexProvider.disconnect({ graceful: true });
     const forceTimer = setTimeout(() => {
       try {
         services.wbDb.close();
@@ -204,19 +218,29 @@ if (isDirectRun) {
       process.exit(0);
     }, 5000);
     forceTimer.unref();
-    if (typeof server.closeAllConnections === 'function') {
-      server.closeAllConnections();
-    }
-    server.close(() => {
-      clearTimeout(forceTimer);
-      try {
-        services.wbDb.close();
-      } catch {
-        // ignore
-      }
-      process.exit(0);
-    });
+    void services.codexProvider
+      .disconnectGracefully(800)
+      .catch(() => {
+        services.codexProvider.disconnect({ graceful: true });
+      })
+      .finally(() => {
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+        server.close(() => {
+          clearTimeout(forceTimer);
+          try {
+            services.wbDb.close();
+          } catch {
+            // ignore
+          }
+          process.exit(0);
+        });
+      });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  process.on('unhandledRejection', (reason) => {
+    console.error(`[${new Date().toISOString()}] [workbench] unhandledRejection:`, reason);
+  });
 }
